@@ -1,0 +1,676 @@
+use netcenter_core::{AppIdentity, ApplicationSnapshot, ProcessSnapshot, RuleState};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::num::NonZeroU32;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+pub fn collect_applications() -> Result<Vec<ApplicationSnapshot>, String> {
+    collect_applications_from_proc(Path::new("/proc"))
+}
+
+fn collect_applications_from_proc(proc_root: &Path) -> Result<Vec<ApplicationSnapshot>, String> {
+    let network_inodes = network_socket_inodes(proc_root);
+    let mut processes = Vec::new();
+
+    for entry in fs::read_dir(proc_root)
+        .map_err(|e| format!("failed to read {}: {e}", proc_root.display()))?
+    {
+        let entry = entry.map_err(|e| format!("failed to read process entry: {e}"))?;
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+            .and_then(NonZeroU32::new)
+        else {
+            continue;
+        };
+        let process_path = entry.path();
+        let sockets = process_socket_inodes(&process_path);
+        let network_active = !sockets.is_disjoint(&network_inodes);
+
+        let Ok(metadata) = fs::metadata(&process_path) else {
+            continue;
+        };
+        let exe_path = fs::read_link(process_path.join("exe")).ok();
+        let exe_path_for_display = exe_path
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let exe_path_for_matching = exe_path.and_then(|path| path.canonicalize().ok());
+        let command = fs::read_to_string(process_path.join("comm"))
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "Unknown process".to_string());
+        let parent_pid = read_parent_pid(&process_path);
+
+        processes.push(NetworkProcess {
+            pid,
+            parent_pid,
+            network_active,
+            exe_path_for_matching,
+            exe_path_for_display,
+            name: command,
+            cmdline: read_cmdline(&process_path),
+            uid: metadata.uid(),
+            cgroup_path: read_cgroup_path(&process_path).unwrap_or_default(),
+        });
+    }
+
+    let process_by_pid = processes
+        .iter()
+        .map(|process| (process.pid.get(), process))
+        .collect::<HashMap<_, _>>();
+    let mut claimed_pids = HashSet::new();
+    let mut applications = BTreeMap::<String, ApplicationAccumulator>::new();
+
+    let installed_apps = app_rummage::installed_apps();
+    let mut process_app_groups = HashMap::<u32, ApplicationGroup>::new();
+    for (app, app_pids) in app_rummage::running_apps(&installed_apps, processes.iter()) {
+        let matched_processes = app_pids
+            .iter()
+            .filter_map(|pid| process_by_pid.get(&pid.get()).copied())
+            .collect::<Vec<_>>();
+        if matched_processes.is_empty() {
+            continue;
+        }
+
+        let Some(first_process) = matched_processes
+            .iter()
+            .find(|process| process.network_active)
+            .copied()
+            .or_else(|| matched_processes.first().copied())
+        else {
+            continue;
+        };
+        let identity = AppIdentity::DesktopId(app.id.to_string());
+        let key = identity.to_string();
+        let primary_exe_path = app
+            .exec
+            .as_ref()
+            .map(|exec| exec.to_string())
+            .unwrap_or_else(|| first_process.exe_path_for_display.clone());
+
+        let has_network_process = matched_processes
+            .iter()
+            .any(|process| process.network_active);
+
+        for process in &matched_processes {
+            process_app_groups.insert(
+                process.pid.get(),
+                ApplicationGroup {
+                    identity: AppIdentity::DesktopId(app.id.to_string()),
+                    display_name: app.name.to_string(),
+                    icon_name: app.icon.as_ref().map(|icon| icon.to_string()),
+                    primary_exe_path: primary_exe_path.clone(),
+                },
+            );
+        }
+
+        if has_network_process {
+            let accumulator = applications
+                .entry(key)
+                .or_insert_with(|| ApplicationAccumulator {
+                    identity,
+                    display_name: app.name.to_string(),
+                    icon_name: app.icon.as_ref().map(|icon| icon.to_string()),
+                    primary_exe_path,
+                    uid: first_process.uid,
+                    cgroup_path: first_process.cgroup_path.clone(),
+                    pids: Vec::new(),
+                    processes: Vec::new(),
+                });
+            for process in matched_processes {
+                accumulator.add_process_detail(process);
+                if process.network_active {
+                    claimed_pids.insert(process.pid.get());
+                    accumulator.add_network_pid(process);
+                }
+            }
+        }
+    }
+
+    group_processes_by_app_ancestor(
+        &processes,
+        &process_app_groups,
+        &mut claimed_pids,
+        &mut applications,
+    );
+    group_launcher_processes(&processes, &mut claimed_pids, &mut applications);
+
+    for process in processes
+        .iter()
+        .filter(|process| process.network_active)
+        .filter(|process| !claimed_pids.contains(&process.pid.get()))
+    {
+        let display_name =
+            executable_name(&process.exe_path_for_display).unwrap_or_else(|| process.name.clone());
+        let identity = if process.exe_path_for_display.is_empty() {
+            AppIdentity::ProcessName(display_name.clone())
+        } else {
+            AppIdentity::ExePath(process.exe_path_for_display.clone())
+        };
+        let key = identity.to_string();
+
+        applications
+            .entry(key)
+            .or_insert_with(|| ApplicationAccumulator {
+                identity,
+                display_name,
+                icon_name: None,
+                primary_exe_path: process.exe_path_for_display.clone(),
+                uid: process.uid,
+                cgroup_path: process.cgroup_path.clone(),
+                pids: Vec::new(),
+                processes: Vec::new(),
+            })
+            .add_network_process(process);
+    }
+
+    let mut snapshots: Vec<_> = applications
+        .into_values()
+        .map(|mut app| {
+            app.pids.sort_unstable();
+            ApplicationSnapshot {
+                identity: app.identity,
+                display_name: app.display_name,
+                icon_name: app.icon_name,
+                primary_exe_path: app.primary_exe_path,
+                uid: app.uid,
+                cgroup_path: app.cgroup_path,
+                pids: app.pids,
+                upload_bytes_total: 0,
+                download_bytes_total: 0,
+                upload_rate_bps: 0,
+                download_rate_bps: 0,
+                matched_rule_ids: Vec::new(),
+                state: RuleState::Active,
+                error_message: None,
+                processes: app.processes,
+            }
+        })
+        .collect();
+    snapshots.sort_by(|left, right| {
+        left.display_name
+            .to_lowercase()
+            .cmp(&right.display_name.to_lowercase())
+            .then_with(|| left.primary_exe_path.cmp(&right.primary_exe_path))
+    });
+    Ok(snapshots)
+}
+
+struct NetworkProcess {
+    pid: NonZeroU32,
+    parent_pid: Option<u32>,
+    network_active: bool,
+    exe_path_for_matching: Option<PathBuf>,
+    exe_path_for_display: String,
+    name: String,
+    cmdline: Vec<String>,
+    uid: u32,
+    cgroup_path: String,
+}
+
+impl NetworkProcess {
+    fn to_snapshot(&self) -> ProcessSnapshot {
+        ProcessSnapshot {
+            pid: self.pid.get(),
+            parent_pid: self.parent_pid,
+            name: self.name.clone(),
+            exe_path: self.exe_path_for_display.clone(),
+            network_active: self.network_active,
+        }
+    }
+}
+
+impl app_rummage::Process for NetworkProcess {
+    fn pid(&self) -> NonZeroU32 {
+        self.pid
+    }
+
+    fn executable_path(&self) -> Option<PathBuf> {
+        self.exe_path_for_matching.clone()
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn cmdline(&self) -> &[String] {
+        &self.cmdline
+    }
+}
+
+struct ApplicationAccumulator {
+    identity: AppIdentity,
+    display_name: String,
+    icon_name: Option<String>,
+    primary_exe_path: String,
+    uid: u32,
+    cgroup_path: String,
+    pids: Vec<u32>,
+    processes: Vec<ProcessSnapshot>,
+}
+
+impl ApplicationAccumulator {
+    fn add_network_process(&mut self, process: &NetworkProcess) {
+        self.add_network_pid(process);
+        self.add_process_detail(process);
+    }
+
+    fn add_network_pid(&mut self, process: &NetworkProcess) {
+        self.pids.push(process.pid.get());
+    }
+
+    fn add_process_detail(&mut self, process: &NetworkProcess) {
+        if self
+            .processes
+            .iter()
+            .any(|snapshot| snapshot.pid == process.pid.get())
+        {
+            return;
+        }
+        self.processes.push(process.to_snapshot());
+    }
+}
+
+#[derive(Clone)]
+struct ApplicationGroup {
+    identity: AppIdentity,
+    display_name: String,
+    icon_name: Option<String>,
+    primary_exe_path: String,
+}
+
+fn group_processes_by_app_ancestor(
+    processes: &[NetworkProcess],
+    process_app_groups: &HashMap<u32, ApplicationGroup>,
+    claimed_pids: &mut HashSet<u32>,
+    applications: &mut BTreeMap<String, ApplicationAccumulator>,
+) {
+    let parent_by_pid = processes
+        .iter()
+        .filter_map(|process| process.parent_pid.map(|parent| (process.pid.get(), parent)))
+        .collect::<HashMap<_, _>>();
+    let process_by_pid = processes
+        .iter()
+        .map(|process| (process.pid.get(), process))
+        .collect::<HashMap<_, _>>();
+
+    let ancestor_groups = processes
+        .iter()
+        .filter(|process| process.network_active)
+        .filter(|process| !claimed_pids.contains(&process.pid.get()))
+        .filter_map(|process| {
+            find_ancestor_app_group(process.pid.get(), &parent_by_pid, process_app_groups)
+                .map(|(ancestor_pid, group)| (process, ancestor_pid, group))
+        })
+        .collect::<Vec<_>>();
+
+    for (process, ancestor_pid, group) in ancestor_groups {
+        let key = group.identity.to_string();
+        let accumulator = applications
+            .entry(key)
+            .or_insert_with(|| ApplicationAccumulator {
+                identity: group.identity,
+                display_name: group.display_name,
+                icon_name: group.icon_name,
+                primary_exe_path: group.primary_exe_path,
+                uid: process.uid,
+                cgroup_path: process.cgroup_path.clone(),
+                pids: Vec::new(),
+                processes: Vec::new(),
+            });
+        for chain_process in process_chain_to_ancestor(
+            process.pid.get(),
+            ancestor_pid,
+            &parent_by_pid,
+            &process_by_pid,
+        ) {
+            accumulator.add_process_detail(chain_process);
+        }
+        accumulator.add_network_pid(process);
+        claimed_pids.insert(process.pid.get());
+    }
+}
+
+fn find_ancestor_app_group(
+    pid: u32,
+    parent_by_pid: &HashMap<u32, u32>,
+    process_app_groups: &HashMap<u32, ApplicationGroup>,
+) -> Option<(u32, ApplicationGroup)> {
+    let mut visited = HashSet::new();
+    let mut current = pid;
+
+    while let Some(parent) = parent_by_pid.get(&current).copied() {
+        if !visited.insert(parent) {
+            return None;
+        }
+        if let Some(group) = process_app_groups.get(&parent) {
+            return Some((parent, group.clone()));
+        }
+        current = parent;
+    }
+
+    None
+}
+
+fn process_chain_to_ancestor<'a>(
+    descendant_pid: u32,
+    ancestor_pid: u32,
+    parent_by_pid: &HashMap<u32, u32>,
+    process_by_pid: &HashMap<u32, &'a NetworkProcess>,
+) -> Vec<&'a NetworkProcess> {
+    let mut chain = Vec::new();
+    let mut visited = HashSet::new();
+    let mut current = descendant_pid;
+
+    loop {
+        if !visited.insert(current) {
+            return Vec::new();
+        }
+        let Some(process) = process_by_pid.get(&current).copied() else {
+            return Vec::new();
+        };
+        chain.push(process);
+        if current == ancestor_pid {
+            chain.reverse();
+            return chain;
+        }
+        let Some(parent) = parent_by_pid.get(&current).copied() else {
+            return Vec::new();
+        };
+        current = parent;
+    }
+}
+
+fn group_launcher_processes(
+    processes: &[NetworkProcess],
+    claimed_pids: &mut HashSet<u32>,
+    applications: &mut BTreeMap<String, ApplicationAccumulator>,
+) {
+    let launchers = processes
+        .iter()
+        .filter(|process| process.network_active)
+        .filter(|process| !claimed_pids.contains(&process.pid.get()))
+        .filter_map(|process| launcher_group(process).map(|group| (process, group)))
+        .collect::<Vec<_>>();
+
+    for (process, group) in launchers {
+        let key = group.identity.to_string();
+        applications
+            .entry(key)
+            .or_insert_with(|| ApplicationAccumulator {
+                identity: group.identity,
+                display_name: group.display_name,
+                icon_name: group.icon_name,
+                primary_exe_path: process.exe_path_for_display.clone(),
+                uid: process.uid,
+                cgroup_path: process.cgroup_path.clone(),
+                pids: Vec::new(),
+                processes: Vec::new(),
+            })
+            .add_network_process(process);
+        claimed_pids.insert(process.pid.get());
+    }
+}
+
+struct LauncherGroup {
+    identity: AppIdentity,
+    display_name: String,
+    icon_name: Option<String>,
+}
+
+fn launcher_group(process: &NetworkProcess) -> Option<LauncherGroup> {
+    if is_steam_process(process) {
+        return Some(LauncherGroup {
+            identity: AppIdentity::ProcessName("steam".to_string()),
+            display_name: "Steam".to_string(),
+            icon_name: Some("steam".to_string()),
+        });
+    }
+    None
+}
+
+fn is_steam_process(process: &NetworkProcess) -> bool {
+    let executable_name = executable_name(&process.exe_path_for_display).unwrap_or_default();
+    matches!(executable_name.as_str(), "steam" | "steamwebhelper")
+        || process
+            .exe_path_for_display
+            .contains("/.local/share/Steam/")
+        || process.exe_path_for_display.contains("/.steam/")
+}
+
+fn network_socket_inodes(proc_root: &Path) -> HashSet<u64> {
+    ["tcp", "tcp6", "udp", "udp6"]
+        .into_iter()
+        .filter_map(|name| fs::read_to_string(proc_root.join("net").join(name)).ok())
+        .flat_map(|content| parse_proc_net_socket_inodes(&content))
+        .collect()
+}
+
+fn parse_proc_net_socket_inodes(content: &str) -> HashSet<u64> {
+    content
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_whitespace().nth(9))
+        .filter_map(|inode| inode.parse::<u64>().ok())
+        .collect()
+}
+
+fn process_socket_inodes(process_path: &Path) -> HashSet<u64> {
+    let Ok(entries) = fs::read_dir(process_path.join("fd")) else {
+        return HashSet::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| fs::read_link(entry.path()).ok())
+        .filter_map(|target| parse_socket_symlink(&target.to_string_lossy()))
+        .collect()
+}
+
+fn parse_socket_symlink(target: &str) -> Option<u64> {
+    target
+        .strip_prefix("socket:[")
+        .and_then(|value| value.strip_suffix(']'))
+        .and_then(|value| value.parse::<u64>().ok())
+}
+
+fn executable_name(exe_path: &str) -> Option<String> {
+    Path::new(exe_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(ToOwned::to_owned)
+        .filter(|name| !name.is_empty())
+}
+
+fn read_cmdline(process_path: &Path) -> Vec<String> {
+    fs::read(process_path.join("cmdline"))
+        .ok()
+        .map(|content| {
+            content
+                .split(|byte| *byte == 0)
+                .filter(|part| !part.is_empty())
+                .map(|part| String::from_utf8_lossy(part).into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn read_parent_pid(process_path: &Path) -> Option<u32> {
+    let stat = fs::read_to_string(process_path.join("stat")).ok()?;
+    parse_parent_pid_from_stat(&stat)
+}
+
+fn parse_parent_pid_from_stat(stat: &str) -> Option<u32> {
+    let close_paren = stat.rfind(')')?;
+    stat.get(close_paren + 1..)?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
+fn read_cgroup_path(process_path: &Path) -> Option<String> {
+    fs::read_to_string(process_path.join("cgroup"))
+        .ok()?
+        .lines()
+        .find_map(|line| line.splitn(3, ':').nth(2).map(ToOwned::to_owned))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_proc_net_socket_inodes() {
+        let content = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: 0100007F:0035 00000000:0000 0A 00000000:00000000 00:00000000 00000000   102        0 12345 1 0000000000000000 100 0 0 10 0\n";
+        let inodes = parse_proc_net_socket_inodes(content);
+        assert!(inodes.contains(&12345));
+    }
+
+    #[test]
+    fn parses_socket_symlink_target() {
+        assert_eq!(parse_socket_symlink("socket:[98765]"), Some(98765));
+        assert_eq!(parse_socket_symlink("anon_inode:[eventfd]"), None);
+    }
+
+    #[test]
+    fn reads_null_separated_cmdline() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("netcenter-cmdline-test-{}", std::process::id()));
+        fs::create_dir_all(&temp_dir).unwrap();
+        fs::write(temp_dir.join("cmdline"), b"steam\0-gamepadui\0").unwrap();
+
+        assert_eq!(read_cmdline(&temp_dir), vec!["steam", "-gamepadui"]);
+
+        fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn parses_parent_pid_from_proc_stat() {
+        assert_eq!(
+            parse_parent_pid_from_stat("308924 (codex) S 308917 1 2"),
+            Some(308917)
+        );
+        assert_eq!(
+            parse_parent_pid_from_stat("42 (name with ) paren) S 7 1 2"),
+            Some(7)
+        );
+    }
+
+    fn network_process(pid: u32, name: &str, exe_path: &str) -> NetworkProcess {
+        process_with_parent(pid, None, true, name, exe_path)
+    }
+
+    fn process_with_parent(
+        pid: u32,
+        parent_pid: Option<u32>,
+        network_active: bool,
+        name: &str,
+        exe_path: &str,
+    ) -> NetworkProcess {
+        NetworkProcess {
+            pid: NonZeroU32::new(pid).unwrap(),
+            parent_pid,
+            network_active,
+            exe_path_for_matching: Some(PathBuf::from(exe_path)),
+            exe_path_for_display: exe_path.to_string(),
+            name: name.to_string(),
+            cmdline: vec![name.to_string()],
+            uid: 1000,
+            cgroup_path: "/user.slice/user-1000.slice/app.slice".to_string(),
+        }
+    }
+
+    #[test]
+    fn groups_network_child_under_desktop_app_ancestor() {
+        let konsole = process_with_parent(10, None, false, "konsole", "/usr/bin/konsole");
+        let fish = process_with_parent(11, Some(10), false, "fish", "/bin/fish");
+        let node = process_with_parent(12, Some(11), false, "node", "/usr/bin/node");
+        let codex = process_with_parent(13, Some(12), true, "codex", "/usr/bin/codex");
+        let processes = vec![konsole, fish, node, codex];
+        let process_app_groups = HashMap::from([(
+            10,
+            ApplicationGroup {
+                identity: AppIdentity::DesktopId("org.kde.konsole".to_string()),
+                display_name: "Konsole".to_string(),
+                icon_name: Some("org.kde.konsole".to_string()),
+                primary_exe_path: "/usr/bin/konsole".to_string(),
+            },
+        )]);
+        let mut claimed = HashSet::from([10]);
+        let mut applications = BTreeMap::new();
+
+        group_processes_by_app_ancestor(
+            &processes,
+            &process_app_groups,
+            &mut claimed,
+            &mut applications,
+        );
+
+        let group = applications
+            .get("desktop://org.kde.konsole")
+            .expect("descendant process should be grouped under Konsole");
+        assert_eq!(group.display_name, "Konsole");
+        assert_eq!(group.pids, vec![13]);
+        assert_eq!(
+            group
+                .processes
+                .iter()
+                .map(|process| process.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["konsole", "fish", "node", "codex"]
+        );
+        assert_eq!(
+            group
+                .processes
+                .iter()
+                .map(|process| process.network_active)
+                .collect::<Vec<_>>(),
+            vec![false, false, false, true]
+        );
+    }
+
+    #[test]
+    fn detects_steam_launcher_processes() {
+        let process = network_process(
+            42,
+            "steamwebhelper",
+            "/home/user/.local/share/Steam/ubuntu12_64/steamwebhelper",
+        );
+
+        let group = launcher_group(&process).expect("steam helper should be grouped");
+        assert_eq!(group.display_name, "Steam");
+        assert_eq!(
+            group.identity,
+            AppIdentity::ProcessName("steam".to_string())
+        );
+    }
+
+    #[test]
+    fn groups_unclaimed_steam_processes() {
+        let steam = network_process(
+            42,
+            "steam",
+            "/home/user/.local/share/Steam/ubuntu12_32/steam",
+        );
+        let chrome = network_process(43, "chrome", "/usr/bin/google-chrome-stable");
+        let processes = vec![steam, chrome];
+        let mut claimed = HashSet::from([43]);
+        let mut applications = BTreeMap::new();
+
+        group_launcher_processes(&processes, &mut claimed, &mut applications);
+
+        let group = applications
+            .get("proc:steam")
+            .expect("steam group should be present");
+        assert_eq!(group.display_name, "Steam");
+        assert_eq!(group.pids, vec![42]);
+        assert!(claimed.contains(&42));
+        assert!(claimed.contains(&43));
+    }
+}

@@ -1,0 +1,157 @@
+use crate::applications::collect_applications;
+use crate::state::{
+    DaemonState, GLOBAL_DOWNLOAD_RULE_ID, GLOBAL_UPLOAD_RULE_ID, validate_global_rule,
+};
+use crate::traffic_control::{TrafficControl, default_interface};
+use netcenter_core::Direction;
+use std::process::Command;
+use std::sync::Arc;
+use tokio::sync::Mutex;
+use zbus::interface;
+use zbus::message::Header;
+
+const MODIFY_RULES_ACTION_ID: &str = "io.github.netcenter.modify-rules";
+
+fn authorize_rule_change(header: &Header<'_>) -> Result<(), zbus::fdo::Error> {
+    let sender = header
+        .sender()
+        .ok_or_else(|| zbus::fdo::Error::AccessDenied("D-Bus caller is unknown".to_string()))?;
+    let output = Command::new("pkcheck")
+        .args([
+            "--action-id",
+            MODIFY_RULES_ACTION_ID,
+            "--system-bus-name",
+            sender.as_str(),
+            "--allow-user-interaction",
+        ])
+        .output()
+        .map_err(|e| zbus::fdo::Error::Failed(format!("failed to run pkcheck: {e}")))?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(zbus::fdo::Error::AccessDenied(format!(
+            "authorization denied: {}",
+            stderr.trim()
+        )))
+    }
+}
+
+pub struct NetCenterManager {
+    pub state: Arc<Mutex<DaemonState>>,
+    pub traffic_control: TrafficControl,
+}
+
+#[interface(name = "io.github.netcenter.NetCenter1.Manager")]
+impl NetCenterManager {
+    async fn get_version(&self) -> String {
+        env!("CARGO_PKG_VERSION").to_string()
+    }
+
+    async fn get_rules(&self) -> Result<String, zbus::fdo::Error> {
+        let state = self.state.lock().await;
+        serde_json::to_string(&state.rules)
+            .map_err(|e| zbus::fdo::Error::Failed(format!("failed to serialize rules: {e}")))
+    }
+
+    async fn get_default_interface(&self) -> Result<String, zbus::fdo::Error> {
+        default_interface().map_err(zbus::fdo::Error::Failed)
+    }
+
+    async fn get_applications(&self) -> Result<String, zbus::fdo::Error> {
+        let applications = collect_applications().map_err(zbus::fdo::Error::Failed)?;
+        serde_json::to_string(&applications)
+            .map_err(|e| zbus::fdo::Error::Failed(format!("failed to serialize applications: {e}")))
+    }
+
+    async fn set_rule(
+        &self,
+        rule_json: String,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<bool, zbus::fdo::Error> {
+        authorize_rule_change(&header)?;
+        let rule: netcenter_core::Rule = serde_json::from_str(&rule_json)
+            .map_err(|e| zbus::fdo::Error::InvalidArgs(format!("invalid rule format: {e}")))?;
+        let bytes_per_second =
+            validate_global_rule(&rule).map_err(zbus::fdo::Error::InvalidArgs)?;
+        let direction = rule.direction;
+
+        let mut state = self.state.lock().await;
+        let previous_rules = state.rules.clone();
+        state.rules.retain(|existing| existing.id != rule.id);
+        state.rules.push(rule);
+        state.save().map_err(zbus::fdo::Error::Failed)?;
+
+        let apply_result = match direction {
+            Direction::Upload => self.traffic_control.apply_global_upload(bytes_per_second),
+            Direction::Download => self.traffic_control.apply_global_download(bytes_per_second),
+        };
+        let interface = match apply_result {
+            Ok(interface) => interface,
+            Err(error) => {
+                state.rules = previous_rules;
+                state.save().map_err(|rollback_error| {
+                    zbus::fdo::Error::Failed(format!(
+                        "{error}; additionally failed to roll back persisted rules: {rollback_error}"
+                    ))
+                })?;
+                return Err(zbus::fdo::Error::Failed(error));
+            }
+        };
+
+        println!("netcenterd: applied global {direction} limit on {interface}");
+        Ok(true)
+    }
+
+    async fn remove_rule(
+        &self,
+        rule_id: String,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<bool, zbus::fdo::Error> {
+        authorize_rule_change(&header)?;
+        if rule_id != GLOBAL_UPLOAD_RULE_ID && rule_id != GLOBAL_DOWNLOAD_RULE_ID {
+            return Err(zbus::fdo::Error::InvalidArgs(format!(
+                "unsupported rule id '{rule_id}'"
+            )));
+        }
+
+        let mut state = self.state.lock().await;
+        let Some(position) = state.rules.iter().position(|rule| rule.id == rule_id) else {
+            return Ok(false);
+        };
+
+        let removed_rule = state.rules.remove(position);
+        state.save().map_err(zbus::fdo::Error::Failed)?;
+
+        let clear_result = match removed_rule.direction {
+            Direction::Upload => self.traffic_control.clear_global_upload(),
+            Direction::Download => self.traffic_control.clear_global_download(),
+        };
+        let cleared_interface = match clear_result {
+            Ok(interface) => interface,
+            Err(error) => {
+                state.rules.push(removed_rule);
+                state.save().map_err(|rollback_error| {
+                    zbus::fdo::Error::Failed(format!(
+                        "{error}; additionally failed to roll back persisted rules: {rollback_error}"
+                    ))
+                })?;
+                return Err(zbus::fdo::Error::Failed(error));
+            }
+        };
+
+        if let Some(interface) = cleared_interface {
+            println!(
+                "netcenterd: removed global {} limit from {interface}",
+                removed_rule.direction
+            );
+        } else {
+            println!(
+                "netcenterd: removed stored {} rule; no managed qdisc was present",
+                removed_rule.direction
+            );
+        }
+        Ok(true)
+    }
+}
