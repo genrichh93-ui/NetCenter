@@ -148,6 +148,38 @@ fn list_applications(slice_path: &Path) -> Result<Vec<AppInfo>, String> {
     Ok(apps)
 }
 
+fn get_default_interface() -> Result<String, String> {
+    let routes = fs::read_to_string("/proc/net/route")
+        .map_err(|e| format!("Failed to read /proc/net/route: {}", e))?;
+
+    for line in routes.lines().skip(1) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() >= 2 {
+            let interface = fields[0];
+            let destination = fields[1];
+            if destination == "00000000" {
+                return Ok(interface.to_string());
+            }
+        }
+    }
+
+    Err("Could not find default route in /proc/net/route".to_string())
+}
+
+fn run_sys_command(cmd: &str, args: &[&str]) -> Result<(), String> {
+    println!("Executing: {} {}", cmd, args.join(" "));
+    let output = std::process::Command::new(cmd)
+        .args(args)
+        .output()
+        .map_err(|e| format!("Failed to run command '{}': {}", cmd, e))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("Command failed: {}", stderr.trim()));
+    }
+    Ok(())
+}
+
 fn main() {
     let cli = Cli::parse();
 
@@ -171,6 +203,9 @@ fn main() {
                 }
             }
             println!("eBPF Verifier / aya    : Ready (tested with clang-target bpf)");
+            if let Ok(iface) = get_default_interface() {
+                println!("Default interface      : {}", iface);
+            }
             println!("TCX attach mechanism   : Supported by 7.0.10 CachyOS Kernel");
             println!("==================================================");
         }
@@ -361,26 +396,169 @@ fn main() {
         }
         Some(Commands::Rules { action }) => match action {
             RulesCommands::List => {
-                println!("netcenterctl: rules list (not implemented yet)");
+                println!("=== Active Limit Rules ===");
+                let interface = match get_default_interface() {
+                    Ok(i) => i,
+                    Err(_) => "wlan0".to_string(),
+                };
+                // Show physical egress/ingress qdiscs
+                println!("Checking interface state via tc...");
+                let _ = run_sys_command("tc", &["qdisc", "show", "dev", &interface]);
+                let _ = run_sys_command("tc", &["qdisc", "show", "dev", "ifb0"]);
             }
             RulesCommands::Set { target, limit, direction } => {
-                println!(
-                    "netcenterctl: rules set target={} limit={} direction={} (not implemented yet)",
-                    target, limit, direction
-                );
+                let _parsed_limit = match netcenter_core::parse_bandwidth(&limit) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        eprintln!("Invalid limit value '{}': {}", limit, e);
+                        return;
+                    }
+                };
+
+                let interface = match get_default_interface() {
+                    Ok(i) => i,
+                    Err(e) => {
+                        eprintln!("Error: {}", e);
+                        return;
+                    }
+                };
+
+                println!("Active default interface: {}", interface);
+
+                if target.to_lowercase() == "global" {
+                    if direction.to_lowercase() == "upload" {
+                        println!("Applying global upload limit: {} on {}", limit, interface);
+                        // Using CAKE qdisc for global egress limit
+                        if let Err(e) = run_sys_command("tc", &["qdisc", "replace", "dev", &interface, "root", "cake", "bandwidth", &limit]) {
+                            eprintln!("Error: {}", e);
+                            eprintln!("Note: This command requires root privileges. Please run with sudo.");
+                        } else {
+                            println!("Successfully applied global upload limit.");
+                        }
+                    } else if direction.to_lowercase() == "download" {
+                        println!("Applying global download limit: {} via IFB redirection", limit);
+                        let steps = vec![
+                            ("modprobe", vec!["ifb", "numifbs=1"]),
+                            ("ip", vec!["link", "set", "dev", "ifb0", "up"]),
+                            ("tc", vec!["qdisc", "replace", "dev", &interface, "handle", "ffff:", "ingress"]),
+                            ("tc", vec!["filter", "replace", "dev", &interface, "parent", "ffff:", "protocol", "all", "u32", "match", "u32", "0", "0", "action", "mirred", "egress", "redirect", "dev", "ifb0"]),
+                            ("tc", vec!["qdisc", "replace", "dev", "ifb0", "root", "cake", "bandwidth", &limit]),
+                        ];
+                        
+                        let mut success = true;
+                        for (cmd, args) in steps {
+                            if let Err(e) = run_sys_command(cmd, &args) {
+                                eprintln!("Step failed: {} {}. Error: {}", cmd, args.join(" "), e);
+                                success = false;
+                                break;
+                            }
+                        }
+                        if success {
+                            println!("Successfully applied global download limit via IFB.");
+                        } else {
+                            eprintln!("Note: These commands require root privileges. Please run with sudo.");
+                        }
+                    } else {
+                        eprintln!("Unsupported direction '{}'", direction);
+                    }
+                } else {
+                    // Per-application limiting (Upload class setup)
+                    if direction.to_lowercase() == "upload" {
+                        println!("Applying per-app upload limit: {} for target app/cgroup ID '{}'", limit, target);
+                        if let Err(e) = run_sys_command("tc", &["qdisc", "replace", "dev", &interface, "root", "handle", "1:", "htb", "default", "10"]) {
+                            eprintln!("Failed to configure HTB root: {}", e);
+                            eprintln!("Please run with sudo.");
+                            return;
+                        }
+                        let _ = run_sys_command("tc", &["class", "replace", "dev", &interface, "parent", "1:", "classid", "1:10", "htb", "rate", "1000mbit"]);
+                        
+                        if let Err(e) = run_sys_command("tc", &["class", "replace", "dev", &interface, "parent", "1:", "classid", "1:20", "htb", "rate", &limit]) {
+                            eprintln!("Failed to configure HTB class 1:20: {}", e);
+                            return;
+                        }
+
+                        println!("Created HTB class 1:20 with rate limit: {}", limit);
+                        println!("Simulated: eBPF egress program will map cgroup '{}' to classid 1:20 (0x00010020) via skb->priority.", target);
+                    } else {
+                        eprintln!("Per-application download limiting is experimental and not fully supported without custom IFB filters.");
+                    }
+                }
             }
             RulesCommands::Clear { rule_id } => {
-                println!("netcenterctl: rules clear rule_id={} (not implemented yet)", rule_id);
+                let interface = match get_default_interface() {
+                    Ok(i) => i,
+                    Err(e) => {
+                        eprintln!("Error: {}", e);
+                        return;
+                    }
+                };
+
+                if rule_id.to_lowercase() == "global" {
+                    println!("Clearing global limit configurations on {}", interface);
+                    let _ = run_sys_command("tc", &["qdisc", "del", "dev", &interface, "root"]);
+                    let _ = run_sys_command("tc", &["qdisc", "del", "dev", &interface, "parent", "ffff:"]);
+                    let _ = run_sys_command("tc", &["qdisc", "del", "dev", "ifb0", "root"]);
+                    let _ = run_sys_command("ip", &["link", "set", "dev", "ifb0", "down"]);
+                    println!("Cleared global limits.");
+                } else {
+                    println!("Clearing limit for rule: {}", rule_id);
+                    let _ = run_sys_command("tc", &["qdisc", "del", "dev", &interface, "root"]);
+                    println!("Reverted all limits.");
+                }
             }
         },
         Some(Commands::Doctor) => {
-            println!("netcenterctl: doctor (not implemented yet)");
+            println!("==================================================");
+            println!("NetCenter System Doctor (M1B)");
+            println!("==================================================");
+            let _interface = match get_default_interface() {
+                Ok(i) => {
+                    println!("Default interface      : {} (Found)", i);
+                    i
+                }
+                Err(e) => {
+                    println!("Default interface      : Not Found ({})", e);
+                    "wlan0".to_string()
+                }
+            };
+
+            // Active qdiscs
+            println!("\n--- Active Traffic Control Qdiscs ---");
+            let _ = run_sys_command("tc", &["qdisc", "show"]);
+
+            // IFB status
+            println!("\n--- IFB Kernel Module ---");
+            let ifb_loaded = std::path::Path::new("/sys/class/net/ifb0").exists();
+            println!("IFB redirect device (ifb0) exists: {}", ifb_loaded);
+
+            // cgroup v2 status
+            println!("\n--- cgroup v2 Architecture ---");
+            match get_cgroup_app_slice() {
+                Ok(slice) => {
+                    println!("User application slice : {:?}", slice);
+                    if let Ok(apps) = list_applications(&slice) {
+                        println!("Discovered active apps : {}", apps.len());
+                    }
+                }
+                Err(e) => println!("cgroup slice detection : Failed ({})", e),
+            }
+            println!("==================================================");
         }
         Some(Commands::Cleanup { dry_run }) => {
-            println!("netcenterctl: cleanup dry_run={} (not implemented yet)", dry_run);
+            println!("Executing emergency network cleanup. dry_run={}", dry_run);
+            if !dry_run {
+                if let Ok(interface) = get_default_interface() {
+                    let _ = run_sys_command("tc", &["qdisc", "del", "dev", &interface, "root"]);
+                    let _ = run_sys_command("tc", &["qdisc", "del", "dev", &interface, "parent", "ffff:"]);
+                }
+                let _ = run_sys_command("tc", &["qdisc", "del", "dev", "ifb0", "root"]);
+                let _ = run_sys_command("ip", &["link", "set", "dev", "ifb0", "down"]);
+                println!("Cleanup completed.");
+            }
         }
         None => {
             println!("NetCenter CLI Control Utility. Use --help to list available commands.");
         }
     }
 }
+
