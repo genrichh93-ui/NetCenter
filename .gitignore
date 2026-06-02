@@ -22,3 +22,6 @@
 # eBPF / BPF build files
 *.o
 !bpf/**/*.o
+
+# Local database/rules file
+rules.json
