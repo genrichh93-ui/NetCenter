@@ -340,6 +340,7 @@ fn build_ui(app: &adw::Application) {
             &apps_search_query.borrow(),
             &apps_button_for_counts,
             &services_button_for_apps,
+            true,
         );
     });
 
@@ -361,6 +362,7 @@ fn build_ui(app: &adw::Application) {
             &services_search_query.borrow(),
             &apps_button_for_services,
             &services_button_for_counts,
+            true,
         );
     });
 
@@ -379,6 +381,7 @@ fn build_ui(app: &adw::Application) {
             &search_query.borrow(),
             &apps_button_for_search,
             &services_button_for_search,
+            true,
         );
     });
 
@@ -461,6 +464,7 @@ fn build_ui(app: &adw::Application) {
                         &application_search_query.borrow(),
                         &apps_button,
                         &services_button,
+                        false,
                     );
                 }
                 UiMessage::Snapshot(Err(error)) => {
@@ -552,6 +556,7 @@ fn update_application_rows(
     search_query: &str,
     apps_button: &gtk::ToggleButton,
     services_button: &gtk::ToggleButton,
+    force_collapse: bool,
 ) {
     update_application_filter_counts(apps_button, services_button, applications);
 
@@ -566,11 +571,9 @@ fn update_application_rows(
 
     for (widgets, application) in rows.iter().zip(filtered_applications.iter()) {
         let identity_key = application.identity.to_string();
-        let identity_changed =
-            widgets.identity_key.borrow().as_deref() != Some(identity_key.as_str());
+        let identity_changed = force_collapse
+            || widgets.identity_key.borrow().as_deref() != Some(identity_key.as_str());
         if identity_changed {
-            widgets.row.set_expanded(false);
-            widgets.process_list.set_visible(false);
             widgets.identity_key.replace(Some(identity_key));
         }
         widgets.row.set_title(&application.display_name);
@@ -585,6 +588,10 @@ fn update_application_rows(
             .row
             .set_enable_expansion(!application.processes.is_empty());
         widgets.row.set_visible(true);
+        if identity_changed {
+            widgets.row.set_expanded(false);
+            widgets.process_list.set_visible(false);
+        }
     }
     for widgets in rows.iter().skip(filtered_applications.len()) {
         widgets.row.set_title("");
