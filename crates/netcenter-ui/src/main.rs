@@ -5,6 +5,9 @@ use std::time::Duration;
 use zbus::proxy;
 
 const GLOBAL_UPLOAD_RULE_ID: &str = "global-upload";
+const BANDWIDTH_UNITS: [&str; 8] = [
+    "KiB/s", "MiB/s", "KB/s", "MB/s", "Kibit/s", "Mibit/s", "Kbit/s", "Mbit/s",
+];
 
 #[proxy(
     interface = "io.github.netcenter.NetCenter1.Manager",
@@ -101,20 +104,26 @@ fn build_ui(app: &adw::Application) {
 
     let control_group = adw::PreferencesGroup::builder()
         .title("Controls")
-        .description("Changes are authorized by the desktop authentication agent.")
+        .description(
+            "Upload only: this limits outgoing traffic. Downloads are not affected. Changes are authorized by the desktop authentication agent.",
+        )
         .build();
     content.append(&control_group);
 
     let control_row = adw::ActionRow::builder()
         .title("Global upload limit")
-        .subtitle("Enter a value such as 1 MiB/s or 8 Mbit/s")
+        .subtitle("Limit outgoing traffic on the default interface")
         .icon_name("network-transmit-symbolic")
         .build();
     let limit_entry = gtk::Entry::builder()
-        .placeholder_text("1 MiB/s")
-        .width_chars(14)
+        .placeholder_text("1")
+        .input_purpose(gtk::InputPurpose::Number)
+        .width_chars(8)
         .valign(gtk::Align::Center)
         .build();
+    let unit_dropdown = gtk::DropDown::from_strings(&BANDWIDTH_UNITS);
+    unit_dropdown.set_selected(1);
+    unit_dropdown.set_valign(gtk::Align::Center);
     let apply_button = gtk::Button::builder()
         .label("Apply")
         .valign(gtk::Align::Center)
@@ -125,6 +134,7 @@ fn build_ui(app: &adw::Application) {
         .valign(gtk::Align::Center)
         .build();
     control_row.add_suffix(&limit_entry);
+    control_row.add_suffix(&unit_dropdown);
     control_row.add_suffix(&apply_button);
     control_row.add_suffix(&clear_button);
     control_group.add(&control_row);
@@ -152,13 +162,19 @@ fn build_ui(app: &adw::Application) {
 
     let apply_sender = sender.clone();
     let apply_entry = limit_entry.clone();
+    let apply_dropdown = unit_dropdown.clone();
     apply_button.connect_clicked(move |_| {
-        let limit = apply_entry.text().to_string();
-        if limit.trim().is_empty() {
+        let value = apply_entry.text().to_string();
+        if value.trim().is_empty() {
             let _ = apply_sender.send(UiMessage::Mutation(Err(
-                "Enter an upload limit before applying it.".to_string(),
+                "Enter an upload limit value before applying it.".to_string(),
             )));
         } else {
+            let unit = BANDWIDTH_UNITS
+                .get(apply_dropdown.selected() as usize)
+                .copied()
+                .unwrap_or("MiB/s");
+            let limit = format!("{} {}", value.trim(), unit);
             apply_upload_limit(apply_sender.clone(), limit);
         }
     });
@@ -177,7 +193,9 @@ fn build_ui(app: &adw::Application) {
                         upload_row.set_subtitle("Active CAKE shaping rule");
                         upload_badge.set_text(&netcenter_core::format_bandwidth(limit));
                         upload_badge.set_css_classes(&["warning", "pill"]);
-                        limit_entry.set_text(&netcenter_core::format_bandwidth(limit));
+                        let (value, unit_index) = editable_bandwidth(limit);
+                        limit_entry.set_text(&value);
+                        unit_dropdown.set_selected(unit_index);
                     } else {
                         upload_row.set_subtitle("No stored shaping rule");
                         upload_badge.set_text("Unlimited");
@@ -206,6 +224,19 @@ fn build_ui(app: &adw::Application) {
     });
 
     window.present();
+}
+
+fn editable_bandwidth(bytes_per_second: u64) -> (String, u32) {
+    if bytes_per_second.is_multiple_of(1024 * 1024) {
+        ((bytes_per_second / (1024 * 1024)).to_string(), 1)
+    } else if bytes_per_second.is_multiple_of(1024) {
+        ((bytes_per_second / 1024).to_string(), 0)
+    } else {
+        (
+            format!("{:.3}", bytes_per_second as f64 / (1024.0 * 1024.0)),
+            1,
+        )
+    }
 }
 
 fn request_snapshot(sender: mpsc::Sender<UiMessage>) {
