@@ -25,6 +25,7 @@ run-ui:
 # Install the root-only system-bus policy required by the development daemon
 install-dev-policy:
     sudo install -Dm644 packaging/io.github.netcenter.NetCenter1.conf /etc/dbus-1/system.d/io.github.netcenter.NetCenter1.conf
+    sudo install -Dm644 packaging/io.github.netcenter.policy /usr/share/polkit-1/actions/io.github.netcenter.policy
     sudo busctl call org.freedesktop.DBus / org.freedesktop.DBus ReloadConfig
 
 # Run the privileged service in the foreground after `just install-dev-policy`

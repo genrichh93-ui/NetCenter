@@ -6,9 +6,10 @@ This file describes implemented behavior. The broader target design remains in
 ## Implemented Vertical Prototype
 
 ```text
-sudo netcenterctl
+netcenter-ui                         sudo netcenterctl
        |
-       | system D-Bus, root-only during development
+       | system D-Bus
+       | read-only status calls or polkit-authorized mutations
        v
    netcenterd
        |
@@ -19,7 +20,9 @@ sudo netcenterctl
 
 `netcenterd` persists the accepted `global-upload` rule under
 `/var/lib/netcenter/rules.json` and restores it when the service starts.
-Unsupported rules are rejected.
+Unsupported rules are rejected. The GUI reads service status without elevated
+privileges. Rule changes require the `io.github.netcenter.modify-rules` polkit
+action and are checked by the daemon against the actual D-Bus caller.
 
 ## Retained Experiment
 
@@ -28,7 +31,6 @@ is not loaded by the production daemon and does not enforce limits.
 
 ## Not Implemented Yet
 
-- polkit authorization for unprivileged GUI calls
 - live application telemetry
 - per-application upload shaping
 - global or per-application download control

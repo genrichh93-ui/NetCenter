@@ -6,8 +6,10 @@ use std::process::Command;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use zbus::interface;
+use zbus::message::Header;
 
 const GLOBAL_UPLOAD_RULE_ID: &str = "global-upload";
+const MODIFY_RULES_ACTION_ID: &str = "io.github.netcenter.modify-rules";
 
 struct DaemonState {
     rules: Vec<Rule>,
@@ -172,6 +174,32 @@ fn validate_global_upload_rule(rule: &Rule) -> Result<u64, String> {
     }
 }
 
+fn authorize_rule_change(header: &Header<'_>) -> Result<(), zbus::fdo::Error> {
+    let sender = header
+        .sender()
+        .ok_or_else(|| zbus::fdo::Error::AccessDenied("D-Bus caller is unknown".to_string()))?;
+    let output = Command::new("pkcheck")
+        .args([
+            "--action-id",
+            MODIFY_RULES_ACTION_ID,
+            "--system-bus-name",
+            sender.as_str(),
+            "--allow-user-interaction",
+        ])
+        .output()
+        .map_err(|e| zbus::fdo::Error::Failed(format!("failed to run pkcheck: {e}")))?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(zbus::fdo::Error::AccessDenied(format!(
+            "authorization denied: {}",
+            stderr.trim()
+        )))
+    }
+}
+
 struct NetCenterManager {
     state: Arc<Mutex<DaemonState>>,
     traffic_control: TrafficControl,
@@ -193,7 +221,12 @@ impl NetCenterManager {
         default_interface().map_err(zbus::fdo::Error::Failed)
     }
 
-    async fn set_rule(&self, rule_json: String) -> Result<bool, zbus::fdo::Error> {
+    async fn set_rule(
+        &self,
+        rule_json: String,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<bool, zbus::fdo::Error> {
+        authorize_rule_change(&header)?;
         let rule: Rule = serde_json::from_str(&rule_json)
             .map_err(|e| zbus::fdo::Error::InvalidArgs(format!("invalid rule format: {e}")))?;
         let bytes_per_second =
@@ -222,7 +255,12 @@ impl NetCenterManager {
         Ok(true)
     }
 
-    async fn remove_rule(&self, rule_id: String) -> Result<bool, zbus::fdo::Error> {
+    async fn remove_rule(
+        &self,
+        rule_id: String,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<bool, zbus::fdo::Error> {
+        authorize_rule_change(&header)?;
         if rule_id != GLOBAL_UPLOAD_RULE_ID {
             return Err(zbus::fdo::Error::InvalidArgs(format!(
                 "only rule id '{GLOBAL_UPLOAD_RULE_ID}' is supported by the current prototype"

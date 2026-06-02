@@ -12,19 +12,18 @@ The current vertical prototype supports one real operation:
   interface using a CAKE root qdisc
 
 The daemon rejects unsupported rules. Download limits, per-application limits,
-live GUI telemetry, polkit authorization, eBPF map pinning, and TCX attachment
-are planned but not implemented.
+live application telemetry, eBPF map pinning, and TCX attachment are planned
+but not implemented.
 
-The control API currently runs on the system bus and is intentionally root-only.
-This is a development constraint until mutating calls are protected with
-polkit.
+The control API runs on the system bus. Read-only status calls are available to
+the desktop UI. Mutating calls are authorized server-side with polkit.
 
 ## Workspace
 
 - `netcenter-core`: shared data types and bandwidth parser
 - `netcenterd`: privileged system-bus daemon and global upload shaping
 - `netcenterctl`: root-only CLI for the supported daemon operation
-- `netcenter-ui`: native UI shell without live data
+- `netcenter-ui`: native status UI and global upload-limit control
 - `bpf/`: accounting experiment retained for later integration
 
 ## Development
@@ -58,12 +57,21 @@ The equivalent commands without `just` are:
 ```bash
 sudo install -Dm644 packaging/io.github.netcenter.NetCenter1.conf \
   /etc/dbus-1/system.d/io.github.netcenter.NetCenter1.conf
+sudo install -Dm644 packaging/io.github.netcenter.policy \
+  /usr/share/polkit-1/actions/io.github.netcenter.policy
 sudo busctl call org.freedesktop.DBus / org.freedesktop.DBus ReloadConfig
 cargo build -p netcenterd -p netcenterctl
 sudo env NETCENTER_STATE_DIR=/var/tmp/netcenter-dev ./target/debug/netcenterd
 ```
 
 Then use `sudo ./target/debug/netcenterctl ...` in another terminal.
+
+The GTK UI can change the global upload limit directly. The desktop polkit
+agent asks for authorization when required:
+
+```bash
+cargo run -p netcenter-ui
+```
 
 Applying the prototype changes the root qdisc of the active default interface.
 Do not test it over a remote-only connection.

@@ -1,5 +1,5 @@
 use adw::prelude::*;
-use netcenter_core::{LimitMode, Rule};
+use netcenter_core::{Direction, LimitMode, Rule, RuleTarget};
 use std::sync::mpsc;
 use std::time::Duration;
 use zbus::proxy;
@@ -15,12 +15,19 @@ trait NetCenterManager {
     fn get_version(&self) -> zbus::Result<String>;
     fn get_rules(&self) -> zbus::Result<String>;
     fn get_default_interface(&self) -> zbus::Result<String>;
+    fn set_rule(&self, rule_json: &str) -> zbus::Result<bool>;
+    fn remove_rule(&self, rule_id: &str) -> zbus::Result<bool>;
 }
 
 struct ServiceSnapshot {
     version: String,
     interface: String,
     upload_limit: Option<u64>,
+}
+
+enum UiMessage {
+    Snapshot(Result<ServiceSnapshot, String>),
+    Mutation(Result<String, String>),
 }
 
 fn main() {
@@ -94,82 +101,104 @@ fn build_ui(app: &adw::Application) {
 
     let control_group = adw::PreferencesGroup::builder()
         .title("Controls")
-        .description("Rule changes remain root-only until polkit authorization is implemented.")
+        .description("Changes are authorized by the desktop authentication agent.")
         .build();
     content.append(&control_group);
 
     let control_row = adw::ActionRow::builder()
-        .title("Change global upload limit")
-        .subtitle("Use netcenterctl as root during this development phase")
-        .icon_name("changes-prevent-symbolic")
+        .title("Global upload limit")
+        .subtitle("Enter a value such as 1 MiB/s or 8 Mbit/s")
+        .icon_name("network-transmit-symbolic")
         .build();
-    let copy_button = gtk::Button::builder()
-        .label("Show command")
+    let limit_entry = gtk::Entry::builder()
+        .placeholder_text("1 MiB/s")
+        .width_chars(14)
         .valign(gtk::Align::Center)
         .build();
-    control_row.add_suffix(&copy_button);
+    let apply_button = gtk::Button::builder()
+        .label("Apply")
+        .valign(gtk::Align::Center)
+        .css_classes(["suggested-action"])
+        .build();
+    let clear_button = gtk::Button::builder()
+        .label("Remove")
+        .valign(gtk::Align::Center)
+        .build();
+    control_row.add_suffix(&limit_entry);
+    control_row.add_suffix(&apply_button);
+    control_row.add_suffix(&clear_button);
     control_group.add(&control_row);
 
-    let notice = gtk::Label::builder()
+    let feedback = gtk::Label::builder()
         .label("Application telemetry and per-application rules are the next implementation step.")
         .wrap(true)
         .xalign(0.0)
         .css_classes(["dim-label"])
         .build();
-    content.append(&notice);
+    content.append(&feedback);
 
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .content(&main_box)
-        .default_width(620)
+        .default_width(700)
         .default_height(420)
         .build();
 
-    let window_for_dialog = window.clone();
-    copy_button.connect_clicked(move |_| {
-        let dialog = gtk::MessageDialog::builder()
-            .transient_for(&window_for_dialog)
-            .modal(true)
-            .message_type(gtk::MessageType::Info)
-            .buttons(gtk::ButtonsType::Close)
-            .text("Root-only development command")
-            .secondary_text(
-                "Set a limit:\n\
-                 sudo ./target/debug/netcenterctl rules set-global-upload \"1 MiB/s\"\n\n\
-                 Remove the limit:\n\
-                 sudo ./target/debug/netcenterctl rules clear-global-upload",
-            )
-            .build();
-        dialog.connect_response(|dialog, _| dialog.close());
-        dialog.present();
+    let (sender, receiver) = mpsc::channel::<UiMessage>();
+    request_snapshot(sender.clone());
+
+    let refresh_sender = sender.clone();
+    refresh_button.connect_clicked(move |_| request_snapshot(refresh_sender.clone()));
+
+    let apply_sender = sender.clone();
+    let apply_entry = limit_entry.clone();
+    apply_button.connect_clicked(move |_| {
+        let limit = apply_entry.text().to_string();
+        if limit.trim().is_empty() {
+            let _ = apply_sender.send(UiMessage::Mutation(Err(
+                "Enter an upload limit before applying it.".to_string(),
+            )));
+        } else {
+            apply_upload_limit(apply_sender.clone(), limit);
+        }
     });
 
-    let (sender, receiver) = mpsc::channel::<Result<ServiceSnapshot, String>>();
-    request_snapshot(sender.clone());
-    refresh_button.connect_clicked(move |_| request_snapshot(sender.clone()));
+    let clear_sender = sender.clone();
+    clear_button.connect_clicked(move |_| remove_upload_limit(clear_sender.clone()));
 
+    let status_sender = sender.clone();
     glib::timeout_add_local(Duration::from_millis(200), move || {
-        while let Ok(result) = receiver.try_recv() {
-            match result {
-                Ok(snapshot) => {
+        while let Ok(message) = receiver.try_recv() {
+            match message {
+                UiMessage::Snapshot(Ok(snapshot)) => {
                     service_row.set_subtitle(&format!("Online, version {}", snapshot.version));
                     interface_row.set_subtitle(&snapshot.interface);
                     if let Some(limit) = snapshot.upload_limit {
                         upload_row.set_subtitle("Active CAKE shaping rule");
                         upload_badge.set_text(&netcenter_core::format_bandwidth(limit));
                         upload_badge.set_css_classes(&["warning", "pill"]);
+                        limit_entry.set_text(&netcenter_core::format_bandwidth(limit));
                     } else {
                         upload_row.set_subtitle("No stored shaping rule");
                         upload_badge.set_text("Unlimited");
                         upload_badge.set_css_classes(&["success", "pill"]);
                     }
                 }
-                Err(error) => {
+                UiMessage::Snapshot(Err(error)) => {
                     service_row.set_subtitle(&format!("Offline or inaccessible: {error}"));
                     interface_row.set_subtitle("Unavailable");
                     upload_row.set_subtitle("Unavailable while netcenterd is offline");
                     upload_badge.set_text("Offline");
                     upload_badge.set_css_classes(&["error", "pill"]);
+                }
+                UiMessage::Mutation(Ok(message)) => {
+                    feedback.set_text(&message);
+                    feedback.set_css_classes(&["success"]);
+                    request_snapshot(status_sender.clone());
+                }
+                UiMessage::Mutation(Err(error)) => {
+                    feedback.set_text(&error);
+                    feedback.set_css_classes(&["error"]);
                 }
             }
         }
@@ -179,22 +208,48 @@ fn build_ui(app: &adw::Application) {
     window.present();
 }
 
-fn request_snapshot(sender: mpsc::Sender<Result<ServiceSnapshot, String>>) {
-    std::thread::spawn(move || {
-        let result = tokio::runtime::Runtime::new()
-            .map_err(|error| error.to_string())
-            .and_then(|runtime| runtime.block_on(fetch_snapshot()));
-        let _ = sender.send(result);
+fn request_snapshot(sender: mpsc::Sender<UiMessage>) {
+    run_async(sender, |runtime| {
+        UiMessage::Snapshot(runtime.block_on(fetch_snapshot()))
     });
 }
 
-async fn fetch_snapshot() -> Result<ServiceSnapshot, String> {
+fn apply_upload_limit(sender: mpsc::Sender<UiMessage>, limit: String) {
+    run_async(sender, move |runtime| {
+        UiMessage::Mutation(runtime.block_on(set_upload_limit(limit)))
+    });
+}
+
+fn remove_upload_limit(sender: mpsc::Sender<UiMessage>) {
+    run_async(sender, |runtime| {
+        UiMessage::Mutation(runtime.block_on(clear_upload_limit()))
+    });
+}
+
+fn run_async(
+    sender: mpsc::Sender<UiMessage>,
+    operation: impl FnOnce(&tokio::runtime::Runtime) -> UiMessage + Send + 'static,
+) {
+    std::thread::spawn(move || {
+        let message = match tokio::runtime::Runtime::new() {
+            Ok(runtime) => operation(&runtime),
+            Err(error) => UiMessage::Mutation(Err(error.to_string())),
+        };
+        let _ = sender.send(message);
+    });
+}
+
+async fn manager_proxy() -> Result<NetCenterManagerProxy<'static>, String> {
     let connection = zbus::Connection::system()
         .await
         .map_err(|error| error.to_string())?;
-    let proxy = NetCenterManagerProxy::new(&connection)
+    NetCenterManagerProxy::new(&connection)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string())
+}
+
+async fn fetch_snapshot() -> Result<ServiceSnapshot, String> {
+    let proxy = manager_proxy().await?;
     let version = proxy
         .get_version()
         .await
@@ -220,4 +275,41 @@ async fn fetch_snapshot() -> Result<ServiceSnapshot, String> {
         interface,
         upload_limit,
     })
+}
+
+async fn set_upload_limit(limit: String) -> Result<String, String> {
+    let bytes_per_second = netcenter_core::parse_bandwidth(&limit)?;
+    let rule = Rule {
+        id: GLOBAL_UPLOAD_RULE_ID.to_string(),
+        target: RuleTarget::Global,
+        direction: Direction::Upload,
+        limit: LimitMode::Rate {
+            bytes_per_second,
+            burst_bytes: None,
+        },
+        priority: 100,
+        enabled: true,
+    };
+    let proxy = manager_proxy().await?;
+    proxy
+        .set_rule(&serde_json::to_string(&rule).map_err(|error| error.to_string())?)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(format!(
+        "Applied global upload limit: {}",
+        netcenter_core::format_bandwidth(bytes_per_second)
+    ))
+}
+
+async fn clear_upload_limit() -> Result<String, String> {
+    let proxy = manager_proxy().await?;
+    if proxy
+        .remove_rule(GLOBAL_UPLOAD_RULE_ID)
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        Ok("Removed global upload limit.".to_string())
+    } else {
+        Ok("No global upload limit was stored.".to_string())
+    }
 }
