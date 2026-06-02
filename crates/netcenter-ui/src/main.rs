@@ -276,6 +276,11 @@ fn build_ui(app: &adw::Application) {
                 .orientation(gtk::Orientation::Vertical)
                 .spacing(0)
                 .build();
+            process_list.set_visible(false);
+            let process_list_for_expansion = process_list.clone();
+            row.connect_expanded_notify(move |row| {
+                process_list_for_expansion.set_visible(row.is_expanded());
+            });
             row.add_row(&process_list);
             let summary = gtk::Label::builder()
                 .css_classes(["dim-label"])
@@ -565,6 +570,7 @@ fn update_application_rows(
             widgets.identity_key.borrow().as_deref() != Some(identity_key.as_str());
         if identity_changed {
             widgets.row.set_expanded(false);
+            widgets.process_list.set_visible(false);
             widgets.identity_key.replace(Some(identity_key));
         }
         widgets.row.set_title(&application.display_name);
