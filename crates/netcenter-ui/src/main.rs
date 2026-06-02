@@ -193,9 +193,8 @@ fn build_ui(app: &adw::Application) {
                         upload_row.set_subtitle("Active CAKE shaping rule");
                         upload_badge.set_text(&netcenter_core::format_bandwidth(limit));
                         upload_badge.set_css_classes(&["warning", "pill"]);
-                        let (value, unit_index) = editable_bandwidth(limit);
+                        let value = editable_bandwidth(limit, unit_dropdown.selected());
                         limit_entry.set_text(&value);
-                        unit_dropdown.set_selected(unit_index);
                     } else {
                         upload_row.set_subtitle("No stored shaping rule");
                         upload_badge.set_text("Unlimited");
@@ -226,17 +225,27 @@ fn build_ui(app: &adw::Application) {
     window.present();
 }
 
-fn editable_bandwidth(bytes_per_second: u64) -> (String, u32) {
-    if bytes_per_second.is_multiple_of(1024 * 1024) {
-        ((bytes_per_second / (1024 * 1024)).to_string(), 1)
-    } else if bytes_per_second.is_multiple_of(1024) {
-        ((bytes_per_second / 1024).to_string(), 0)
-    } else {
-        (
-            format!("{:.3}", bytes_per_second as f64 / (1024.0 * 1024.0)),
-            1,
-        )
-    }
+fn editable_bandwidth(bytes_per_second: u64, unit_index: u32) -> String {
+    let divisor = match unit_index {
+        0 => 1024.0,
+        1 => 1024.0 * 1024.0,
+        2 => 1000.0,
+        3 => 1_000_000.0,
+        4 => 1024.0 / 8.0,
+        5 => (1024.0 * 1024.0) / 8.0,
+        6 => 1000.0 / 8.0,
+        7 => 1_000_000.0 / 8.0,
+        _ => 1024.0 * 1024.0,
+    };
+    format_decimal(bytes_per_second as f64 / divisor)
+}
+
+fn format_decimal(value: f64) -> String {
+    let formatted = format!("{value:.3}");
+    formatted
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_string()
 }
 
 fn request_snapshot(sender: mpsc::Sender<UiMessage>) {
@@ -326,10 +335,7 @@ async fn set_upload_limit(limit: String) -> Result<String, String> {
         .set_rule(&serde_json::to_string(&rule).map_err(|error| error.to_string())?)
         .await
         .map_err(|error| error.to_string())?;
-    Ok(format!(
-        "Applied global upload limit: {}",
-        netcenter_core::format_bandwidth(bytes_per_second)
-    ))
+    Ok(format!("Applied global upload limit: {limit}"))
 }
 
 async fn clear_upload_limit() -> Result<String, String> {
@@ -342,5 +348,25 @@ async fn clear_upload_limit() -> Result<String, String> {
         Ok("Removed global upload limit.".to_string())
     } else {
         Ok("No global upload limit was stored.".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_limit_in_selected_binary_byte_unit() {
+        assert_eq!(editable_bandwidth(10 * 1024 * 1024, 1), "10");
+    }
+
+    #[test]
+    fn formats_limit_in_selected_decimal_bit_unit() {
+        assert_eq!(editable_bandwidth(10_000_000, 7), "80");
+    }
+
+    #[test]
+    fn trims_unnecessary_decimal_zeroes() {
+        assert_eq!(editable_bandwidth(1536, 0), "1.5");
     }
 }
