@@ -1,0 +1,216 @@
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// Direction of network traffic.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum Direction {
+    Upload,
+    Download,
+}
+
+impl fmt::Display for Direction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Direction::Upload => write!(f, "Upload"),
+            Direction::Download => write!(f, "Download"),
+        }
+    }
+}
+
+/// Identifies an application robustly across restarts and environments.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum AppIdentity {
+    /// Desktop Application ID (e.g. `org.gnome.Nautilus` or `firefox`)
+    DesktopId(String),
+    /// systemd user scope or service unit name
+    SystemdScope(String),
+    /// Absolute cgroup path
+    CgroupPath(String),
+    /// Absolute path to primary executable
+    ExePath(String),
+    /// Fallback normalized process-tree command/name
+    ProcessName(String),
+}
+
+impl fmt::Display for AppIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AppIdentity::DesktopId(id) => write!(f, "desktop://{}", id),
+            AppIdentity::SystemdScope(scope) => write!(f, "systemd://{}", scope),
+            AppIdentity::CgroupPath(path) => write!(f, "cgroup:{}", path),
+            AppIdentity::ExePath(path) => write!(f, "exe:{}", path),
+            AppIdentity::ProcessName(name) => write!(f, "proc:{}", name),
+        }
+    }
+}
+
+/// Identifier for a group of related processes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct ProcessGroupId(pub String);
+
+/// Targeted entity for a specific limit rule.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum RuleTarget {
+    Global,
+    Application(AppIdentity),
+    ProcessGroup(ProcessGroupId),
+}
+
+/// Limit mode configuration.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum LimitMode {
+    Unlimited,
+    Rate {
+        bytes_per_second: u64,
+        burst_bytes: Option<u64>,
+    },
+}
+
+/// Active status of a network rule in the kernel.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum RuleState {
+    Inactive,
+    Active,
+    Pending,
+    Failed,
+    Degraded,
+    Unsupported,
+    Stale,
+}
+
+/// Description of the bandwidth shaping precision/level.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum TrafficSemantics {
+    Exact,
+    BestEffort,
+    AccountingOnly,
+}
+
+/// Complete configuration for a limit rule.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Rule {
+    pub id: String,
+    pub target: RuleTarget,
+    pub direction: Direction,
+    pub limit: LimitMode,
+    pub priority: u32,
+    pub enabled: bool,
+}
+
+/// Snapshot of an application's resource and traffic state.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApplicationSnapshot {
+    pub identity: AppIdentity,
+    pub display_name: String,
+    pub icon_name: Option<String>,
+    pub primary_exe_path: String,
+    pub uid: u32,
+    pub cgroup_path: String,
+    pub pids: Vec<u32>,
+    pub upload_bytes_total: u64,
+    pub download_bytes_total: u64,
+    pub upload_rate_bps: u64,
+    pub download_rate_bps: u64,
+    pub matched_rule_ids: Vec<String>,
+    pub state: RuleState,
+    pub error_message: Option<String>,
+}
+
+/// Parses a human-readable bandwidth string into bytes per second.
+/// Supported units:
+/// - `B/s` or no unit
+/// - `KB/s`, `MB/s`, `GB/s` (decimal, 1000-based)
+/// - `KiB/s`, `MiB/s`, `GiB/s` (binary, 1024-based)
+/// - `Kibit/s`, `Mibit/s` (bits, 1024-based / 8)
+pub fn parse_bandwidth(input: &str) -> Result<u64, String> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Err("Empty bandwidth string".to_string());
+    }
+
+    // Find the boundary between digits/points and characters
+    let mut num_end = 0;
+    let chars: Vec<char> = input.chars().collect();
+    while num_end < chars.len() && (chars[num_end].is_ascii_digit() || chars[num_end] == '.') {
+        num_end += 1;
+    }
+
+    if num_end == 0 {
+        return Err(format!("No numeric value found in '{}'", input));
+    }
+
+    let num_str = &input[..num_end];
+    let unit_str = input[num_end..].trim();
+
+    let value: f64 = num_str
+        .parse()
+        .map_err(|e| format!("Failed to parse numeric part '{}': {}", num_str, e))?;
+
+    if value < 0.0 {
+        return Err("Bandwidth cannot be negative".to_string());
+    }
+
+    let multiplier = match unit_str.to_lowercase().as_str() {
+        "" | "b/s" | "b" => 1.0,
+        "kb/s" | "kb" => 1000.0,
+        "mb/s" | "mb" => 1_000_000.0,
+        "gb/s" | "gb" => 1_000_000_000.0,
+        "kib/s" | "kib" => 1024.0,
+        "mib/s" | "mib" => 1024.0 * 1024.0,
+        "gib/s" | "gib" => 1024.0 * 1024.0 * 1024.0,
+        "kbit/s" | "kbps" | "kbit" => 1000.0 / 8.0,
+        "mbit/s" | "mbps" | "mbit" => 1_000_000.0 / 8.0,
+        "kibit/s" => 1024.0 / 8.0,
+        "mibit/s" => (1024.0 * 1024.0) / 8.0,
+        _ => return Err(format!("Unknown unit '{}'", unit_str)),
+    };
+
+    Ok((value * multiplier).round() as u64)
+}
+
+/// Formats bandwidth in bytes per second to a clean human-readable binary unit.
+pub fn format_bandwidth(bytes_per_second: u64) -> String {
+    let bytes = bytes_per_second as f64;
+    if bytes < 1024.0 {
+        format!("{} B/s", bytes_per_second)
+    } else if bytes < 1024.0 * 1024.0 {
+        format!("{:.1} KiB/s", bytes / 1024.0)
+    } else if bytes < 1024.0 * 1024.0 * 1024.0 {
+        format!("{:.1} MiB/s", bytes / (1024.0 * 1024.0))
+    } else {
+        format!("{:.1} GiB/s", bytes / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_bandwidth() {
+        assert_eq!(parse_bandwidth("128").unwrap(), 128);
+        assert_eq!(parse_bandwidth("1.5 KB/s").unwrap(), 1500);
+        assert_eq!(parse_bandwidth("10 MB/s").unwrap(), 10_000_000);
+        assert_eq!(parse_bandwidth("1 KiB/s").unwrap(), 1024);
+        assert_eq!(parse_bandwidth("1 MiB/s").unwrap(), 1_048_576);
+        assert_eq!(parse_bandwidth("8 Kibit/s").unwrap(), 1024);
+        assert_eq!(parse_bandwidth("8 Mibit/s").unwrap(), 1_048_576);
+        assert_eq!(parse_bandwidth(" 512   KiB/s ").unwrap(), 512 * 1024);
+    }
+
+    #[test]
+    fn test_parse_invalid() {
+        assert!(parse_bandwidth("").is_err());
+        assert!(parse_bandwidth("abc").is_err());
+        assert!(parse_bandwidth("-10 KiB/s").is_err());
+        assert!(parse_bandwidth("10 unknown").is_err());
+    }
+
+    #[test]
+    fn test_format_bandwidth() {
+        assert_eq!(format_bandwidth(500), "500 B/s");
+        assert_eq!(format_bandwidth(1024), "1.0 KiB/s");
+        assert_eq!(format_bandwidth(1536), "1.5 KiB/s");
+        assert_eq!(format_bandwidth(1_048_576), "1.0 MiB/s");
+    }
+}

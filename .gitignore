@@ -1,0 +1,24 @@
+# Rust build artifacts
+/target
+
+# Development overrides
+.env
+.env.*
+!.env.example
+
+# Backup files
+*.rs.bk
+*~
+
+# IDE configurations
+.vscode/
+.idea/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# eBPF / BPF build files
+*.o
+!bpf/**/*.o
