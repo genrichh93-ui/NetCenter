@@ -217,10 +217,13 @@ fn build_ui(app: &adw::Application) {
         .build();
     content.append(&applications_group);
 
+    let application_filter_row = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(12)
+        .build();
     let application_filter_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(0)
-        .halign(gtk::Align::Start)
         .css_classes(["linked"])
         .build();
     let apps_button = gtk::ToggleButton::builder()
@@ -231,7 +234,13 @@ fn build_ui(app: &adw::Application) {
     services_button.set_group(Some(&apps_button));
     application_filter_box.append(&apps_button);
     application_filter_box.append(&services_button);
-    applications_group.add(&application_filter_box);
+    application_filter_row.append(&application_filter_box);
+    let application_search = gtk::SearchEntry::builder()
+        .placeholder_text("Search")
+        .hexpand(true)
+        .build();
+    application_filter_row.append(&application_search);
+    applications_group.add(&application_filter_row);
 
     let application_list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
@@ -285,6 +294,7 @@ fn build_ui(app: &adw::Application) {
     request_snapshot(sender.clone());
     let selected_application_filter = Rc::new(Cell::new(ApplicationFilter::Apps));
     let latest_applications = Rc::new(RefCell::new(Vec::<ApplicationSnapshot>::new()));
+    let application_search_query = Rc::new(RefCell::new(String::new()));
 
     let refresh_sender = sender.clone();
     refresh_button.connect_clicked(move |_| request_snapshot(refresh_sender.clone()));
@@ -292,6 +302,7 @@ fn build_ui(app: &adw::Application) {
     let apps_filter = selected_application_filter.clone();
     let apps_latest = latest_applications.clone();
     let apps_rows = application_rows.clone();
+    let apps_search_query = application_search_query.clone();
     let apps_button_for_counts = apps_button.clone();
     let services_button_for_apps = services_button.clone();
     apps_button.connect_toggled(move |button| {
@@ -303,6 +314,7 @@ fn build_ui(app: &adw::Application) {
             &apps_rows,
             &apps_latest.borrow(),
             ApplicationFilter::Apps,
+            &apps_search_query.borrow(),
             &apps_button_for_counts,
             &services_button_for_apps,
         );
@@ -311,6 +323,7 @@ fn build_ui(app: &adw::Application) {
     let services_filter = selected_application_filter.clone();
     let services_latest = latest_applications.clone();
     let services_rows = application_rows.clone();
+    let services_search_query = application_search_query.clone();
     let apps_button_for_services = apps_button.clone();
     let services_button_for_counts = services_button.clone();
     services_button.connect_toggled(move |button| {
@@ -322,8 +335,27 @@ fn build_ui(app: &adw::Application) {
             &services_rows,
             &services_latest.borrow(),
             ApplicationFilter::Services,
+            &services_search_query.borrow(),
             &apps_button_for_services,
             &services_button_for_counts,
+        );
+    });
+
+    let search_filter = selected_application_filter.clone();
+    let search_latest = latest_applications.clone();
+    let search_rows = application_rows.clone();
+    let search_query = application_search_query.clone();
+    let apps_button_for_search = apps_button.clone();
+    let services_button_for_search = services_button.clone();
+    application_search.connect_search_changed(move |entry| {
+        search_query.replace(entry.text().trim().to_lowercase());
+        update_application_rows(
+            &search_rows,
+            &search_latest.borrow(),
+            search_filter.get(),
+            &search_query.borrow(),
+            &apps_button_for_search,
+            &services_button_for_search,
         );
     });
 
@@ -403,6 +435,7 @@ fn build_ui(app: &adw::Application) {
                         &application_rows,
                         &latest_applications.borrow(),
                         selected_application_filter.get(),
+                        &application_search_query.borrow(),
                         &apps_button,
                         &services_button,
                     );
@@ -493,6 +526,7 @@ fn update_application_rows(
     rows: &[(adw::ActionRow, gtk::Label)],
     applications: &[ApplicationSnapshot],
     filter: ApplicationFilter,
+    search_query: &str,
     apps_button: &gtk::ToggleButton,
     services_button: &gtk::ToggleButton,
 ) {
@@ -504,6 +538,7 @@ fn update_application_rows(
             ApplicationFilter::Apps => !is_service_application(application),
             ApplicationFilter::Services => is_service_application(application),
         })
+        .filter(|application| application_matches_search(application, search_query))
         .collect::<Vec<_>>();
 
     for ((row, summary), application) in rows.iter().zip(filtered_applications.iter()) {
@@ -535,9 +570,48 @@ fn update_application_filter_counts(
 }
 
 fn is_service_application(application: &ApplicationSnapshot) -> bool {
+    if is_user_application(application) {
+        return false;
+    }
+
     application.uid < 1000
         || application.cgroup_path.contains(".service")
         || application.cgroup_path.contains("/system.slice/")
+        || application.cgroup_path.contains("/init.scope")
+}
+
+fn is_user_application(application: &ApplicationSnapshot) -> bool {
+    let cgroup_path = application.cgroup_path.as_str();
+    let exe_path = application.primary_exe_path.as_str();
+    application.uid >= 1000
+        && (cgroup_path.contains("/app.slice/")
+            || cgroup_path.contains(".scope")
+            || cgroup_path.contains("app-flatpak-")
+            || exe_path.starts_with("/home/")
+            || exe_path.starts_with("/var/lib/flatpak/")
+            || exe_path.starts_with("/usr/bin/steam")
+            || exe_path.starts_with("/usr/bin/firefox")
+            || exe_path.starts_with("/usr/lib/steam/")
+            || exe_path.starts_with("/opt/"))
+}
+
+fn application_matches_search(application: &ApplicationSnapshot, search_query: &str) -> bool {
+    if search_query.is_empty() {
+        return true;
+    }
+
+    application
+        .display_name
+        .to_lowercase()
+        .contains(search_query)
+        || application
+            .primary_exe_path
+            .to_lowercase()
+            .contains(search_query)
+        || application
+            .cgroup_path
+            .to_lowercase()
+            .contains(search_query)
 }
 
 fn clear_application_rows(rows: &[(adw::ActionRow, gtk::Label)]) {
@@ -766,6 +840,30 @@ mod tests {
     fn classifies_user_processes_as_apps() {
         let application = application_snapshot(1000, "/user.slice/user-1000.slice/app.slice");
         assert!(!is_service_application(&application));
+    }
+
+    #[test]
+    fn classifies_user_scopes_as_apps() {
+        let application = application_snapshot(
+            1000,
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/app-org.kde.konsole.scope",
+        );
+        assert!(!is_service_application(&application));
+    }
+
+    #[test]
+    fn classifies_root_owned_processes_as_services() {
+        let application = application_snapshot(0, "/system.slice/systemd-resolved.service");
+        assert!(is_service_application(&application));
+    }
+
+    #[test]
+    fn searches_application_name_path_and_cgroup() {
+        let application = application_snapshot(1000, "/user.slice/user-1000.slice/app.slice");
+        assert!(application_matches_search(&application, "example"));
+        assert!(application_matches_search(&application, "usr/bin"));
+        assert!(application_matches_search(&application, "app.slice"));
+        assert!(!application_matches_search(&application, "steam"));
     }
 
     fn application_snapshot(uid: u32, cgroup_path: &str) -> ApplicationSnapshot {
