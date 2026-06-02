@@ -16,6 +16,7 @@ netcenter-ui                         sudo netcenterctl
        | tc qdisc replace/del
        v
  CAKE root qdisc on the default IPv4 interface
+ IFB redirect + CAKE qdisc for experimental download shaping
 ```
 
 `netcenterd` persists the accepted `global-upload` rule under
@@ -23,6 +24,11 @@ netcenter-ui                         sudo netcenterctl
 Unsupported rules are rejected. The GUI reads service status without elevated
 privileges. Rule changes require the `io.github.netcenter.modify-rules` polkit
 action and are checked by the daemon against the actual D-Bus caller.
+
+The download rule creates the dedicated `ifb-netcenter` device and redirects
+ingress packets through it. NetCenter refuses to create that redirect when the
+default interface already has an unmanaged ingress qdisc. This avoids silently
+overwriting an existing traffic-control configuration.
 
 ## Retained Experiment
 
@@ -33,7 +39,7 @@ is not loaded by the production daemon and does not enforce limits.
 
 - live application telemetry
 - per-application upload shaping
-- global or per-application download control
+- per-application download control
 - TCX attachment
 - BPF map pinning and adoption
 - interface-change reconciliation

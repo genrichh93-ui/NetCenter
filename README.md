@@ -10,10 +10,13 @@ The current vertical prototype supports one real operation:
 
 - apply, persist, restore, and remove a global upload limit on the default IPv4
   interface using a CAKE root qdisc
+- apply, persist, restore, and remove an experimental global download limit
+  using an IFB redirect and a CAKE qdisc
 
-The daemon rejects unsupported rules. Download limits, per-application limits,
-live application telemetry, eBPF map pinning, and TCX attachment are planned
-but not implemented.
+The daemon rejects unsupported rules. Per-application limits, live application
+telemetry, eBPF map pinning, and TCX attachment are planned but not implemented.
+Download shaping is labeled experimental because host-side ingress control is
+best effort, especially for UDP and QUIC traffic.
 
 The control API runs on the system bus. Read-only status calls are available to
 the desktop UI. Mutating calls are authorized server-side with polkit.
@@ -50,6 +53,8 @@ just run-ctl status
 just run-ctl rules set-global-upload "1 MiB/s"
 just run-ctl doctor
 just run-ctl rules clear-global-upload
+just run-ctl rules set-global-download "25 Mbit/s"
+just run-ctl rules clear-global-download
 ```
 
 The equivalent commands without `just` are:

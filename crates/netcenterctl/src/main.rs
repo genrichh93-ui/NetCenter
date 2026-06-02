@@ -5,6 +5,7 @@ use std::process::Command;
 use zbus::proxy;
 
 const GLOBAL_UPLOAD_RULE_ID: &str = "global-upload";
+const GLOBAL_DOWNLOAD_RULE_ID: &str = "global-download";
 
 #[derive(Parser)]
 #[command(name = "netcenterctl")]
@@ -39,6 +40,13 @@ enum RulesCommand {
     },
     /// Remove the global upload limit
     ClearGlobalUpload,
+    /// Apply and persist an experimental global download limit
+    SetGlobalDownload {
+        /// Limit such as '25 Mbit/s'
+        limit: String,
+    },
+    /// Remove the experimental global download limit
+    ClearGlobalDownload,
 }
 
 #[proxy(
@@ -145,6 +153,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         println!("No global upload limit was stored.");
                     }
                 }
+                RulesCommand::SetGlobalDownload { limit } => {
+                    let bytes_per_second = netcenter_core::parse_bandwidth(&limit)
+                        .map_err(|error| format!("invalid limit '{limit}': {error}"))?;
+                    let rule = Rule {
+                        id: GLOBAL_DOWNLOAD_RULE_ID.to_string(),
+                        target: RuleTarget::Global,
+                        direction: Direction::Download,
+                        limit: LimitMode::Rate {
+                            bytes_per_second,
+                            burst_bytes: None,
+                        },
+                        priority: 100,
+                        enabled: true,
+                    };
+                    proxy.set_rule(&serde_json::to_string(&rule)?).await?;
+                    println!(
+                        "Applied experimental global download limit: {}",
+                        netcenter_core::format_bandwidth(bytes_per_second)
+                    );
+                }
+                RulesCommand::ClearGlobalDownload => {
+                    if proxy.remove_rule(GLOBAL_DOWNLOAD_RULE_ID).await? {
+                        println!("Removed experimental global download limit.");
+                    } else {
+                        println!("No global download limit was stored.");
+                    }
+                }
             }
         }
         Commands::Doctor => {
@@ -152,6 +187,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("Default interface: {interface}");
             println!("\nRoot qdisc on default interface:");
             print_command("tc", &["qdisc", "show", "dev", &interface]);
+            println!("\nNetCenter IFB device:");
+            print_command("ip", &["link", "show", "dev", "ifb-netcenter"]);
             println!("\nSystem bus service:");
             match proxy().await {
                 Ok(proxy) => match proxy.get_version().await {

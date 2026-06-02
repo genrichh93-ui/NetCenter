@@ -9,7 +9,10 @@ use zbus::interface;
 use zbus::message::Header;
 
 const GLOBAL_UPLOAD_RULE_ID: &str = "global-upload";
+const GLOBAL_DOWNLOAD_RULE_ID: &str = "global-download";
 const MODIFY_RULES_ACTION_ID: &str = "io.github.netcenter.modify-rules";
+const DOWNLOAD_IFB: &str = "ifb-netcenter";
+const DOWNLOAD_FILTER_PREF: &str = "49152";
 
 struct DaemonState {
     rules: Vec<Rule>,
@@ -66,13 +69,15 @@ impl DaemonState {
 
 #[derive(Clone)]
 struct TrafficControl {
-    binary: String,
+    tc_binary: String,
+    ip_binary: String,
 }
 
 impl TrafficControl {
     fn from_environment() -> Self {
         Self {
-            binary: std::env::var("NETCENTER_TC").unwrap_or_else(|_| "tc".to_string()),
+            tc_binary: std::env::var("NETCENTER_TC").unwrap_or_else(|_| "tc".to_string()),
+            ip_binary: std::env::var("NETCENTER_IP").unwrap_or_else(|_| "ip".to_string()),
         }
     }
 
@@ -84,7 +89,7 @@ impl TrafficControl {
             .checked_mul(8)
             .ok_or_else(|| "upload limit is too large".to_string())?;
         let interface = default_interface()?;
-        self.run(&[
+        self.run_tc(&[
             "qdisc",
             "replace",
             "dev",
@@ -102,17 +107,114 @@ impl TrafficControl {
         if !self.has_root_cake_qdisc(&interface)? {
             return Ok(None);
         }
-        self.run(&["qdisc", "del", "dev", &interface, "root"])?;
+        self.run_tc(&["qdisc", "del", "dev", &interface, "root"])?;
+        Ok(Some(interface))
+    }
+
+    fn apply_global_download(&self, bytes_per_second: u64) -> Result<String, String> {
+        if bytes_per_second == 0 {
+            return Err("download limit must be greater than zero".to_string());
+        }
+        let bits_per_second = bytes_per_second
+            .checked_mul(8)
+            .ok_or_else(|| "download limit is too large".to_string())?;
+        let interface = default_interface()?;
+
+        let created_ifb = if !self.ifb_exists()? {
+            if self.has_ingress_qdisc(&interface)? {
+                return Err(format!(
+                    "{interface} already has ingress traffic-control configuration; refusing to overwrite it"
+                ));
+            }
+            self.run_ip(&["link", "add", DOWNLOAD_IFB, "type", "ifb"])?;
+            true
+        } else {
+            false
+        };
+
+        let setup_result = (|| {
+            if created_ifb {
+                self.run_ip(&["link", "set", "dev", DOWNLOAD_IFB, "up"])?;
+                self.run_tc(&[
+                    "qdisc", "add", "dev", &interface, "handle", "ffff:", "ingress",
+                ])?;
+            }
+
+            self.run_tc(&[
+                "filter",
+                "replace",
+                "dev",
+                &interface,
+                "parent",
+                "ffff:",
+                "protocol",
+                "all",
+                "pref",
+                DOWNLOAD_FILTER_PREF,
+                "u32",
+                "match",
+                "u32",
+                "0",
+                "0",
+                "action",
+                "mirred",
+                "egress",
+                "redirect",
+                "dev",
+                DOWNLOAD_IFB,
+            ])?;
+            self.run_tc(&[
+                "qdisc",
+                "replace",
+                "dev",
+                DOWNLOAD_IFB,
+                "root",
+                "cake",
+                "bandwidth",
+                &format!("{bits_per_second}bit"),
+            ])
+        })();
+
+        if let Err(error) = setup_result {
+            if created_ifb {
+                self.cleanup_partial_download_setup(&interface);
+            }
+            return Err(error);
+        }
+        Ok(interface)
+    }
+
+    fn clear_global_download(&self) -> Result<Option<String>, String> {
+        let interface = default_interface()?;
+        if !self.ifb_exists()? {
+            return Ok(None);
+        }
+
+        self.run_tc(&[
+            "filter",
+            "del",
+            "dev",
+            &interface,
+            "parent",
+            "ffff:",
+            "pref",
+            DOWNLOAD_FILTER_PREF,
+        ])?;
+        if !self.has_ingress_filters(&interface)? {
+            self.run_tc(&["qdisc", "del", "dev", &interface, "ingress"])?;
+        }
+        self.run_tc(&["qdisc", "del", "dev", DOWNLOAD_IFB, "root"])?;
+        self.run_ip(&["link", "del", DOWNLOAD_IFB])?;
         Ok(Some(interface))
     }
 
     fn has_root_cake_qdisc(&self, interface: &str) -> Result<bool, String> {
-        let output = Command::new(&self.binary)
+        let output = Command::new(&self.tc_binary)
             .args(["qdisc", "show", "dev", interface])
             .output()
-            .map_err(|e| format!("failed to run {}: {e}", self.binary))?;
+            .map_err(|e| format!("failed to run {}: {e}", self.tc_binary))?;
         if !output.status.success() {
-            return Err(command_error(&self.binary, &output));
+            return Err(command_error(&self.tc_binary, &output));
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
         Ok(stdout
@@ -120,15 +222,66 @@ impl TrafficControl {
             .any(|line| line.contains("qdisc cake ") && line.contains(" root ")))
     }
 
-    fn run(&self, args: &[&str]) -> Result<(), String> {
-        let output = Command::new(&self.binary)
+    fn cleanup_partial_download_setup(&self, interface: &str) {
+        let _ = self.run_tc(&[
+            "filter",
+            "del",
+            "dev",
+            interface,
+            "parent",
+            "ffff:",
+            "pref",
+            DOWNLOAD_FILTER_PREF,
+        ]);
+        let _ = self.run_tc(&["qdisc", "del", "dev", interface, "ingress"]);
+        let _ = self.run_ip(&["link", "del", DOWNLOAD_IFB]);
+    }
+
+    fn ifb_exists(&self) -> Result<bool, String> {
+        let output = Command::new(&self.ip_binary)
+            .args(["link", "show", "dev", DOWNLOAD_IFB])
+            .output()
+            .map_err(|e| format!("failed to run {}: {e}", self.ip_binary))?;
+        Ok(output.status.success())
+    }
+
+    fn has_ingress_qdisc(&self, interface: &str) -> Result<bool, String> {
+        let output = self.tc_output(&["qdisc", "show", "dev", interface])?;
+        Ok(output.lines().any(|line| line.contains(" ingress ")))
+    }
+
+    fn has_ingress_filters(&self, interface: &str) -> Result<bool, String> {
+        Ok(!self
+            .tc_output(&["filter", "show", "dev", interface, "parent", "ffff:"])?
+            .trim()
+            .is_empty())
+    }
+
+    fn tc_output(&self, args: &[&str]) -> Result<String, String> {
+        let output = Command::new(&self.tc_binary)
             .args(args)
             .output()
-            .map_err(|e| format!("failed to run {}: {e}", self.binary))?;
+            .map_err(|e| format!("failed to run {}: {e}", self.tc_binary))?;
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        } else {
+            Err(command_error(&self.tc_binary, &output))
+        }
+    }
+
+    fn run_tc(&self, args: &[&str]) -> Result<(), String> {
+        self.tc_output(args).map(|_| ())
+    }
+
+    fn run_ip(&self, args: &[&str]) -> Result<(), String> {
+        let output = Command::new(&self.ip_binary)
+            .args(args)
+            .output()
+            .map_err(|e| format!("failed to run {}: {e}", self.ip_binary))?;
         if output.status.success() {
             Ok(())
         } else {
-            Err(command_error(&self.binary, &output))
+            Err(command_error(&self.ip_binary, &output))
         }
     }
 }
@@ -153,14 +306,16 @@ fn default_interface() -> Result<String, String> {
         .ok_or_else(|| "could not find an IPv4 default route".to_string())
 }
 
-fn validate_global_upload_rule(rule: &Rule) -> Result<u64, String> {
-    if rule.id != GLOBAL_UPLOAD_RULE_ID {
-        return Err(format!(
-            "only rule id '{GLOBAL_UPLOAD_RULE_ID}' is supported by the current prototype"
-        ));
+fn validate_global_rule(rule: &Rule) -> Result<u64, String> {
+    let expected_id = match rule.direction {
+        Direction::Upload => GLOBAL_UPLOAD_RULE_ID,
+        Direction::Download => GLOBAL_DOWNLOAD_RULE_ID,
+    };
+    if rule.id != expected_id {
+        return Err(format!("rule direction requires id '{expected_id}'"));
     }
-    if rule.target != RuleTarget::Global || rule.direction != Direction::Upload {
-        return Err("only a global upload rule is supported by the current prototype".to_string());
+    if rule.target != RuleTarget::Global {
+        return Err("only global rules are supported by the current prototype".to_string());
     }
     if !rule.enabled {
         return Err("disabled rules are not supported; remove the rule instead".to_string());
@@ -169,7 +324,7 @@ fn validate_global_upload_rule(rule: &Rule) -> Result<u64, String> {
         LimitMode::Rate {
             bytes_per_second, ..
         } if bytes_per_second > 0 => Ok(bytes_per_second),
-        LimitMode::Rate { .. } => Err("upload limit must be greater than zero".to_string()),
+        LimitMode::Rate { .. } => Err("limit must be greater than zero".to_string()),
         LimitMode::Unlimited => Err("remove the rule to disable the limit".to_string()),
     }
 }
@@ -230,7 +385,8 @@ impl NetCenterManager {
         let rule: Rule = serde_json::from_str(&rule_json)
             .map_err(|e| zbus::fdo::Error::InvalidArgs(format!("invalid rule format: {e}")))?;
         let bytes_per_second =
-            validate_global_upload_rule(&rule).map_err(zbus::fdo::Error::InvalidArgs)?;
+            validate_global_rule(&rule).map_err(zbus::fdo::Error::InvalidArgs)?;
+        let direction = rule.direction;
 
         let mut state = self.state.lock().await;
         let previous_rules = state.rules.clone();
@@ -238,7 +394,11 @@ impl NetCenterManager {
         state.rules.push(rule);
         state.save().map_err(zbus::fdo::Error::Failed)?;
 
-        let interface = match self.traffic_control.apply_global_upload(bytes_per_second) {
+        let apply_result = match direction {
+            Direction::Upload => self.traffic_control.apply_global_upload(bytes_per_second),
+            Direction::Download => self.traffic_control.apply_global_download(bytes_per_second),
+        };
+        let interface = match apply_result {
             Ok(interface) => interface,
             Err(error) => {
                 state.rules = previous_rules;
@@ -251,7 +411,7 @@ impl NetCenterManager {
             }
         };
 
-        println!("netcenterd: applied global upload limit on {interface}");
+        println!("netcenterd: applied global {direction} limit on {interface}");
         Ok(true)
     }
 
@@ -261,9 +421,9 @@ impl NetCenterManager {
         #[zbus(header)] header: Header<'_>,
     ) -> Result<bool, zbus::fdo::Error> {
         authorize_rule_change(&header)?;
-        if rule_id != GLOBAL_UPLOAD_RULE_ID {
+        if rule_id != GLOBAL_UPLOAD_RULE_ID && rule_id != GLOBAL_DOWNLOAD_RULE_ID {
             return Err(zbus::fdo::Error::InvalidArgs(format!(
-                "only rule id '{GLOBAL_UPLOAD_RULE_ID}' is supported by the current prototype"
+                "unsupported rule id '{rule_id}'"
             )));
         }
 
@@ -275,7 +435,11 @@ impl NetCenterManager {
         let removed_rule = state.rules.remove(position);
         state.save().map_err(zbus::fdo::Error::Failed)?;
 
-        let cleared_interface = match self.traffic_control.clear_global_upload() {
+        let clear_result = match removed_rule.direction {
+            Direction::Upload => self.traffic_control.clear_global_upload(),
+            Direction::Download => self.traffic_control.clear_global_download(),
+        };
+        let cleared_interface = match clear_result {
             Ok(interface) => interface,
             Err(error) => {
                 state.rules.push(removed_rule);
@@ -289,9 +453,15 @@ impl NetCenterManager {
         };
 
         if let Some(interface) = cleared_interface {
-            println!("netcenterd: removed global upload limit from {interface}");
+            println!(
+                "netcenterd: removed global {} limit from {interface}",
+                removed_rule.direction
+            );
         } else {
-            println!("netcenterd: removed stored upload rule; no root CAKE qdisc was present");
+            println!(
+                "netcenterd: removed stored {} rule; no managed qdisc was present",
+                removed_rule.direction
+            );
         }
         Ok(true)
     }
@@ -306,9 +476,15 @@ fn state_path() -> PathBuf {
 
 fn reapply_persisted_rules(state: &DaemonState, tc: &TrafficControl) -> Result<(), String> {
     for rule in &state.rules {
-        let bytes_per_second = validate_global_upload_rule(rule)?;
-        let interface = tc.apply_global_upload(bytes_per_second)?;
-        println!("netcenterd: restored global upload limit on {interface}");
+        let bytes_per_second = validate_global_rule(rule)?;
+        let interface = match rule.direction {
+            Direction::Upload => tc.apply_global_upload(bytes_per_second)?,
+            Direction::Download => tc.apply_global_download(bytes_per_second)?,
+        };
+        println!(
+            "netcenterd: restored global {} limit on {interface}",
+            rule.direction
+        );
     }
     Ok(())
 }
@@ -350,11 +526,15 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    fn global_upload_rule(bytes_per_second: u64) -> Rule {
+    fn global_rule(direction: Direction, bytes_per_second: u64) -> Rule {
         Rule {
-            id: GLOBAL_UPLOAD_RULE_ID.to_string(),
+            id: match direction {
+                Direction::Upload => GLOBAL_UPLOAD_RULE_ID,
+                Direction::Download => GLOBAL_DOWNLOAD_RULE_ID,
+            }
+            .to_string(),
             target: RuleTarget::Global,
-            direction: Direction::Upload,
+            direction,
             limit: LimitMode::Rate {
                 bytes_per_second,
                 burst_bytes: None,
@@ -367,21 +547,22 @@ mod tests {
     #[test]
     fn accepts_global_upload_rule() {
         assert_eq!(
-            validate_global_upload_rule(&global_upload_rule(1024)).unwrap(),
+            validate_global_rule(&global_rule(Direction::Upload, 1024)).unwrap(),
             1024
         );
     }
 
     #[test]
-    fn rejects_download_rule() {
-        let mut rule = global_upload_rule(1024);
-        rule.direction = Direction::Download;
-        assert!(validate_global_upload_rule(&rule).is_err());
+    fn accepts_global_download_rule() {
+        assert_eq!(
+            validate_global_rule(&global_rule(Direction::Download, 1024)).unwrap(),
+            1024
+        );
     }
 
     #[test]
     fn rejects_zero_rate() {
-        assert!(validate_global_upload_rule(&global_upload_rule(0)).is_err());
+        assert!(validate_global_rule(&global_rule(Direction::Upload, 0)).is_err());
     }
 
     #[test]
@@ -403,7 +584,8 @@ mod tests {
         fs::set_permissions(&script_path, permissions).unwrap();
 
         let tc = TrafficControl {
-            binary: script_path.to_string_lossy().into_owned(),
+            tc_binary: script_path.to_string_lossy().into_owned(),
+            ip_binary: "ip".to_string(),
         };
         let interface = tc.apply_global_upload(1024).unwrap();
         let args = fs::read_to_string(&args_path).unwrap();
@@ -411,6 +593,62 @@ mod tests {
             args.trim(),
             format!("qdisc replace dev {interface} root cake bandwidth 8192bit")
         );
+
+        fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn invokes_ifb_setup_for_global_download() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("netcenter-download-test-{}", std::process::id()));
+        fs::create_dir_all(&temp_dir).unwrap();
+        let tc_script = temp_dir.join("fake-tc");
+        let ip_script = temp_dir.join("fake-ip");
+        let tc_args = temp_dir.join("tc-args");
+        let ip_args = temp_dir.join("ip-args");
+
+        fs::write(
+            &tc_script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+                tc_args.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &ip_script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
+                 [ \"$1 $2 $3 $4\" = \"link show dev {}\" ] && exit 1\n\
+                 exit 0\n",
+                ip_args.display(),
+                DOWNLOAD_IFB
+            ),
+        )
+        .unwrap();
+        for path in [&tc_script, &ip_script] {
+            let mut permissions = fs::metadata(path).unwrap().permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(path, permissions).unwrap();
+        }
+
+        let tc = TrafficControl {
+            tc_binary: tc_script.to_string_lossy().into_owned(),
+            ip_binary: ip_script.to_string_lossy().into_owned(),
+        };
+        let interface = tc.apply_global_download(1024).unwrap();
+        let tc_log = fs::read_to_string(tc_args).unwrap();
+        let ip_log = fs::read_to_string(ip_args).unwrap();
+
+        assert!(ip_log.contains(&format!("link add {DOWNLOAD_IFB} type ifb")));
+        assert!(ip_log.contains(&format!("link set dev {DOWNLOAD_IFB} up")));
+        assert!(tc_log.contains(&format!("qdisc add dev {interface} handle ffff: ingress")));
+        assert!(tc_log.contains(&format!(
+            "filter replace dev {interface} parent ffff: protocol all pref {DOWNLOAD_FILTER_PREF} u32 match u32 0 0 action mirred egress redirect dev {DOWNLOAD_IFB}"
+        )));
+        assert!(tc_log.contains(&format!(
+            "qdisc replace dev {DOWNLOAD_IFB} root cake bandwidth 8192bit"
+        )));
 
         fs::remove_dir_all(temp_dir).unwrap();
     }

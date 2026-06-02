@@ -5,6 +5,7 @@ use std::time::Duration;
 use zbus::proxy;
 
 const GLOBAL_UPLOAD_RULE_ID: &str = "global-upload";
+const GLOBAL_DOWNLOAD_RULE_ID: &str = "global-download";
 const BANDWIDTH_UNITS: [&str; 4] = ["KB/s", "MB/s", "Kbit/s", "Mbit/s"];
 
 #[proxy(
@@ -24,6 +25,7 @@ struct ServiceSnapshot {
     version: String,
     interface: String,
     upload_limit: Option<u64>,
+    download_limit: Option<u64>,
 }
 
 enum UiMessage {
@@ -100,6 +102,19 @@ fn build_ui(app: &adw::Application) {
     upload_row.add_suffix(&upload_badge);
     overview.add(&upload_row);
 
+    let download_row = adw::ActionRow::builder()
+        .title("Global download limit (Experimental)")
+        .subtitle("Waiting for service...")
+        .icon_name("network-receive-symbolic")
+        .build();
+    let download_badge = gtk::Label::builder()
+        .label("Unknown")
+        .css_classes(["pill"])
+        .valign(gtk::Align::Center)
+        .build();
+    download_row.add_suffix(&download_badge);
+    overview.add(&download_row);
+
     let control_group = adw::PreferencesGroup::builder()
         .title("Controls")
         .description(
@@ -136,6 +151,35 @@ fn build_ui(app: &adw::Application) {
     control_row.add_suffix(&apply_button);
     control_row.add_suffix(&clear_button);
     control_group.add(&control_row);
+
+    let download_control_row = adw::ActionRow::builder()
+        .title("Global download limit (Experimental)")
+        .subtitle("Best effort: limits incoming traffic through an IFB redirect")
+        .icon_name("network-receive-symbolic")
+        .build();
+    let download_entry = gtk::Entry::builder()
+        .placeholder_text("25")
+        .input_purpose(gtk::InputPurpose::Number)
+        .width_chars(8)
+        .valign(gtk::Align::Center)
+        .build();
+    let download_dropdown = gtk::DropDown::from_strings(&BANDWIDTH_UNITS);
+    download_dropdown.set_selected(3);
+    download_dropdown.set_valign(gtk::Align::Center);
+    let download_apply_button = gtk::Button::builder()
+        .label("Apply")
+        .valign(gtk::Align::Center)
+        .css_classes(["suggested-action"])
+        .build();
+    let download_clear_button = gtk::Button::builder()
+        .label("Remove")
+        .valign(gtk::Align::Center)
+        .build();
+    download_control_row.add_suffix(&download_entry);
+    download_control_row.add_suffix(&download_dropdown);
+    download_control_row.add_suffix(&download_apply_button);
+    download_control_row.add_suffix(&download_clear_button);
+    control_group.add(&download_control_row);
 
     let feedback = gtk::Label::builder()
         .label("Application telemetry and per-application rules are the next implementation step.")
@@ -180,6 +224,29 @@ fn build_ui(app: &adw::Application) {
     let clear_sender = sender.clone();
     clear_button.connect_clicked(move |_| remove_upload_limit(clear_sender.clone()));
 
+    let download_apply_sender = sender.clone();
+    let apply_download_entry = download_entry.clone();
+    let apply_download_dropdown = download_dropdown.clone();
+    download_apply_button.connect_clicked(move |_| {
+        let value = apply_download_entry.text().to_string();
+        if value.trim().is_empty() {
+            let _ = download_apply_sender.send(UiMessage::Mutation(Err(
+                "Enter a download limit value before applying it.".to_string(),
+            )));
+        } else {
+            let unit = BANDWIDTH_UNITS
+                .get(apply_download_dropdown.selected() as usize)
+                .copied()
+                .unwrap_or("Mbit/s");
+            let limit = format!("{} {}", value.trim(), unit);
+            apply_download_limit(download_apply_sender.clone(), limit);
+        }
+    });
+
+    let download_clear_sender = sender.clone();
+    download_clear_button
+        .connect_clicked(move |_| remove_download_limit(download_clear_sender.clone()));
+
     let status_sender = sender.clone();
     glib::timeout_add_local(Duration::from_millis(200), move || {
         while let Ok(message) = receiver.try_recv() {
@@ -198,6 +265,17 @@ fn build_ui(app: &adw::Application) {
                         upload_badge.set_text("Unlimited");
                         upload_badge.set_css_classes(&["success", "pill"]);
                     }
+                    if let Some(limit) = snapshot.download_limit {
+                        download_row.set_subtitle("Active IFB + CAKE best-effort shaping rule");
+                        download_badge.set_text(&netcenter_core::format_bandwidth(limit));
+                        download_badge.set_css_classes(&["warning", "pill"]);
+                        let value = editable_bandwidth(limit, download_dropdown.selected());
+                        download_entry.set_text(&value);
+                    } else {
+                        download_row.set_subtitle("No stored shaping rule");
+                        download_badge.set_text("Unlimited");
+                        download_badge.set_css_classes(&["success", "pill"]);
+                    }
                 }
                 UiMessage::Snapshot(Err(error)) => {
                     service_row.set_subtitle(&format!("Offline or inaccessible: {error}"));
@@ -205,6 +283,9 @@ fn build_ui(app: &adw::Application) {
                     upload_row.set_subtitle("Unavailable while netcenterd is offline");
                     upload_badge.set_text("Offline");
                     upload_badge.set_css_classes(&["error", "pill"]);
+                    download_row.set_subtitle("Unavailable while netcenterd is offline");
+                    download_badge.set_text("Offline");
+                    download_badge.set_css_classes(&["error", "pill"]);
                 }
                 UiMessage::Mutation(Ok(message)) => {
                     feedback.set_text(&message);
@@ -260,6 +341,18 @@ fn remove_upload_limit(sender: mpsc::Sender<UiMessage>) {
     });
 }
 
+fn apply_download_limit(sender: mpsc::Sender<UiMessage>, limit: String) {
+    run_async(sender, move |runtime| {
+        UiMessage::Mutation(runtime.block_on(set_global_limit(Direction::Download, limit)))
+    });
+}
+
+fn remove_download_limit(sender: mpsc::Sender<UiMessage>) {
+    run_async(sender, |runtime| {
+        UiMessage::Mutation(runtime.block_on(clear_global_limit(Direction::Download)))
+    });
+}
+
 fn run_async(
     sender: mpsc::Sender<UiMessage>,
     operation: impl FnOnce(&tokio::runtime::Runtime) -> UiMessage + Send + 'static,
@@ -303,20 +396,38 @@ async fn fetch_snapshot() -> Result<ServiceSnapshot, String> {
             } => Some(bytes_per_second),
             LimitMode::Unlimited => None,
         });
+    let download_limit = rules
+        .iter()
+        .find(|rule| rule.id == GLOBAL_DOWNLOAD_RULE_ID)
+        .and_then(|rule| match rule.limit {
+            LimitMode::Rate {
+                bytes_per_second, ..
+            } => Some(bytes_per_second),
+            LimitMode::Unlimited => None,
+        });
 
     Ok(ServiceSnapshot {
         version,
         interface,
         upload_limit,
+        download_limit,
     })
 }
 
 async fn set_upload_limit(limit: String) -> Result<String, String> {
+    set_global_limit(Direction::Upload, limit).await
+}
+
+async fn set_global_limit(direction: Direction, limit: String) -> Result<String, String> {
     let bytes_per_second = netcenter_core::parse_bandwidth(&limit)?;
     let rule = Rule {
-        id: GLOBAL_UPLOAD_RULE_ID.to_string(),
+        id: match direction {
+            Direction::Upload => GLOBAL_UPLOAD_RULE_ID,
+            Direction::Download => GLOBAL_DOWNLOAD_RULE_ID,
+        }
+        .to_string(),
         target: RuleTarget::Global,
-        direction: Direction::Upload,
+        direction,
         limit: LimitMode::Rate {
             bytes_per_second,
             burst_bytes: None,
@@ -329,19 +440,27 @@ async fn set_upload_limit(limit: String) -> Result<String, String> {
         .set_rule(&serde_json::to_string(&rule).map_err(|error| error.to_string())?)
         .await
         .map_err(|error| error.to_string())?;
-    Ok(format!("Applied global upload limit: {limit}"))
+    Ok(format!("Applied global {} limit: {limit}", direction))
 }
 
 async fn clear_upload_limit() -> Result<String, String> {
+    clear_global_limit(Direction::Upload).await
+}
+
+async fn clear_global_limit(direction: Direction) -> Result<String, String> {
+    let rule_id = match direction {
+        Direction::Upload => GLOBAL_UPLOAD_RULE_ID,
+        Direction::Download => GLOBAL_DOWNLOAD_RULE_ID,
+    };
     let proxy = manager_proxy().await?;
     if proxy
-        .remove_rule(GLOBAL_UPLOAD_RULE_ID)
+        .remove_rule(rule_id)
         .await
         .map_err(|error| error.to_string())?
     {
-        Ok("Removed global upload limit.".to_string())
+        Ok(format!("Removed global {} limit.", direction))
     } else {
-        Ok("No global upload limit was stored.".to_string())
+        Ok(format!("No global {} limit was stored.", direction))
     }
 }
 
