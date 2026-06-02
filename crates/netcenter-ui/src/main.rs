@@ -1,5 +1,5 @@
 use adw::prelude::*;
-use netcenter_core::{ApplicationSnapshot, Direction, LimitMode, Rule, RuleTarget};
+use netcenter_core::{AppIdentity, ApplicationSnapshot, Direction, LimitMode, Rule, RuleTarget};
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -581,6 +581,10 @@ fn is_service_application(application: &ApplicationSnapshot) -> bool {
 }
 
 fn is_user_application(application: &ApplicationSnapshot) -> bool {
+    if matches!(&application.identity, AppIdentity::DesktopId(_)) {
+        return true;
+    }
+
     let cgroup_path = application.cgroup_path.as_str();
     let exe_path = application.primary_exe_path.as_str();
     application.uid >= 1000
@@ -848,6 +852,13 @@ mod tests {
             1000,
             "/user.slice/user-1000.slice/user@1000.service/app.slice/app-org.kde.konsole.scope",
         );
+        assert!(!is_service_application(&application));
+    }
+
+    #[test]
+    fn classifies_desktop_identity_as_app() {
+        let mut application = application_snapshot(0, "/system.slice/something.service");
+        application.identity = AppIdentity::DesktopId("org.example.App".to_string());
         assert!(!is_service_application(&application));
     }
 

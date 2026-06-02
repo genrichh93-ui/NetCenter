@@ -13,7 +13,7 @@ The current vertical prototype supports one real operation:
 - apply, persist, restore, and remove an experimental global download limit
   using an IFB redirect and a CAKE qdisc
 - list applications with active network sockets through read-only `/proc`
-  telemetry
+  telemetry and desktop-entry matching
 
 The daemon rejects unsupported rules. Per-application limits, live application
 traffic rates, eBPF map pinning, and TCX attachment are planned but not

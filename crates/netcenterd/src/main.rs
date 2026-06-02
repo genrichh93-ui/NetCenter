@@ -1,9 +1,10 @@
 use netcenter_core::{
     AppIdentity, ApplicationSnapshot, Direction, LimitMode, Rule, RuleState, RuleTarget,
 };
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
+use std::num::NonZeroU32;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::path::PathBuf;
@@ -317,7 +318,7 @@ fn collect_applications() -> Result<Vec<ApplicationSnapshot>, String> {
 
 fn collect_applications_from_proc(proc_root: &Path) -> Result<Vec<ApplicationSnapshot>, String> {
     let network_inodes = network_socket_inodes(proc_root);
-    let mut applications = BTreeMap::<String, ApplicationAccumulator>::new();
+    let mut processes = Vec::new();
 
     for entry in fs::read_dir(proc_root)
         .map_err(|e| format!("failed to read {}: {e}", proc_root.display()))?
@@ -327,6 +328,7 @@ fn collect_applications_from_proc(proc_root: &Path) -> Result<Vec<ApplicationSna
             .file_name()
             .to_str()
             .and_then(|name| name.parse::<u32>().ok())
+            .and_then(NonZeroU32::new)
         else {
             continue;
         };
@@ -340,21 +342,82 @@ fn collect_applications_from_proc(proc_root: &Path) -> Result<Vec<ApplicationSna
             Ok(metadata) => metadata,
             Err(_) => continue,
         };
-        let exe_path = fs::read_link(process_path.join("exe"))
-            .ok()
+        let exe_path = fs::read_link(process_path.join("exe")).ok();
+        let exe_path_for_display = exe_path
+            .as_ref()
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let exe_path_for_matching = exe_path.and_then(|path| path.canonicalize().ok());
         let command = fs::read_to_string(process_path.join("comm"))
             .ok()
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| "Unknown process".to_string());
-        let display_name = executable_name(&exe_path).unwrap_or(command);
-        let cgroup_path = read_cgroup_path(&process_path).unwrap_or_default();
-        let identity = if exe_path.is_empty() {
+
+        processes.push(NetworkProcess {
+            pid,
+            exe_path_for_matching,
+            exe_path_for_display,
+            name: command,
+            cmdline: read_cmdline(&process_path),
+            uid: metadata.uid(),
+            cgroup_path: read_cgroup_path(&process_path).unwrap_or_default(),
+        });
+    }
+
+    let process_by_pid = processes
+        .iter()
+        .map(|process| (process.pid.get(), process))
+        .collect::<HashMap<_, _>>();
+    let mut claimed_pids = HashSet::new();
+    let mut applications = BTreeMap::<String, ApplicationAccumulator>::new();
+
+    let installed_apps = app_rummage::installed_apps();
+    for (app, app_pids) in app_rummage::running_apps(&installed_apps, processes.iter()) {
+        let matched_processes = app_pids
+            .iter()
+            .filter_map(|pid| process_by_pid.get(&pid.get()).copied())
+            .collect::<Vec<_>>();
+        if matched_processes.is_empty() {
+            continue;
+        }
+
+        let first_process = matched_processes[0];
+        let identity = AppIdentity::DesktopId(app.id.to_string());
+        let key = identity.to_string();
+        let primary_exe_path = app
+            .exec
+            .as_ref()
+            .map(|exec| exec.to_string())
+            .unwrap_or_else(|| first_process.exe_path_for_display.clone());
+
+        let accumulator = applications
+            .entry(key)
+            .or_insert_with(|| ApplicationAccumulator {
+                identity,
+                display_name: app.name.to_string(),
+                icon_name: app.icon.as_ref().map(|icon| icon.to_string()),
+                primary_exe_path,
+                uid: first_process.uid,
+                cgroup_path: first_process.cgroup_path.clone(),
+                pids: Vec::new(),
+            });
+        for process in matched_processes {
+            claimed_pids.insert(process.pid.get());
+            accumulator.pids.push(process.pid.get());
+        }
+    }
+
+    for process in processes
+        .iter()
+        .filter(|process| !claimed_pids.contains(&process.pid.get()))
+    {
+        let display_name =
+            executable_name(&process.exe_path_for_display).unwrap_or_else(|| process.name.clone());
+        let identity = if process.exe_path_for_display.is_empty() {
             AppIdentity::ProcessName(display_name.clone())
         } else {
-            AppIdentity::ExePath(exe_path.clone())
+            AppIdentity::ExePath(process.exe_path_for_display.clone())
         };
         let key = identity.to_string();
 
@@ -363,13 +426,14 @@ fn collect_applications_from_proc(proc_root: &Path) -> Result<Vec<ApplicationSna
             .or_insert_with(|| ApplicationAccumulator {
                 identity,
                 display_name,
-                primary_exe_path: exe_path,
-                uid: metadata.uid(),
-                cgroup_path,
+                icon_name: None,
+                primary_exe_path: process.exe_path_for_display.clone(),
+                uid: process.uid,
+                cgroup_path: process.cgroup_path.clone(),
                 pids: Vec::new(),
             })
             .pids
-            .push(pid);
+            .push(process.pid.get());
     }
 
     let mut snapshots: Vec<_> = applications
@@ -379,7 +443,7 @@ fn collect_applications_from_proc(proc_root: &Path) -> Result<Vec<ApplicationSna
             ApplicationSnapshot {
                 identity: app.identity,
                 display_name: app.display_name,
-                icon_name: None,
+                icon_name: app.icon_name,
                 primary_exe_path: app.primary_exe_path,
                 uid: app.uid,
                 cgroup_path: app.cgroup_path,
@@ -406,10 +470,39 @@ fn collect_applications_from_proc(proc_root: &Path) -> Result<Vec<ApplicationSna
 struct ApplicationAccumulator {
     identity: AppIdentity,
     display_name: String,
+    icon_name: Option<String>,
     primary_exe_path: String,
     uid: u32,
     cgroup_path: String,
     pids: Vec<u32>,
+}
+
+struct NetworkProcess {
+    pid: NonZeroU32,
+    exe_path_for_matching: Option<PathBuf>,
+    exe_path_for_display: String,
+    name: String,
+    cmdline: Vec<String>,
+    uid: u32,
+    cgroup_path: String,
+}
+
+impl app_rummage::Process for NetworkProcess {
+    fn pid(&self) -> NonZeroU32 {
+        self.pid
+    }
+
+    fn executable_path(&self) -> Option<PathBuf> {
+        self.exe_path_for_matching.clone()
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn cmdline(&self) -> &[String] {
+        &self.cmdline
+    }
 }
 
 fn network_socket_inodes(proc_root: &Path) -> HashSet<u64> {
@@ -453,6 +546,19 @@ fn executable_name(exe_path: &str) -> Option<String> {
         .and_then(|name| name.to_str())
         .map(ToOwned::to_owned)
         .filter(|name| !name.is_empty())
+}
+
+fn read_cmdline(process_path: &Path) -> Vec<String> {
+    fs::read(process_path.join("cmdline"))
+        .ok()
+        .map(|content| {
+            content
+                .split(|byte| *byte == 0)
+                .filter(|part| !part.is_empty())
+                .map(|part| String::from_utf8_lossy(part).into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn read_cgroup_path(process_path: &Path) -> Option<String> {
@@ -740,6 +846,18 @@ mod tests {
     fn parses_socket_symlink_target() {
         assert_eq!(parse_socket_symlink("socket:[98765]"), Some(98765));
         assert_eq!(parse_socket_symlink("anon_inode:[eventfd]"), None);
+    }
+
+    #[test]
+    fn reads_null_separated_cmdline() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("netcenter-cmdline-test-{}", std::process::id()));
+        fs::create_dir_all(&temp_dir).unwrap();
+        fs::write(temp_dir.join("cmdline"), b"steam\0-gamepadui\0").unwrap();
+
+        assert_eq!(read_cmdline(&temp_dir), vec!["steam", "-gamepadui"]);
+
+        fs::remove_dir_all(temp_dir).unwrap();
     }
 
     #[test]
