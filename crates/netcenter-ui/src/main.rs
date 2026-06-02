@@ -5,9 +5,7 @@ use std::time::Duration;
 use zbus::proxy;
 
 const GLOBAL_UPLOAD_RULE_ID: &str = "global-upload";
-const BANDWIDTH_UNITS: [&str; 8] = [
-    "KiB/s", "MiB/s", "KB/s", "MB/s", "Kibit/s", "Mibit/s", "Kbit/s", "Mbit/s",
-];
+const BANDWIDTH_UNITS: [&str; 4] = ["KB/s", "MB/s", "Kbit/s", "Mbit/s"];
 
 #[proxy(
     interface = "io.github.netcenter.NetCenter1.Manager",
@@ -173,7 +171,7 @@ fn build_ui(app: &adw::Application) {
             let unit = BANDWIDTH_UNITS
                 .get(apply_dropdown.selected() as usize)
                 .copied()
-                .unwrap_or("MiB/s");
+                .unwrap_or("MB/s");
             let limit = format!("{} {}", value.trim(), unit);
             apply_upload_limit(apply_sender.clone(), limit);
         }
@@ -227,15 +225,11 @@ fn build_ui(app: &adw::Application) {
 
 fn editable_bandwidth(bytes_per_second: u64, unit_index: u32) -> String {
     let divisor = match unit_index {
-        0 => 1024.0,
-        1 => 1024.0 * 1024.0,
-        2 => 1000.0,
-        3 => 1_000_000.0,
-        4 => 1024.0 / 8.0,
-        5 => (1024.0 * 1024.0) / 8.0,
-        6 => 1000.0 / 8.0,
-        7 => 1_000_000.0 / 8.0,
-        _ => 1024.0 * 1024.0,
+        0 => 1000.0,
+        1 => 1_000_000.0,
+        2 => 1000.0 / 8.0,
+        3 => 1_000_000.0 / 8.0,
+        _ => 1_000_000.0,
     };
     format_decimal(bytes_per_second as f64 / divisor)
 }
@@ -356,17 +350,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn formats_limit_in_selected_binary_byte_unit() {
-        assert_eq!(editable_bandwidth(10 * 1024 * 1024, 1), "10");
+    fn formats_limit_in_selected_decimal_byte_unit() {
+        assert_eq!(editable_bandwidth(10_000_000, 1), "10");
     }
 
     #[test]
     fn formats_limit_in_selected_decimal_bit_unit() {
-        assert_eq!(editable_bandwidth(10_000_000, 7), "80");
+        assert_eq!(editable_bandwidth(10_000_000, 3), "80");
     }
 
     #[test]
     fn trims_unnecessary_decimal_zeroes() {
-        assert_eq!(editable_bandwidth(1536, 0), "1.5");
+        assert_eq!(editable_bandwidth(1500, 0), "1.5");
     }
 }
