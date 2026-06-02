@@ -1,6 +1,6 @@
 use crate::applications_view::{
-    ApplicationFilter, create_application_rows, update_application_filter_counts,
-    update_application_rows,
+    ApplicationFilter, ApplicationUpdate, create_application_rows,
+    update_application_filter_counts, update_application_rows,
 };
 use crate::global_rules_view::{
     BANDWIDTH_UNITS, editable_bandwidth, format_rule_summary, limit_from_controls,
@@ -219,10 +219,13 @@ pub(crate) fn build_ui(app: &adw::Application) {
         .build();
     applications_group.add(&application_scroller);
 
-    let application_rows = create_application_rows(&application_list, 64);
+    let (sender, receiver) = mpsc::channel::<crate::dbus::UiMessage>();
+    crate::dbus::request_snapshot(sender.clone());
+
+    let application_rows = create_application_rows(&application_list, 64, sender.clone());
 
     let feedback = gtk::Label::builder()
-        .label("Application telemetry is read-only in this build. Per-application rules are next.")
+        .label("Application rules can be saved now. Per-application kernel enforcement is next.")
         .wrap(true)
         .xalign(0.0)
         .css_classes(["dim-label"])
@@ -236,12 +239,11 @@ pub(crate) fn build_ui(app: &adw::Application) {
         .default_height(460)
         .build();
 
-    let (sender, receiver) = mpsc::channel::<crate::dbus::UiMessage>();
-    crate::dbus::request_snapshot(sender.clone());
     let selected_application_filter = Rc::new(Cell::new(ApplicationFilter::Apps));
     let latest_applications = Rc::new(RefCell::new(
         Vec::<netcenter_core::ApplicationSnapshot>::new(),
     ));
+    let latest_rules = Rc::new(RefCell::new(Vec::<netcenter_core::Rule>::new()));
     let application_search_query = Rc::new(RefCell::new(String::new()));
 
     let refresh_sender = sender.clone();
@@ -249,6 +251,7 @@ pub(crate) fn build_ui(app: &adw::Application) {
 
     let apps_filter = selected_application_filter.clone();
     let apps_latest = latest_applications.clone();
+    let apps_rules = latest_rules.clone();
     let apps_rows = application_rows.clone();
     let apps_search_query = application_search_query.clone();
     let apps_button_for_counts = apps_button.clone();
@@ -260,17 +263,21 @@ pub(crate) fn build_ui(app: &adw::Application) {
         apps_filter.set(ApplicationFilter::Apps);
         update_application_rows(
             &apps_rows,
-            &apps_latest.borrow(),
-            ApplicationFilter::Apps,
-            &apps_search_query.borrow(),
-            &apps_button_for_counts,
-            &services_button_for_apps,
-            true,
+            ApplicationUpdate {
+                applications: &apps_latest.borrow(),
+                filter: ApplicationFilter::Apps,
+                search_query: &apps_search_query.borrow(),
+                rules: &apps_rules.borrow(),
+                apps_button: &apps_button_for_counts,
+                services_button: &services_button_for_apps,
+                force_collapse: true,
+            },
         );
     });
 
     let services_filter = selected_application_filter.clone();
     let services_latest = latest_applications.clone();
+    let services_rules = latest_rules.clone();
     let services_rows = application_rows.clone();
     let services_search_query = application_search_query.clone();
     let apps_button_for_services = apps_button.clone();
@@ -282,17 +289,21 @@ pub(crate) fn build_ui(app: &adw::Application) {
         services_filter.set(ApplicationFilter::Services);
         update_application_rows(
             &services_rows,
-            &services_latest.borrow(),
-            ApplicationFilter::Services,
-            &services_search_query.borrow(),
-            &apps_button_for_services,
-            &services_button_for_counts,
-            true,
+            ApplicationUpdate {
+                applications: &services_latest.borrow(),
+                filter: ApplicationFilter::Services,
+                search_query: &services_search_query.borrow(),
+                rules: &services_rules.borrow(),
+                apps_button: &apps_button_for_services,
+                services_button: &services_button_for_counts,
+                force_collapse: true,
+            },
         );
     });
 
     let search_filter = selected_application_filter.clone();
     let search_latest = latest_applications.clone();
+    let search_rules = latest_rules.clone();
     let search_rows = application_rows.clone();
     let search_query = application_search_query.clone();
     let apps_button_for_search = apps_button.clone();
@@ -301,12 +312,15 @@ pub(crate) fn build_ui(app: &adw::Application) {
         search_query.replace(entry.text().trim().to_lowercase());
         update_application_rows(
             &search_rows,
-            &search_latest.borrow(),
-            search_filter.get(),
-            &search_query.borrow(),
-            &apps_button_for_search,
-            &services_button_for_search,
-            true,
+            ApplicationUpdate {
+                applications: &search_latest.borrow(),
+                filter: search_filter.get(),
+                search_query: &search_query.borrow(),
+                rules: &search_rules.borrow(),
+                apps_button: &apps_button_for_search,
+                services_button: &services_button_for_search,
+                force_collapse: true,
+            },
         );
     });
 
@@ -382,14 +396,18 @@ pub(crate) fn build_ui(app: &adw::Application) {
                         upload_dropdown.selected(),
                     ));
                     latest_applications.replace(snapshot.applications);
+                    latest_rules.replace(snapshot.rules);
                     update_application_rows(
                         &application_rows,
-                        &latest_applications.borrow(),
-                        selected_application_filter.get(),
-                        &application_search_query.borrow(),
-                        &apps_button,
-                        &services_button,
-                        false,
+                        ApplicationUpdate {
+                            applications: &latest_applications.borrow(),
+                            filter: selected_application_filter.get(),
+                            search_query: &application_search_query.borrow(),
+                            rules: &latest_rules.borrow(),
+                            apps_button: &apps_button,
+                            services_button: &services_button,
+                            force_collapse: false,
+                        },
                     );
                 }
                 crate::dbus::UiMessage::Snapshot(Err(error)) => {
@@ -403,6 +421,7 @@ pub(crate) fn build_ui(app: &adw::Application) {
                     rule_summary.set_text("Offline");
                     crate::applications_view::clear_application_rows(&application_rows);
                     latest_applications.borrow_mut().clear();
+                    latest_rules.borrow_mut().clear();
                     update_application_filter_counts(&apps_button, &services_button, &[]);
                 }
                 crate::dbus::UiMessage::Mutation(Ok(message)) => {

@@ -82,6 +82,33 @@ pub fn validate_global_rule(rule: &Rule) -> Result<u64, String> {
     }
 }
 
+pub fn validate_application_rule(rule: &Rule) -> Result<u64, String> {
+    let RuleTarget::Application(_) = &rule.target else {
+        return Err("rule target must be an application".to_string());
+    };
+    if !rule.id.starts_with("application-") {
+        return Err("application rule id must start with 'application-'".to_string());
+    }
+    if !rule.enabled {
+        return Err("disabled rules are not supported; remove the rule instead".to_string());
+    }
+    match rule.limit {
+        LimitMode::Rate {
+            bytes_per_second, ..
+        } if bytes_per_second > 0 => Ok(bytes_per_second),
+        LimitMode::Rate { .. } => Err("limit must be greater than zero".to_string()),
+        LimitMode::Unlimited => Err("remove the rule to disable the limit".to_string()),
+    }
+}
+
+pub fn validate_supported_rule(rule: &Rule) -> Result<Option<u64>, String> {
+    match &rule.target {
+        RuleTarget::Global => validate_global_rule(rule).map(Some),
+        RuleTarget::Application(_) => validate_application_rule(rule).map(|_| None),
+        RuleTarget::ProcessGroup(_) => Err("process group rules are not supported yet".to_string()),
+    }
+}
+
 pub fn state_path() -> PathBuf {
     std::env::var_os("NETCENTER_STATE_DIR")
         .map(PathBuf::from)
@@ -130,5 +157,42 @@ mod tests {
     #[test]
     fn rejects_zero_rate() {
         assert!(validate_global_rule(&global_rule(Direction::Upload, 0)).is_err());
+    }
+
+    #[test]
+    fn accepts_application_rule_for_persistence() {
+        let rule = Rule {
+            id: "application-upload-proc:example".to_string(),
+            target: RuleTarget::Application(netcenter_core::AppIdentity::ProcessName(
+                "example".to_string(),
+            )),
+            direction: Direction::Upload,
+            limit: LimitMode::Rate {
+                bytes_per_second: 1024,
+                burst_bytes: None,
+            },
+            priority: 100,
+            enabled: true,
+        };
+
+        assert_eq!(validate_application_rule(&rule).unwrap(), 1024);
+        assert_eq!(validate_supported_rule(&rule).unwrap(), None);
+    }
+
+    #[test]
+    fn rejects_process_group_rules() {
+        let rule = Rule {
+            id: "group-upload-example".to_string(),
+            target: RuleTarget::ProcessGroup(netcenter_core::ProcessGroupId("example".to_string())),
+            direction: Direction::Upload,
+            limit: LimitMode::Rate {
+                bytes_per_second: 1024,
+                burst_bytes: None,
+            },
+            priority: 100,
+            enabled: true,
+        };
+
+        assert!(validate_supported_rule(&rule).is_err());
     }
 }

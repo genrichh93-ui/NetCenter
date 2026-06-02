@@ -1,10 +1,10 @@
 use crate::applications::collect_applications;
 use crate::state::{
-    DaemonState, GLOBAL_DOWNLOAD_RULE_ID, GLOBAL_UPLOAD_RULE_ID, validate_global_rule,
+    DaemonState, GLOBAL_DOWNLOAD_RULE_ID, GLOBAL_UPLOAD_RULE_ID, validate_supported_rule,
 };
 use crate::telemetry::ApplicationTrafficSampler;
 use crate::traffic_control::{TrafficControl, default_interface};
-use netcenter_core::Direction;
+use netcenter_core::{Direction, RuleTarget};
 use std::process::Command;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -62,7 +62,10 @@ impl NetCenterManager {
     }
 
     async fn get_applications(&self) -> Result<String, zbus::fdo::Error> {
-        let mut applications = collect_applications().map_err(zbus::fdo::Error::Failed)?;
+        let state = self.state.lock().await;
+        let rules = state.rules.clone();
+        drop(state);
+        let mut applications = collect_applications(&rules).map_err(zbus::fdo::Error::Failed)?;
         self.telemetry
             .lock()
             .map_err(|_| zbus::fdo::Error::Failed("telemetry sampler lock poisoned".to_string()))?
@@ -79,15 +82,21 @@ impl NetCenterManager {
         authorize_rule_change(&header)?;
         let rule: netcenter_core::Rule = serde_json::from_str(&rule_json)
             .map_err(|e| zbus::fdo::Error::InvalidArgs(format!("invalid rule format: {e}")))?;
-        let bytes_per_second =
-            validate_global_rule(&rule).map_err(zbus::fdo::Error::InvalidArgs)?;
+        let active_global_limit =
+            validate_supported_rule(&rule).map_err(zbus::fdo::Error::InvalidArgs)?;
         let direction = rule.direction;
+        let target = rule.target.clone();
 
         let mut state = self.state.lock().await;
         let previous_rules = state.rules.clone();
         state.rules.retain(|existing| existing.id != rule.id);
         state.rules.push(rule);
         state.save().map_err(zbus::fdo::Error::Failed)?;
+
+        let Some(bytes_per_second) = active_global_limit else {
+            println!("netcenterd: stored unsupported application {direction} rule");
+            return Ok(true);
+        };
 
         let apply_result = match direction {
             Direction::Upload => self.traffic_control.apply_global_upload(bytes_per_second),
@@ -106,7 +115,9 @@ impl NetCenterManager {
             }
         };
 
-        println!("netcenterd: applied global {direction} limit on {interface}");
+        if matches!(target, RuleTarget::Global) {
+            println!("netcenterd: applied global {direction} limit on {interface}");
+        }
         Ok(true)
     }
 
@@ -116,12 +127,6 @@ impl NetCenterManager {
         #[zbus(header)] header: Header<'_>,
     ) -> Result<bool, zbus::fdo::Error> {
         authorize_rule_change(&header)?;
-        if rule_id != GLOBAL_UPLOAD_RULE_ID && rule_id != GLOBAL_DOWNLOAD_RULE_ID {
-            return Err(zbus::fdo::Error::InvalidArgs(format!(
-                "unsupported rule id '{rule_id}'"
-            )));
-        }
-
         let mut state = self.state.lock().await;
         let Some(position) = state.rules.iter().position(|rule| rule.id == rule_id) else {
             return Ok(false);
@@ -129,6 +134,21 @@ impl NetCenterManager {
 
         let removed_rule = state.rules.remove(position);
         state.save().map_err(zbus::fdo::Error::Failed)?;
+
+        if !matches!(removed_rule.target, RuleTarget::Global) {
+            println!(
+                "netcenterd: removed stored application rule {}",
+                removed_rule.id
+            );
+            return Ok(true);
+        }
+
+        if removed_rule.id != GLOBAL_UPLOAD_RULE_ID && removed_rule.id != GLOBAL_DOWNLOAD_RULE_ID {
+            return Err(zbus::fdo::Error::InvalidArgs(format!(
+                "unsupported global rule id '{}'",
+                removed_rule.id
+            )));
+        }
 
         let clear_result = match removed_rule.direction {
             Direction::Upload => self.traffic_control.clear_global_upload(),

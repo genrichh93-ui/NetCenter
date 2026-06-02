@@ -1,5 +1,5 @@
 use crate::state::{DaemonState, validate_global_rule};
-use netcenter_core::Direction;
+use netcenter_core::{Direction, RuleTarget};
 use std::fs;
 use std::process::Command;
 
@@ -247,6 +247,9 @@ pub fn default_interface() -> Result<String, String> {
 
 pub fn reapply_persisted_rules(state: &DaemonState, tc: &TrafficControl) -> Result<(), String> {
     for rule in &state.rules {
+        if !matches!(rule.target, RuleTarget::Global) {
+            continue;
+        }
         let bytes_per_second = validate_global_rule(rule)?;
         let interface = match rule.direction {
             Direction::Upload => tc.apply_global_upload(bytes_per_second)?,

@@ -1,7 +1,13 @@
-use crate::global_rules_view::format_traffic_rates;
+use crate::global_rules_view::{
+    BANDWIDTH_UNITS, editable_bandwidth, format_traffic_rates, limit_from_controls,
+};
 use adw::prelude::*;
-use netcenter_core::{AppIdentity, ApplicationSnapshot, ProcessSnapshot};
+use netcenter_core::{
+    AppIdentity, ApplicationSnapshot, Direction, LimitMode, ProcessSnapshot, Rule, RuleTarget,
+};
 use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::mpsc;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ApplicationFilter {
@@ -15,11 +21,18 @@ pub(crate) struct ApplicationRow {
     pub summary: gtk::Label,
     pub process_list: gtk::Box,
     pub identity_key: RefCell<Option<String>>,
+    identity: Rc<RefCell<Option<AppIdentity>>>,
+    rule_button: gtk::MenuButton,
+    download_entry: gtk::Entry,
+    download_dropdown: gtk::DropDown,
+    upload_entry: gtk::Entry,
+    upload_dropdown: gtk::DropDown,
 }
 
 pub(crate) fn create_application_rows(
     list_box: &gtk::ListBox,
     count: usize,
+    sender: mpsc::Sender<crate::dbus::UiMessage>,
 ) -> Vec<ApplicationRow> {
     (0..count)
         .map(|_| {
@@ -47,6 +60,97 @@ pub(crate) fn create_application_rows(
                 .valign(gtk::Align::Center)
                 .build();
             row.add_action(&summary);
+            let rule_button = gtk::MenuButton::builder()
+                .icon_name("emblem-system-symbolic")
+                .tooltip_text("Edit application traffic rule")
+                .valign(gtk::Align::Center)
+                .build();
+            let rule_popover = gtk::Popover::new();
+            let rule_box = gtk::Box::builder()
+                .orientation(gtk::Orientation::Vertical)
+                .spacing(10)
+                .margin_start(12)
+                .margin_end(12)
+                .margin_top(12)
+                .margin_bottom(12)
+                .width_request(320)
+                .build();
+            rule_box.append(&rule_heading("Download", "go-down-symbolic"));
+            let download_entry = gtk::Entry::builder()
+                .placeholder_text("25")
+                .input_purpose(gtk::InputPurpose::Number)
+                .width_chars(8)
+                .hexpand(true)
+                .build();
+            let download_dropdown = gtk::DropDown::from_strings(&BANDWIDTH_UNITS);
+            download_dropdown.set_selected(3);
+            rule_box.append(&limit_controls(&download_entry, &download_dropdown));
+            rule_box.append(&rule_heading("Upload", "go-up-symbolic"));
+            let upload_entry = gtk::Entry::builder()
+                .placeholder_text("10")
+                .input_purpose(gtk::InputPurpose::Number)
+                .width_chars(8)
+                .hexpand(true)
+                .build();
+            let upload_dropdown = gtk::DropDown::from_strings(&BANDWIDTH_UNITS);
+            upload_dropdown.set_selected(3);
+            rule_box.append(&limit_controls(&upload_entry, &upload_dropdown));
+            let note = gtk::Label::builder()
+                .label("Saved only. Per-application kernel enforcement is not implemented yet.")
+                .wrap(true)
+                .xalign(0.0)
+                .css_classes(["dim-label"])
+                .build();
+            rule_box.append(&note);
+            let button_box = gtk::Box::builder()
+                .orientation(gtk::Orientation::Horizontal)
+                .spacing(8)
+                .halign(gtk::Align::End)
+                .build();
+            let remove_button = gtk::Button::builder().label("Remove").build();
+            let apply_button = gtk::Button::builder()
+                .label("Apply")
+                .css_classes(["suggested-action"])
+                .build();
+            button_box.append(&remove_button);
+            button_box.append(&apply_button);
+            rule_box.append(&button_box);
+            rule_popover.set_child(Some(&rule_box));
+            rule_button.set_popover(Some(&rule_popover));
+            row.add_action(&rule_button);
+
+            let identity = Rc::new(RefCell::new(None::<AppIdentity>));
+            let apply_sender = sender.clone();
+            let apply_identity = identity.clone();
+            let apply_download_entry = download_entry.clone();
+            let apply_download_dropdown = download_dropdown.clone();
+            let apply_upload_entry = upload_entry.clone();
+            let apply_upload_dropdown = upload_dropdown.clone();
+            let apply_popover = rule_popover.clone();
+            apply_button.connect_clicked(move |_| {
+                let Some(identity) = apply_identity.borrow().clone() else {
+                    return;
+                };
+                crate::dbus::apply_application_limits(
+                    apply_sender.clone(),
+                    identity,
+                    limit_from_controls(&apply_download_entry, &apply_download_dropdown),
+                    limit_from_controls(&apply_upload_entry, &apply_upload_dropdown),
+                );
+                apply_popover.popdown();
+            });
+
+            let remove_sender = sender.clone();
+            let remove_identity = identity.clone();
+            let remove_popover = rule_popover.clone();
+            remove_button.connect_clicked(move |_| {
+                let Some(identity) = remove_identity.borrow().clone() else {
+                    return;
+                };
+                crate::dbus::remove_application_limits(remove_sender.clone(), identity);
+                remove_popover.popdown();
+            });
+
             row.set_visible(false);
             list_box.append(&row);
             ApplicationRow {
@@ -54,37 +158,136 @@ pub(crate) fn create_application_rows(
                 summary,
                 process_list,
                 identity_key: RefCell::new(None),
+                identity,
+                rule_button,
+                download_entry,
+                download_dropdown,
+                upload_entry,
+                upload_dropdown,
             }
         })
         .collect::<Vec<_>>()
 }
 
-pub(crate) fn update_application_rows(
-    rows: &[ApplicationRow],
-    applications: &[ApplicationSnapshot],
-    filter: ApplicationFilter,
-    search_query: &str,
-    apps_button: &gtk::ToggleButton,
-    services_button: &gtk::ToggleButton,
-    force_collapse: bool,
+fn update_rule_controls(
+    widgets: &ApplicationRow,
+    application: &ApplicationSnapshot,
+    rules: &[Rule],
 ) {
-    update_application_filter_counts(apps_button, services_button, applications);
+    if widgets
+        .rule_button
+        .popover()
+        .is_some_and(|popover| popover.is_visible())
+    {
+        return;
+    }
 
-    let filtered_applications = applications
+    let download_limit = application_rule_limit(&application.identity, Direction::Download, rules);
+    let upload_limit = application_rule_limit(&application.identity, Direction::Upload, rules);
+    widgets.download_entry.set_text(
+        &download_limit
+            .map(|limit| editable_bandwidth(limit, widgets.download_dropdown.selected()))
+            .unwrap_or_default(),
+    );
+    widgets.upload_entry.set_text(
+        &upload_limit
+            .map(|limit| editable_bandwidth(limit, widgets.upload_dropdown.selected()))
+            .unwrap_or_default(),
+    );
+    if application.matched_rule_ids.is_empty() {
+        widgets
+            .rule_button
+            .set_tooltip_text(Some("Edit application traffic rule"));
+    } else {
+        widgets.rule_button.set_tooltip_text(Some(
+            "Application rule saved. Enforcement is not implemented yet.",
+        ));
+    }
+}
+
+fn application_rule_limit(
+    identity: &AppIdentity,
+    direction: Direction,
+    rules: &[Rule],
+) -> Option<u64> {
+    rules.iter().find_map(|rule| {
+        if rule.direction != direction {
+            return None;
+        }
+        let RuleTarget::Application(rule_identity) = &rule.target else {
+            return None;
+        };
+        if rule_identity != identity {
+            return None;
+        }
+        match rule.limit {
+            LimitMode::Rate {
+                bytes_per_second, ..
+            } => Some(bytes_per_second),
+            LimitMode::Unlimited => None,
+        }
+    })
+}
+
+fn rule_heading(label: &str, icon_name: &str) -> gtk::Box {
+    let heading = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .build();
+    heading.append(&gtk::Image::from_icon_name(icon_name));
+    heading.append(
+        &gtk::Label::builder()
+            .label(label)
+            .css_classes(["heading"])
+            .build(),
+    );
+    heading
+}
+
+fn limit_controls(entry: &gtk::Entry, dropdown: &gtk::DropDown) -> gtk::Box {
+    let controls = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .build();
+    controls.append(entry);
+    controls.append(dropdown);
+    controls
+}
+
+pub(crate) struct ApplicationUpdate<'a> {
+    pub applications: &'a [ApplicationSnapshot],
+    pub filter: ApplicationFilter,
+    pub search_query: &'a str,
+    pub rules: &'a [Rule],
+    pub apps_button: &'a gtk::ToggleButton,
+    pub services_button: &'a gtk::ToggleButton,
+    pub force_collapse: bool,
+}
+
+pub(crate) fn update_application_rows(rows: &[ApplicationRow], update: ApplicationUpdate<'_>) {
+    update_application_filter_counts(
+        update.apps_button,
+        update.services_button,
+        update.applications,
+    );
+
+    let filtered_applications = update
+        .applications
         .iter()
-        .filter(|application| match filter {
+        .filter(|application| match update.filter {
             ApplicationFilter::Apps => !is_service_application(application),
             ApplicationFilter::Services => is_service_application(application),
         })
-        .filter(|application| application_matches_search(application, search_query))
+        .filter(|application| application_matches_search(application, update.search_query))
         .collect::<Vec<_>>();
 
     for (widgets, application) in rows.iter().zip(filtered_applications.iter()) {
         let identity_key = application.identity.to_string();
-        let identity_changed = force_collapse
+        let identity_changed = update.force_collapse
             || widgets.identity_key.borrow().as_deref() != Some(identity_key.as_str());
         if identity_changed {
             widgets.identity_key.replace(Some(identity_key));
+            widgets.identity.replace(Some(application.identity.clone()));
         }
         widgets.row.set_title(&application.display_name);
         widgets
@@ -94,6 +297,7 @@ pub(crate) fn update_application_rows(
             application.download_rate_bps,
             application.upload_rate_bps,
         ));
+        update_rule_controls(widgets, application, update.rules);
         update_process_rows(&widgets.process_list, &application.processes);
         widgets
             .row
@@ -110,6 +314,7 @@ pub(crate) fn update_application_rows(
         widgets.summary.set_text("");
         clear_box(&widgets.process_list);
         widgets.identity_key.replace(None);
+        widgets.identity.replace(None);
         widgets.row.set_enable_expansion(false);
         widgets.row.set_expanded(false);
         widgets.row.set_visible(false);
@@ -137,6 +342,7 @@ pub(crate) fn clear_application_rows(rows: &[ApplicationRow]) {
         widgets.summary.set_text("");
         clear_box(&widgets.process_list);
         widgets.identity_key.replace(None);
+        widgets.identity.replace(None);
         widgets.row.set_enable_expansion(false);
         widgets.row.set_expanded(false);
         widgets.row.set_visible(false);
@@ -308,6 +514,31 @@ mod tests {
         assert!(application_matches_search(&application, "app.slice"));
         assert!(application_matches_search(&application, "codex"));
         assert!(!application_matches_search(&application, "steam"));
+    }
+
+    #[test]
+    fn finds_application_rule_limit_by_identity_and_direction() {
+        let identity = AppIdentity::ProcessName("example".to_string());
+        let rules = vec![Rule {
+            id: "application-download-proc:example".to_string(),
+            target: RuleTarget::Application(identity.clone()),
+            direction: Direction::Download,
+            limit: LimitMode::Rate {
+                bytes_per_second: 1024,
+                burst_bytes: None,
+            },
+            priority: 100,
+            enabled: true,
+        }];
+
+        assert_eq!(
+            application_rule_limit(&identity, Direction::Download, &rules),
+            Some(1024)
+        );
+        assert_eq!(
+            application_rule_limit(&identity, Direction::Upload, &rules),
+            None
+        );
     }
 
     fn application_snapshot(uid: u32, cgroup_path: &str) -> ApplicationSnapshot {

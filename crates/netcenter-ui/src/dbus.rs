@@ -1,4 +1,4 @@
-use netcenter_core::{ApplicationSnapshot, Direction, LimitMode, Rule, RuleTarget};
+use netcenter_core::{AppIdentity, ApplicationSnapshot, Direction, LimitMode, Rule, RuleTarget};
 use std::sync::mpsc;
 use zbus::proxy;
 
@@ -24,6 +24,7 @@ pub(crate) struct ServiceSnapshot {
     pub interface: String,
     pub upload_limit: Option<u64>,
     pub download_limit: Option<u64>,
+    pub rules: Vec<Rule>,
     pub applications: Vec<ApplicationSnapshot>,
 }
 
@@ -51,6 +52,27 @@ pub(crate) fn apply_global_limits(
 pub(crate) fn remove_global_limits(sender: mpsc::Sender<UiMessage>) {
     run_async(sender, |runtime| {
         UiMessage::Mutation(runtime.block_on(clear_global_limits()))
+    });
+}
+
+pub(crate) fn apply_application_limits(
+    sender: mpsc::Sender<UiMessage>,
+    identity: AppIdentity,
+    download_limit: Option<String>,
+    upload_limit: Option<String>,
+) {
+    run_async(sender, move |runtime| {
+        UiMessage::Mutation(runtime.block_on(set_application_limits(
+            identity,
+            download_limit,
+            upload_limit,
+        )))
+    });
+}
+
+pub(crate) fn remove_application_limits(sender: mpsc::Sender<UiMessage>, identity: AppIdentity) {
+    run_async(sender, move |runtime| {
+        UiMessage::Mutation(runtime.block_on(clear_application_limits(identity)))
     });
 }
 
@@ -118,6 +140,7 @@ async fn fetch_snapshot() -> Result<ServiceSnapshot, String> {
         interface,
         upload_limit,
         download_limit,
+        rules,
         applications,
     })
 }
@@ -190,4 +213,78 @@ async fn clear_global_limit(direction: Direction) -> Result<String, String> {
     } else {
         Ok(format!("No global {} limit was stored.", direction))
     }
+}
+
+async fn set_application_limits(
+    identity: AppIdentity,
+    download_limit: Option<String>,
+    upload_limit: Option<String>,
+) -> Result<String, String> {
+    if download_limit.is_none() && upload_limit.is_none() {
+        return Err("Enter at least one limit value before applying the rule.".to_string());
+    }
+    match download_limit {
+        Some(limit) => set_application_limit(identity.clone(), Direction::Download, limit).await?,
+        None => clear_application_limit(identity.clone(), Direction::Download).await?,
+    };
+    match upload_limit {
+        Some(limit) => set_application_limit(identity.clone(), Direction::Upload, limit).await?,
+        None => clear_application_limit(identity.clone(), Direction::Upload).await?,
+    };
+    Ok("Saved application traffic rule. Enforcement is not implemented yet.".to_string())
+}
+
+async fn set_application_limit(
+    identity: AppIdentity,
+    direction: Direction,
+    limit: String,
+) -> Result<String, String> {
+    let bytes_per_second = netcenter_core::parse_bandwidth(&limit)?;
+    let rule = Rule {
+        id: application_rule_id(&identity, direction),
+        target: RuleTarget::Application(identity),
+        direction,
+        limit: LimitMode::Rate {
+            bytes_per_second,
+            burst_bytes: None,
+        },
+        priority: 100,
+        enabled: true,
+    };
+    let proxy = manager_proxy().await?;
+    proxy
+        .set_rule(&serde_json::to_string(&rule).map_err(|error| error.to_string())?)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(format!("Saved application {direction} limit: {limit}"))
+}
+
+async fn clear_application_limits(identity: AppIdentity) -> Result<String, String> {
+    clear_application_limit(identity.clone(), Direction::Download).await?;
+    clear_application_limit(identity, Direction::Upload).await?;
+    Ok("Removed application traffic rule.".to_string())
+}
+
+async fn clear_application_limit(
+    identity: AppIdentity,
+    direction: Direction,
+) -> Result<String, String> {
+    let proxy = manager_proxy().await?;
+    let rule_id = application_rule_id(&identity, direction);
+    proxy
+        .remove_rule(&rule_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(format!("Removed application {direction} limit."))
+}
+
+pub(crate) fn application_rule_id(identity: &AppIdentity, direction: Direction) -> String {
+    format!(
+        "application-{}-{}",
+        match direction {
+            Direction::Upload => "upload",
+            Direction::Download => "download",
+        },
+        identity
+    )
 }
