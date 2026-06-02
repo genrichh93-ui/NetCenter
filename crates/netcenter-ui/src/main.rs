@@ -89,45 +89,88 @@ fn build_ui(app: &adw::Application) {
         .build();
     overview.add(&interface_row);
 
-    let upload_row = adw::ActionRow::builder()
-        .title("Global upload limit")
+    let traffic_row = adw::ActionRow::builder()
+        .title("Global traffic limits")
         .subtitle("Waiting for service...")
-        .icon_name("network-transmit-symbolic")
+        .icon_name("network-workgroup-symbolic")
         .build();
     let upload_badge = gtk::Label::builder()
         .label("Unknown")
         .css_classes(["pill"])
         .valign(gtk::Align::Center)
         .build();
-    upload_row.add_suffix(&upload_badge);
-    overview.add(&upload_row);
-
-    let download_row = adw::ActionRow::builder()
-        .title("Global download limit (Experimental)")
-        .subtitle("Waiting for service...")
-        .icon_name("network-receive-symbolic")
-        .build();
     let download_badge = gtk::Label::builder()
         .label("Unknown")
         .css_classes(["pill"])
         .valign(gtk::Align::Center)
         .build();
-    download_row.add_suffix(&download_badge);
-    overview.add(&download_row);
+    let traffic_summary = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(10)
+        .valign(gtk::Align::Center)
+        .build();
+    traffic_summary.append(&gtk::Image::from_icon_name("network-receive-symbolic"));
+    traffic_summary.append(&gtk::Label::new(Some("Download")));
+    traffic_summary.append(&download_badge);
+    traffic_summary.append(
+        &gtk::Separator::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .build(),
+    );
+    traffic_summary.append(&gtk::Image::from_icon_name("network-transmit-symbolic"));
+    traffic_summary.append(&gtk::Label::new(Some("Upload")));
+    traffic_summary.append(&upload_badge);
+    traffic_row.add_suffix(&traffic_summary);
+    overview.add(&traffic_row);
 
     let control_group = adw::PreferencesGroup::builder()
-        .title("Controls")
+        .title("Global traffic limits")
         .description(
-            "Upload only: this limits outgoing traffic. Downloads are not affected. Changes are authorized by the desktop authentication agent.",
+            "Upload and download are configured independently. Changes are authorized by the desktop authentication agent.",
         )
         .build();
     content.append(&control_group);
 
-    let control_row = adw::ActionRow::builder()
-        .title("Global upload limit")
-        .subtitle("Limit outgoing traffic on the default interface")
-        .icon_name("network-transmit-symbolic")
+    let limits_card = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .css_classes(["card"])
         .build();
+    control_group.add(&limits_card);
+
+    let download_panel = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(10)
+        .hexpand(true)
+        .margin_start(16)
+        .margin_end(16)
+        .margin_top(14)
+        .margin_bottom(14)
+        .build();
+    let download_title = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .build();
+    download_title.append(&gtk::Image::from_icon_name("network-receive-symbolic"));
+    download_title.append(
+        &gtk::Label::builder()
+            .label("Download")
+            .css_classes(["heading"])
+            .build(),
+    );
+    download_title.append(
+        &gtk::Label::builder()
+            .label("Experimental")
+            .css_classes(["warning", "pill"])
+            .build(),
+    );
+    download_panel.append(&download_title);
+    download_panel.append(
+        &gtk::Label::builder()
+            .label("Best effort through an IFB redirect")
+            .xalign(0.0)
+            .css_classes(["dim-label"])
+            .build(),
+    );
     let limit_entry = gtk::Entry::builder()
         .placeholder_text("1")
         .input_purpose(gtk::InputPurpose::Number)
@@ -146,17 +189,15 @@ fn build_ui(app: &adw::Application) {
         .label("Remove")
         .valign(gtk::Align::Center)
         .build();
-    control_row.add_suffix(&limit_entry);
-    control_row.add_suffix(&unit_dropdown);
-    control_row.add_suffix(&apply_button);
-    control_row.add_suffix(&clear_button);
-    control_group.add(&control_row);
-
-    let download_control_row = adw::ActionRow::builder()
-        .title("Global download limit (Experimental)")
-        .subtitle("Best effort: limits incoming traffic through an IFB redirect")
-        .icon_name("network-receive-symbolic")
+    let upload_controls = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
         .build();
+    upload_controls.append(&limit_entry);
+    upload_controls.append(&unit_dropdown);
+    upload_controls.append(&apply_button);
+    upload_controls.append(&clear_button);
+
     let download_entry = gtk::Entry::builder()
         .placeholder_text("25")
         .input_purpose(gtk::InputPurpose::Number)
@@ -175,11 +216,52 @@ fn build_ui(app: &adw::Application) {
         .label("Remove")
         .valign(gtk::Align::Center)
         .build();
-    download_control_row.add_suffix(&download_entry);
-    download_control_row.add_suffix(&download_dropdown);
-    download_control_row.add_suffix(&download_apply_button);
-    download_control_row.add_suffix(&download_clear_button);
-    control_group.add(&download_control_row);
+    let download_controls = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .build();
+    download_controls.append(&download_entry);
+    download_controls.append(&download_dropdown);
+    download_controls.append(&download_apply_button);
+    download_controls.append(&download_clear_button);
+    download_panel.append(&download_controls);
+    limits_card.append(&download_panel);
+    limits_card.append(
+        &gtk::Separator::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .build(),
+    );
+
+    let upload_panel = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(10)
+        .hexpand(true)
+        .margin_start(16)
+        .margin_end(16)
+        .margin_top(14)
+        .margin_bottom(14)
+        .build();
+    let upload_title = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .build();
+    upload_title.append(&gtk::Image::from_icon_name("network-transmit-symbolic"));
+    upload_title.append(
+        &gtk::Label::builder()
+            .label("Upload")
+            .css_classes(["heading"])
+            .build(),
+    );
+    upload_panel.append(&upload_title);
+    upload_panel.append(
+        &gtk::Label::builder()
+            .label("Precise shaping through a CAKE queue")
+            .xalign(0.0)
+            .css_classes(["dim-label"])
+            .build(),
+    );
+    upload_panel.append(&upload_controls);
+    limits_card.append(&upload_panel);
 
     let feedback = gtk::Label::builder()
         .label("Application telemetry and per-application rules are the next implementation step.")
@@ -192,8 +274,8 @@ fn build_ui(app: &adw::Application) {
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .content(&main_box)
-        .default_width(700)
-        .default_height(420)
+        .default_width(900)
+        .default_height(460)
         .build();
 
     let (sender, receiver) = mpsc::channel::<UiMessage>();
@@ -254,25 +336,22 @@ fn build_ui(app: &adw::Application) {
                 UiMessage::Snapshot(Ok(snapshot)) => {
                     service_row.set_subtitle(&format!("Online, version {}", snapshot.version));
                     interface_row.set_subtitle(&snapshot.interface);
+                    traffic_row.set_subtitle("Download best effort via IFB • Upload via CAKE");
                     if let Some(limit) = snapshot.upload_limit {
-                        upload_row.set_subtitle("Active CAKE shaping rule");
                         upload_badge.set_text(&netcenter_core::format_bandwidth(limit));
                         upload_badge.set_css_classes(&["warning", "pill"]);
                         let value = editable_bandwidth(limit, unit_dropdown.selected());
                         limit_entry.set_text(&value);
                     } else {
-                        upload_row.set_subtitle("No stored shaping rule");
                         upload_badge.set_text("Unlimited");
                         upload_badge.set_css_classes(&["success", "pill"]);
                     }
                     if let Some(limit) = snapshot.download_limit {
-                        download_row.set_subtitle("Active IFB + CAKE best-effort shaping rule");
                         download_badge.set_text(&netcenter_core::format_bandwidth(limit));
                         download_badge.set_css_classes(&["warning", "pill"]);
                         let value = editable_bandwidth(limit, download_dropdown.selected());
                         download_entry.set_text(&value);
                     } else {
-                        download_row.set_subtitle("No stored shaping rule");
                         download_badge.set_text("Unlimited");
                         download_badge.set_css_classes(&["success", "pill"]);
                     }
@@ -280,10 +359,9 @@ fn build_ui(app: &adw::Application) {
                 UiMessage::Snapshot(Err(error)) => {
                     service_row.set_subtitle(&format!("Offline or inaccessible: {error}"));
                     interface_row.set_subtitle("Unavailable");
-                    upload_row.set_subtitle("Unavailable while netcenterd is offline");
+                    traffic_row.set_subtitle("Unavailable while netcenterd is offline");
                     upload_badge.set_text("Offline");
                     upload_badge.set_css_classes(&["error", "pill"]);
-                    download_row.set_subtitle("Unavailable while netcenterd is offline");
                     download_badge.set_text("Offline");
                     download_badge.set_css_classes(&["error", "pill"]);
                 }
