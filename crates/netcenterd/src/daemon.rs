@@ -2,6 +2,7 @@ use crate::applications::collect_applications;
 use crate::state::{
     DaemonState, GLOBAL_DOWNLOAD_RULE_ID, GLOBAL_UPLOAD_RULE_ID, validate_global_rule,
 };
+use crate::telemetry::ApplicationTrafficSampler;
 use crate::traffic_control::{TrafficControl, default_interface};
 use netcenter_core::Direction;
 use std::process::Command;
@@ -40,6 +41,7 @@ fn authorize_rule_change(header: &Header<'_>) -> Result<(), zbus::fdo::Error> {
 
 pub struct NetCenterManager {
     pub state: Arc<Mutex<DaemonState>>,
+    pub telemetry: std::sync::Mutex<ApplicationTrafficSampler>,
     pub traffic_control: TrafficControl,
 }
 
@@ -60,7 +62,11 @@ impl NetCenterManager {
     }
 
     async fn get_applications(&self) -> Result<String, zbus::fdo::Error> {
-        let applications = collect_applications().map_err(zbus::fdo::Error::Failed)?;
+        let mut applications = collect_applications().map_err(zbus::fdo::Error::Failed)?;
+        self.telemetry
+            .lock()
+            .map_err(|_| zbus::fdo::Error::Failed("telemetry sampler lock poisoned".to_string()))?
+            .enrich(&mut applications);
         serde_json::to_string(&applications)
             .map_err(|e| zbus::fdo::Error::Failed(format!("failed to serialize applications: {e}")))
     }

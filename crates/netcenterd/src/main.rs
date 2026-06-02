@@ -1,10 +1,12 @@
 mod applications;
 mod daemon;
 mod state;
+mod telemetry;
 mod traffic_control;
 
 use crate::daemon::NetCenterManager;
 use crate::state::{DaemonState, state_path};
+use crate::telemetry::ApplicationTrafficSampler;
 use crate::traffic_control::{TrafficControl, reapply_persisted_rules};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -28,6 +30,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let manager = NetCenterManager {
         state,
+        telemetry: std::sync::Mutex::new(ApplicationTrafficSampler::default()),
         traffic_control,
     };
     let _connection = zbus::connection::Builder::system()?

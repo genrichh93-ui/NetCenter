@@ -215,7 +215,7 @@ fn build_ui(app: &adw::Application) {
     let applications_group = adw::PreferencesGroup::builder()
         .title("Applications")
         .description(
-            "Processes with active network sockets. Live rates are the next telemetry step.",
+            "Processes with active network sockets. Live rates cover active non-loopback TCP sockets.",
         )
         .vexpand(true)
         .build();
@@ -493,6 +493,11 @@ fn build_ui(app: &adw::Application) {
         }
         glib::ControlFlow::Continue
     });
+    let telemetry_sender = sender.clone();
+    glib::timeout_add_local(Duration::from_secs(1), move || {
+        request_snapshot(telemetry_sender.clone());
+        glib::ControlFlow::Continue
+    });
 
     window.present();
 }
@@ -580,9 +585,10 @@ fn update_application_rows(
         widgets
             .row
             .set_subtitle(&format_application_subtitle(application));
-        widgets
-            .summary
-            .set_text(&format!("{} PID(s)", application.pids.len()));
+        widgets.summary.set_text(&format_traffic_rates(
+            application.download_rate_bps,
+            application.upload_rate_bps,
+        ));
         update_process_rows(&widgets.process_list, &application.processes);
         widgets
             .row
@@ -730,7 +736,30 @@ fn format_process_subtitle(process: &ProcessSnapshot) -> String {
     } else {
         &process.exe_path
     };
-    format!("{exe_path} • {parent}")
+    format!(
+        "{exe_path} • {parent} • {}",
+        format_traffic_rates(process.download_rate_bps, process.upload_rate_bps)
+    )
+}
+
+fn format_traffic_rates(download_bytes_per_second: u64, upload_bytes_per_second: u64) -> String {
+    format!(
+        "↓ {}   ↑ {}",
+        format_traffic_rate(download_bytes_per_second),
+        format_traffic_rate(upload_bytes_per_second)
+    )
+}
+
+fn format_traffic_rate(bytes_per_second: u64) -> String {
+    let bits_per_second = bytes_per_second.saturating_mul(8);
+    if bits_per_second >= 1_000_000 {
+        format!(
+            "{} Mbit/s",
+            format_decimal(bits_per_second as f64 / 1_000_000.0)
+        )
+    } else {
+        format!("{} Kbit/s", format_decimal(bits_per_second as f64 / 1000.0))
+    }
 }
 
 fn format_application_subtitle(application: &ApplicationSnapshot) -> String {
@@ -941,6 +970,12 @@ mod tests {
     }
 
     #[test]
+    fn formats_live_traffic_rates_in_decimal_bits() {
+        assert_eq!(format_traffic_rate(3_125_000), "25 Mbit/s");
+        assert_eq!(format_traffic_rate(125), "1 Kbit/s");
+    }
+
+    #[test]
     fn classifies_systemd_units_as_services() {
         let application = application_snapshot(1000, "/system.slice/NetworkManager.service");
         assert!(is_service_application(&application));
@@ -983,6 +1018,10 @@ mod tests {
             name: "codex".to_string(),
             exe_path: "/usr/bin/codex".to_string(),
             network_active: true,
+            upload_bytes_total: 0,
+            download_bytes_total: 0,
+            upload_rate_bps: 0,
+            download_rate_bps: 0,
         });
         assert!(application_matches_search(&application, "example"));
         assert!(application_matches_search(&application, "usr/bin"));

@@ -4,6 +4,7 @@ use std::fs;
 use std::num::NonZeroU32;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 pub fn collect_applications() -> Result<Vec<ApplicationSnapshot>, String> {
     collect_applications_from_proc(Path::new("/proc"))
@@ -11,6 +12,7 @@ pub fn collect_applications() -> Result<Vec<ApplicationSnapshot>, String> {
 
 fn collect_applications_from_proc(proc_root: &Path) -> Result<Vec<ApplicationSnapshot>, String> {
     let network_inodes = network_socket_inodes(proc_root);
+    let socket_traffic = tcp_socket_traffic();
     let mut processes = Vec::new();
 
     for entry in fs::read_dir(proc_root)
@@ -28,6 +30,18 @@ fn collect_applications_from_proc(proc_root: &Path) -> Result<Vec<ApplicationSna
         let process_path = entry.path();
         let sockets = process_socket_inodes(&process_path);
         let network_active = !sockets.is_disjoint(&network_inodes);
+        let traffic = sockets
+            .iter()
+            .filter_map(|inode| socket_traffic.get(inode))
+            .fold(TrafficTotals::default(), |mut totals, socket| {
+                totals.upload_bytes = totals.upload_bytes.saturating_add(socket.upload_bytes);
+                totals.download_bytes = totals.download_bytes.saturating_add(socket.download_bytes);
+                totals
+            });
+        let socket_traffic = sockets
+            .iter()
+            .filter_map(|inode| socket_traffic.get(inode).map(|traffic| (*inode, *traffic)))
+            .collect();
 
         let Ok(metadata) = fs::metadata(&process_path) else {
             continue;
@@ -55,6 +69,8 @@ fn collect_applications_from_proc(proc_root: &Path) -> Result<Vec<ApplicationSna
             cmdline: read_cmdline(&process_path),
             uid: metadata.uid(),
             cgroup_path: read_cgroup_path(&process_path).unwrap_or_default(),
+            traffic,
+            socket_traffic,
         });
     }
 
@@ -120,6 +136,8 @@ fn collect_applications_from_proc(proc_root: &Path) -> Result<Vec<ApplicationSna
                     cgroup_path: first_process.cgroup_path.clone(),
                     pids: Vec::new(),
                     processes: Vec::new(),
+                    traffic: TrafficTotals::default(),
+                    accounted_socket_inodes: HashSet::new(),
                 });
             for process in matched_processes {
                 accumulator.add_process_detail(process);
@@ -164,6 +182,8 @@ fn collect_applications_from_proc(proc_root: &Path) -> Result<Vec<ApplicationSna
                 cgroup_path: process.cgroup_path.clone(),
                 pids: Vec::new(),
                 processes: Vec::new(),
+                traffic: TrafficTotals::default(),
+                accounted_socket_inodes: HashSet::new(),
             })
             .add_network_process(process);
     }
@@ -180,8 +200,8 @@ fn collect_applications_from_proc(proc_root: &Path) -> Result<Vec<ApplicationSna
                 uid: app.uid,
                 cgroup_path: app.cgroup_path,
                 pids: app.pids,
-                upload_bytes_total: 0,
-                download_bytes_total: 0,
+                upload_bytes_total: app.traffic.upload_bytes,
+                download_bytes_total: app.traffic.download_bytes,
                 upload_rate_bps: 0,
                 download_rate_bps: 0,
                 matched_rule_ids: Vec::new(),
@@ -210,6 +230,8 @@ struct NetworkProcess {
     cmdline: Vec<String>,
     uid: u32,
     cgroup_path: String,
+    traffic: TrafficTotals,
+    socket_traffic: Vec<(u64, TrafficTotals)>,
 }
 
 impl NetworkProcess {
@@ -220,6 +242,10 @@ impl NetworkProcess {
             name: self.name.clone(),
             exe_path: self.exe_path_for_display.clone(),
             network_active: self.network_active,
+            upload_bytes_total: self.traffic.upload_bytes,
+            download_bytes_total: self.traffic.download_bytes,
+            upload_rate_bps: 0,
+            download_rate_bps: 0,
         }
     }
 }
@@ -251,6 +277,8 @@ struct ApplicationAccumulator {
     cgroup_path: String,
     pids: Vec<u32>,
     processes: Vec<ProcessSnapshot>,
+    traffic: TrafficTotals,
+    accounted_socket_inodes: HashSet<u64>,
 }
 
 impl ApplicationAccumulator {
@@ -261,6 +289,18 @@ impl ApplicationAccumulator {
 
     fn add_network_pid(&mut self, process: &NetworkProcess) {
         self.pids.push(process.pid.get());
+        for (inode, traffic) in &process.socket_traffic {
+            if self.accounted_socket_inodes.insert(*inode) {
+                self.traffic.upload_bytes = self
+                    .traffic
+                    .upload_bytes
+                    .saturating_add(traffic.upload_bytes);
+                self.traffic.download_bytes = self
+                    .traffic
+                    .download_bytes
+                    .saturating_add(traffic.download_bytes);
+            }
+        }
     }
 
     fn add_process_detail(&mut self, process: &NetworkProcess) {
@@ -321,6 +361,8 @@ fn group_processes_by_app_ancestor(
                 cgroup_path: process.cgroup_path.clone(),
                 pids: Vec::new(),
                 processes: Vec::new(),
+                traffic: TrafficTotals::default(),
+                accounted_socket_inodes: HashSet::new(),
             });
         for chain_process in process_chain_to_ancestor(
             process.pid.get(),
@@ -410,6 +452,8 @@ fn group_launcher_processes(
                 cgroup_path: process.cgroup_path.clone(),
                 pids: Vec::new(),
                 processes: Vec::new(),
+                traffic: TrafficTotals::default(),
+                accounted_socket_inodes: HashSet::new(),
             })
             .add_network_process(process);
         claimed_pids.insert(process.pid.get());
@@ -448,6 +492,62 @@ fn network_socket_inodes(proc_root: &Path) -> HashSet<u64> {
         .filter_map(|name| fs::read_to_string(proc_root.join("net").join(name)).ok())
         .flat_map(|content| parse_proc_net_socket_inodes(&content))
         .collect()
+}
+
+#[derive(Clone, Copy, Default)]
+struct TrafficTotals {
+    upload_bytes: u64,
+    download_bytes: u64,
+}
+
+fn tcp_socket_traffic() -> HashMap<u64, TrafficTotals> {
+    let Ok(output) = Command::new("ss").args(["-tinpeH"]).output() else {
+        return HashMap::new();
+    };
+    if !output.status.success() {
+        return HashMap::new();
+    }
+    parse_ss_tcp_traffic(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn parse_ss_tcp_traffic(output: &str) -> HashMap<u64, TrafficTotals> {
+    let mut traffic = HashMap::new();
+    let mut socket_inode = None;
+
+    for line in output.lines() {
+        if line.starts_with(char::is_whitespace) {
+            let Some(inode) = socket_inode.take() else {
+                continue;
+            };
+            traffic.insert(
+                inode,
+                TrafficTotals {
+                    upload_bytes: parse_ss_counter(line, "bytes_sent:"),
+                    download_bytes: parse_ss_counter(line, "bytes_received:"),
+                },
+            );
+        } else if is_loopback_ss_socket(line) {
+            socket_inode = None;
+        } else {
+            socket_inode = parse_ss_counter_optional(line, "ino:");
+        }
+    }
+
+    traffic
+}
+
+fn parse_ss_counter(line: &str, prefix: &str) -> u64 {
+    parse_ss_counter_optional(line, prefix).unwrap_or_default()
+}
+
+fn parse_ss_counter_optional(line: &str, prefix: &str) -> Option<u64> {
+    line.split_whitespace()
+        .find_map(|field| field.strip_prefix(prefix))
+        .and_then(|value| value.parse().ok())
+}
+
+fn is_loopback_ss_socket(line: &str) -> bool {
+    line.contains("127.0.0.1:") || line.contains("[::1]:")
 }
 
 fn parse_proc_net_socket_inodes(content: &str) -> HashSet<u64> {
@@ -539,6 +639,59 @@ mod tests {
     }
 
     #[test]
+    fn parses_tcp_socket_traffic_from_ss() {
+        let output = "\
+ESTAB 0 0 192.168.1.2:12345 203.0.113.1:443 uid:1000 ino:98765 sk:1 <->
+\t ts bytes_sent:1234 bytes_received:5678 segs_out:1 segs_in:1\n";
+        let traffic = parse_ss_tcp_traffic(output);
+        let socket = traffic
+            .get(&98765)
+            .expect("socket traffic should be parsed");
+        assert_eq!(socket.upload_bytes, 1234);
+        assert_eq!(socket.download_bytes, 5678);
+    }
+
+    #[test]
+    fn ignores_loopback_tcp_socket_traffic() {
+        let output = "\
+ESTAB 0 0 127.0.0.1:12345 127.0.0.1:54321 uid:1000 ino:98765 sk:1 <->
+\t ts bytes_sent:1234 bytes_received:5678 segs_out:1 segs_in:1\n";
+        assert!(parse_ss_tcp_traffic(output).is_empty());
+    }
+
+    #[test]
+    fn counts_shared_socket_only_once_per_application() {
+        let mut first = network_process(10, "example", "/usr/bin/example");
+        first.socket_traffic = vec![(
+            98765,
+            TrafficTotals {
+                upload_bytes: 1234,
+                download_bytes: 5678,
+            },
+        )];
+        let mut second = network_process(11, "example", "/usr/bin/example");
+        second.socket_traffic = first.socket_traffic.clone();
+        let mut application = ApplicationAccumulator {
+            identity: AppIdentity::ProcessName("example".to_string()),
+            display_name: "example".to_string(),
+            icon_name: None,
+            primary_exe_path: "/usr/bin/example".to_string(),
+            uid: 1000,
+            cgroup_path: String::new(),
+            pids: Vec::new(),
+            processes: Vec::new(),
+            traffic: TrafficTotals::default(),
+            accounted_socket_inodes: HashSet::new(),
+        };
+
+        application.add_network_pid(&first);
+        application.add_network_pid(&second);
+
+        assert_eq!(application.traffic.upload_bytes, 1234);
+        assert_eq!(application.traffic.download_bytes, 5678);
+    }
+
+    #[test]
     fn reads_null_separated_cmdline() {
         let temp_dir =
             std::env::temp_dir().join(format!("netcenter-cmdline-test-{}", std::process::id()));
@@ -583,6 +736,8 @@ mod tests {
             cmdline: vec![name.to_string()],
             uid: 1000,
             cgroup_path: "/user.slice/user-1000.slice/app.slice".to_string(),
+            traffic: TrafficTotals::default(),
+            socket_traffic: Vec::new(),
         }
     }
 

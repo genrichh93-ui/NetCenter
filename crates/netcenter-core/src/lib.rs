@@ -125,6 +125,14 @@ pub struct ProcessSnapshot {
     pub name: String,
     pub exe_path: String,
     pub network_active: bool,
+    #[serde(default)]
+    pub upload_bytes_total: u64,
+    #[serde(default)]
+    pub download_bytes_total: u64,
+    #[serde(default)]
+    pub upload_rate_bps: u64,
+    #[serde(default)]
+    pub download_rate_bps: u64,
 }
 
 /// Parses a human-readable bandwidth string into bytes per second.
@@ -223,5 +231,21 @@ mod tests {
         assert_eq!(format_bandwidth(1024), "1.0 KiB/s");
         assert_eq!(format_bandwidth(1536), "1.5 KiB/s");
         assert_eq!(format_bandwidth(1_048_576), "1.0 MiB/s");
+    }
+
+    #[test]
+    fn process_snapshot_accepts_legacy_json_without_traffic_fields() {
+        let snapshot: ProcessSnapshot = serde_json::from_str(
+            r#"{
+                "pid": 42,
+                "parent_pid": null,
+                "name": "example",
+                "exe_path": "/usr/bin/example",
+                "network_active": true
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(snapshot.upload_rate_bps, 0);
+        assert_eq!(snapshot.download_rate_bps, 0);
     }
 }
