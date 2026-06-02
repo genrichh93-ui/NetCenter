@@ -334,9 +334,7 @@ fn collect_applications_from_proc(proc_root: &Path) -> Result<Vec<ApplicationSna
         };
         let process_path = entry.path();
         let sockets = process_socket_inodes(&process_path);
-        if sockets.is_disjoint(&network_inodes) {
-            continue;
-        }
+        let network_active = !sockets.is_disjoint(&network_inodes);
 
         let metadata = match fs::metadata(&process_path) {
             Ok(metadata) => metadata,
@@ -358,6 +356,7 @@ fn collect_applications_from_proc(proc_root: &Path) -> Result<Vec<ApplicationSna
         processes.push(NetworkProcess {
             pid,
             parent_pid,
+            network_active,
             exe_path_for_matching,
             exe_path_for_display,
             name: command,
@@ -385,7 +384,14 @@ fn collect_applications_from_proc(proc_root: &Path) -> Result<Vec<ApplicationSna
             continue;
         }
 
-        let first_process = matched_processes[0];
+        let Some(first_process) = matched_processes
+            .iter()
+            .find(|process| process.network_active)
+            .copied()
+            .or_else(|| matched_processes.first().copied())
+        else {
+            continue;
+        };
         let identity = AppIdentity::DesktopId(app.id.to_string());
         let key = identity.to_string();
         let primary_exe_path = app
@@ -394,19 +400,7 @@ fn collect_applications_from_proc(proc_root: &Path) -> Result<Vec<ApplicationSna
             .map(|exec| exec.to_string())
             .unwrap_or_else(|| first_process.exe_path_for_display.clone());
 
-        let accumulator = applications
-            .entry(key)
-            .or_insert_with(|| ApplicationAccumulator {
-                identity,
-                display_name: app.name.to_string(),
-                icon_name: app.icon.as_ref().map(|icon| icon.to_string()),
-                primary_exe_path: primary_exe_path.clone(),
-                uid: first_process.uid,
-                cgroup_path: first_process.cgroup_path.clone(),
-                pids: Vec::new(),
-            });
         for process in matched_processes {
-            claimed_pids.insert(process.pid.get());
             process_app_groups.insert(
                 process.pid.get(),
                 ApplicationGroup {
@@ -416,7 +410,22 @@ fn collect_applications_from_proc(proc_root: &Path) -> Result<Vec<ApplicationSna
                     primary_exe_path: primary_exe_path.clone(),
                 },
             );
-            accumulator.pids.push(process.pid.get());
+            if process.network_active {
+                let accumulator =
+                    applications
+                        .entry(key.clone())
+                        .or_insert_with(|| ApplicationAccumulator {
+                            identity: identity.clone(),
+                            display_name: app.name.to_string(),
+                            icon_name: app.icon.as_ref().map(|icon| icon.to_string()),
+                            primary_exe_path: primary_exe_path.clone(),
+                            uid: process.uid,
+                            cgroup_path: process.cgroup_path.clone(),
+                            pids: Vec::new(),
+                        });
+                claimed_pids.insert(process.pid.get());
+                accumulator.pids.push(process.pid.get());
+            }
         }
     }
 
@@ -430,6 +439,7 @@ fn collect_applications_from_proc(proc_root: &Path) -> Result<Vec<ApplicationSna
 
     for process in processes
         .iter()
+        .filter(|process| process.network_active)
         .filter(|process| !claimed_pids.contains(&process.pid.get()))
     {
         let display_name =
@@ -500,6 +510,7 @@ struct ApplicationAccumulator {
 struct NetworkProcess {
     pid: NonZeroU32,
     parent_pid: Option<u32>,
+    network_active: bool,
     exe_path_for_matching: Option<PathBuf>,
     exe_path_for_display: String,
     name: String,
@@ -529,6 +540,7 @@ fn group_processes_by_app_ancestor(
 
     let ancestor_groups = processes
         .iter()
+        .filter(|process| process.network_active)
         .filter(|process| !claimed_pids.contains(&process.pid.get()))
         .filter_map(|process| {
             find_ancestor_app_group(process.pid.get(), &parent_by_pid, process_app_groups)
@@ -583,6 +595,7 @@ fn group_launcher_processes(
 ) {
     let launchers = processes
         .iter()
+        .filter(|process| process.network_active)
         .filter(|process| !claimed_pids.contains(&process.pid.get()))
         .filter_map(|process| launcher_group(process).map(|group| (process, group)))
         .collect::<Vec<_>>();
@@ -1033,10 +1046,10 @@ mod tests {
 
     #[test]
     fn groups_network_child_under_desktop_app_ancestor() {
-        let konsole = network_process_with_parent(10, None, "konsole", "/usr/bin/konsole");
-        let fish = network_process_with_parent(11, Some(10), "fish", "/bin/fish");
-        let node = network_process_with_parent(12, Some(11), "node", "/usr/bin/node");
-        let codex = network_process_with_parent(13, Some(12), "codex", "/usr/bin/codex");
+        let konsole = process_with_parent(10, None, false, "konsole", "/usr/bin/konsole");
+        let fish = process_with_parent(11, Some(10), false, "fish", "/bin/fish");
+        let node = process_with_parent(12, Some(11), false, "node", "/usr/bin/node");
+        let codex = process_with_parent(13, Some(12), true, "codex", "/usr/bin/codex");
         let processes = vec![konsole, fish, node, codex];
         let process_app_groups = HashMap::from([(
             10,
@@ -1061,7 +1074,7 @@ mod tests {
             .get("desktop://org.kde.konsole")
             .expect("descendant process should be grouped under Konsole");
         assert_eq!(group.display_name, "Konsole");
-        assert_eq!(group.pids, vec![11, 12, 13]);
+        assert_eq!(group.pids, vec![13]);
     }
 
     #[test]
@@ -1104,18 +1117,20 @@ mod tests {
     }
 
     fn network_process(pid: u32, name: &str, exe_path: &str) -> NetworkProcess {
-        network_process_with_parent(pid, None, name, exe_path)
+        process_with_parent(pid, None, true, name, exe_path)
     }
 
-    fn network_process_with_parent(
+    fn process_with_parent(
         pid: u32,
         parent_pid: Option<u32>,
+        network_active: bool,
         name: &str,
         exe_path: &str,
     ) -> NetworkProcess {
         NetworkProcess {
             pid: NonZeroU32::new(pid).unwrap(),
             parent_pid,
+            network_active,
             exe_path_for_matching: Some(PathBuf::from(exe_path)),
             exe_path_for_display: exe_path.to_string(),
             name: name.to_string(),
