@@ -73,6 +73,7 @@ fn build_ui(app: &adw::Application) {
     let content = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(18)
+        .vexpand(true)
         .margin_start(24)
         .margin_end(24)
         .margin_top(18)
@@ -214,6 +215,7 @@ fn build_ui(app: &adw::Application) {
         .description(
             "Processes with active network sockets. Live rates are the next telemetry step.",
         )
+        .vexpand(true)
         .build();
     content.append(&applications_group);
 
@@ -245,11 +247,12 @@ fn build_ui(app: &adw::Application) {
     let application_list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
         .css_classes(["boxed-list"])
+        .vexpand(true)
         .build();
     let application_scroller = gtk::ScrolledWindow::builder()
         .child(&application_list)
         .min_content_height(180)
-        .max_content_height(320)
+        .vexpand(true)
         .vscrollbar_policy(gtk::PolicyType::Automatic)
         .hscrollbar_policy(gtk::PolicyType::Never)
         .build();
