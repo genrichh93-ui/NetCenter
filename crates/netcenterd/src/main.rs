@@ -353,9 +353,11 @@ fn collect_applications_from_proc(proc_root: &Path) -> Result<Vec<ApplicationSna
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| "Unknown process".to_string());
+        let parent_pid = read_parent_pid(&process_path);
 
         processes.push(NetworkProcess {
             pid,
+            parent_pid,
             exe_path_for_matching,
             exe_path_for_display,
             name: command,
@@ -373,6 +375,7 @@ fn collect_applications_from_proc(proc_root: &Path) -> Result<Vec<ApplicationSna
     let mut applications = BTreeMap::<String, ApplicationAccumulator>::new();
 
     let installed_apps = app_rummage::installed_apps();
+    let mut process_app_groups = HashMap::<u32, ApplicationGroup>::new();
     for (app, app_pids) in app_rummage::running_apps(&installed_apps, processes.iter()) {
         let matched_processes = app_pids
             .iter()
@@ -397,17 +400,32 @@ fn collect_applications_from_proc(proc_root: &Path) -> Result<Vec<ApplicationSna
                 identity,
                 display_name: app.name.to_string(),
                 icon_name: app.icon.as_ref().map(|icon| icon.to_string()),
-                primary_exe_path,
+                primary_exe_path: primary_exe_path.clone(),
                 uid: first_process.uid,
                 cgroup_path: first_process.cgroup_path.clone(),
                 pids: Vec::new(),
             });
         for process in matched_processes {
             claimed_pids.insert(process.pid.get());
+            process_app_groups.insert(
+                process.pid.get(),
+                ApplicationGroup {
+                    identity: AppIdentity::DesktopId(app.id.to_string()),
+                    display_name: app.name.to_string(),
+                    icon_name: app.icon.as_ref().map(|icon| icon.to_string()),
+                    primary_exe_path: primary_exe_path.clone(),
+                },
+            );
             accumulator.pids.push(process.pid.get());
         }
     }
 
+    group_processes_by_app_ancestor(
+        &processes,
+        &process_app_groups,
+        &mut claimed_pids,
+        &mut applications,
+    );
     group_launcher_processes(&processes, &mut claimed_pids, &mut applications);
 
     for process in processes
@@ -481,12 +499,81 @@ struct ApplicationAccumulator {
 
 struct NetworkProcess {
     pid: NonZeroU32,
+    parent_pid: Option<u32>,
     exe_path_for_matching: Option<PathBuf>,
     exe_path_for_display: String,
     name: String,
     cmdline: Vec<String>,
     uid: u32,
     cgroup_path: String,
+}
+
+#[derive(Clone)]
+struct ApplicationGroup {
+    identity: AppIdentity,
+    display_name: String,
+    icon_name: Option<String>,
+    primary_exe_path: String,
+}
+
+fn group_processes_by_app_ancestor(
+    processes: &[NetworkProcess],
+    process_app_groups: &HashMap<u32, ApplicationGroup>,
+    claimed_pids: &mut HashSet<u32>,
+    applications: &mut BTreeMap<String, ApplicationAccumulator>,
+) {
+    let parent_by_pid = processes
+        .iter()
+        .filter_map(|process| process.parent_pid.map(|parent| (process.pid.get(), parent)))
+        .collect::<HashMap<_, _>>();
+
+    let ancestor_groups = processes
+        .iter()
+        .filter(|process| !claimed_pids.contains(&process.pid.get()))
+        .filter_map(|process| {
+            find_ancestor_app_group(process.pid.get(), &parent_by_pid, process_app_groups)
+                .map(|group| (process, group))
+        })
+        .collect::<Vec<_>>();
+
+    for (process, group) in ancestor_groups {
+        let key = group.identity.to_string();
+        applications
+            .entry(key)
+            .or_insert_with(|| ApplicationAccumulator {
+                identity: group.identity,
+                display_name: group.display_name,
+                icon_name: group.icon_name,
+                primary_exe_path: group.primary_exe_path,
+                uid: process.uid,
+                cgroup_path: process.cgroup_path.clone(),
+                pids: Vec::new(),
+            })
+            .pids
+            .push(process.pid.get());
+        claimed_pids.insert(process.pid.get());
+    }
+}
+
+fn find_ancestor_app_group(
+    pid: u32,
+    parent_by_pid: &HashMap<u32, u32>,
+    process_app_groups: &HashMap<u32, ApplicationGroup>,
+) -> Option<ApplicationGroup> {
+    let mut visited = HashSet::new();
+    let mut current = pid;
+
+    while let Some(parent) = parent_by_pid.get(&current).copied() {
+        if !visited.insert(parent) {
+            return None;
+        }
+        if let Some(group) = process_app_groups.get(&parent) {
+            return Some(group.clone());
+        }
+        current = parent;
+    }
+
+    None
 }
 
 fn group_launcher_processes(
@@ -617,6 +704,20 @@ fn read_cmdline(process_path: &Path) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn read_parent_pid(process_path: &Path) -> Option<u32> {
+    let stat = fs::read_to_string(process_path.join("stat")).ok()?;
+    parse_parent_pid_from_stat(&stat)
+}
+
+fn parse_parent_pid_from_stat(stat: &str) -> Option<u32> {
+    let close_paren = stat.rfind(')')?;
+    stat.get(close_paren + 1..)?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
 }
 
 fn read_cgroup_path(process_path: &Path) -> Option<String> {
@@ -919,6 +1020,51 @@ mod tests {
     }
 
     #[test]
+    fn parses_parent_pid_from_proc_stat() {
+        assert_eq!(
+            parse_parent_pid_from_stat("308924 (codex) S 308917 1 2"),
+            Some(308917)
+        );
+        assert_eq!(
+            parse_parent_pid_from_stat("42 (name with ) paren) S 7 1 2"),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn groups_network_child_under_desktop_app_ancestor() {
+        let konsole = network_process_with_parent(10, None, "konsole", "/usr/bin/konsole");
+        let fish = network_process_with_parent(11, Some(10), "fish", "/bin/fish");
+        let node = network_process_with_parent(12, Some(11), "node", "/usr/bin/node");
+        let codex = network_process_with_parent(13, Some(12), "codex", "/usr/bin/codex");
+        let processes = vec![konsole, fish, node, codex];
+        let process_app_groups = HashMap::from([(
+            10,
+            ApplicationGroup {
+                identity: AppIdentity::DesktopId("org.kde.konsole".to_string()),
+                display_name: "Konsole".to_string(),
+                icon_name: Some("org.kde.konsole".to_string()),
+                primary_exe_path: "/usr/bin/konsole".to_string(),
+            },
+        )]);
+        let mut claimed = HashSet::from([10]);
+        let mut applications = BTreeMap::new();
+
+        group_processes_by_app_ancestor(
+            &processes,
+            &process_app_groups,
+            &mut claimed,
+            &mut applications,
+        );
+
+        let group = applications
+            .get("desktop://org.kde.konsole")
+            .expect("descendant process should be grouped under Konsole");
+        assert_eq!(group.display_name, "Konsole");
+        assert_eq!(group.pids, vec![11, 12, 13]);
+    }
+
+    #[test]
     fn detects_steam_launcher_processes() {
         let process = network_process(
             42,
@@ -958,8 +1104,18 @@ mod tests {
     }
 
     fn network_process(pid: u32, name: &str, exe_path: &str) -> NetworkProcess {
+        network_process_with_parent(pid, None, name, exe_path)
+    }
+
+    fn network_process_with_parent(
+        pid: u32,
+        parent_pid: Option<u32>,
+        name: &str,
+        exe_path: &str,
+    ) -> NetworkProcess {
         NetworkProcess {
             pid: NonZeroU32::new(pid).unwrap(),
+            parent_pid,
             exe_path_for_matching: Some(PathBuf::from(exe_path)),
             exe_path_for_display: exe_path.to_string(),
             name: name.to_string(),
