@@ -189,6 +189,10 @@ impl NetCenterManager {
             .map_err(|e| zbus::fdo::Error::Failed(format!("failed to serialize rules: {e}")))
     }
 
+    async fn get_default_interface(&self) -> Result<String, zbus::fdo::Error> {
+        default_interface().map_err(zbus::fdo::Error::Failed)
+    }
+
     async fn set_rule(&self, rule_json: String) -> Result<bool, zbus::fdo::Error> {
         let rule: Rule = serde_json::from_str(&rule_json)
             .map_err(|e| zbus::fdo::Error::InvalidArgs(format!("invalid rule format: {e}")))?;
