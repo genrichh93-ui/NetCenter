@@ -1,5 +1,5 @@
 use adw::prelude::*;
-use netcenter_core::{Direction, LimitMode, Rule, RuleTarget};
+use netcenter_core::{ApplicationSnapshot, Direction, LimitMode, Rule, RuleTarget};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::mpsc;
@@ -19,6 +19,7 @@ trait NetCenterManager {
     fn get_version(&self) -> zbus::Result<String>;
     fn get_rules(&self) -> zbus::Result<String>;
     fn get_default_interface(&self) -> zbus::Result<String>;
+    fn get_applications(&self) -> zbus::Result<String>;
     fn set_rule(&self, rule_json: &str) -> zbus::Result<bool>;
     fn remove_rule(&self, rule_id: &str) -> zbus::Result<bool>;
 }
@@ -28,6 +29,7 @@ struct ServiceSnapshot {
     interface: String,
     upload_limit: Option<u64>,
     download_limit: Option<u64>,
+    applications: Vec<ApplicationSnapshot>,
 }
 
 enum UiMessage {
@@ -200,8 +202,35 @@ fn build_ui(app: &adw::Application) {
     popover.set_child(Some(&popover_box));
     detail_button.set_popover(Some(&popover));
 
+    let applications_group = adw::PreferencesGroup::builder()
+        .title("Applications")
+        .description(
+            "Processes with active network sockets. Live rates are the next telemetry step.",
+        )
+        .build();
+    content.append(&applications_group);
+    let application_rows = (0..8)
+        .map(|_| {
+            let row = adw::ActionRow::builder()
+                .title("Waiting for telemetry...")
+                .subtitle("")
+                .build();
+            row.add_prefix(&gtk::Image::from_icon_name(
+                "application-x-executable-symbolic",
+            ));
+            let summary = gtk::Label::builder()
+                .css_classes(["dim-label"])
+                .valign(gtk::Align::Center)
+                .build();
+            row.add_suffix(&summary);
+            row.set_visible(false);
+            applications_group.add(&row);
+            (row, summary)
+        })
+        .collect::<Vec<_>>();
+
     let feedback = gtk::Label::builder()
-        .label("Application telemetry and per-application rules are the next implementation step.")
+        .label("Application telemetry is read-only in this build. Per-application rules are next.")
         .wrap(true)
         .xalign(0.0)
         .css_classes(["dim-label"])
@@ -292,6 +321,7 @@ fn build_ui(app: &adw::Application) {
                         download_dropdown.selected(),
                         upload_dropdown.selected(),
                     ));
+                    update_application_rows(&application_rows, &snapshot.applications);
                 }
                 UiMessage::Snapshot(Err(error)) => {
                     service_row.set_subtitle(&format!("Offline or inaccessible: {error}"));
@@ -302,6 +332,7 @@ fn build_ui(app: &adw::Application) {
                     global_enabled.set_active(false);
                     updating_enabled.set(false);
                     rule_summary.set_text("Offline");
+                    clear_application_rows(&application_rows);
                 }
                 UiMessage::Mutation(Ok(message)) => {
                     feedback.set_text(&message);
@@ -372,6 +403,44 @@ fn format_limit_summary(limit: Option<u64>, unit_index: u32) -> String {
     }
 }
 
+fn update_application_rows(
+    rows: &[(adw::ActionRow, gtk::Label)],
+    applications: &[ApplicationSnapshot],
+) {
+    for ((row, summary), application) in rows.iter().zip(applications.iter()) {
+        row.set_title(&application.display_name);
+        row.set_subtitle(&format_application_subtitle(application));
+        summary.set_text(&format!("{} PID(s)", application.pids.len()));
+        row.set_visible(true);
+    }
+    for (row, summary) in rows.iter().skip(applications.len()) {
+        row.set_title("");
+        row.set_subtitle("");
+        summary.set_text("");
+        row.set_visible(false);
+    }
+}
+
+fn clear_application_rows(rows: &[(adw::ActionRow, gtk::Label)]) {
+    for (row, summary) in rows {
+        row.set_title("");
+        row.set_subtitle("");
+        summary.set_text("");
+        row.set_visible(false);
+    }
+}
+
+fn format_application_subtitle(application: &ApplicationSnapshot) -> String {
+    if application.primary_exe_path.is_empty() {
+        format!("uid {} • active sockets detected", application.uid)
+    } else {
+        format!(
+            "{} • uid {} • active sockets detected",
+            application.primary_exe_path, application.uid
+        )
+    }
+}
+
 fn format_decimal(value: f64) -> String {
     let formatted = format!("{value:.3}");
     formatted
@@ -436,6 +505,12 @@ async fn fetch_snapshot() -> Result<ServiceSnapshot, String> {
         .map_err(|error| error.to_string())?;
     let rules_json = proxy.get_rules().await.map_err(|error| error.to_string())?;
     let rules: Vec<Rule> = serde_json::from_str(&rules_json).map_err(|error| error.to_string())?;
+    let applications = match proxy.get_applications().await {
+        Ok(applications_json) => {
+            serde_json::from_str(&applications_json).map_err(|error| error.to_string())?
+        }
+        Err(_) => Vec::new(),
+    };
     let upload_limit = rules
         .iter()
         .find(|rule| rule.id == GLOBAL_UPLOAD_RULE_ID)
@@ -460,6 +535,7 @@ async fn fetch_snapshot() -> Result<ServiceSnapshot, String> {
         interface,
         upload_limit,
         download_limit,
+        applications,
     })
 }
 

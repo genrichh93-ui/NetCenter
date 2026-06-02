@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use netcenter_core::{Direction, LimitMode, Rule, RuleTarget};
+use netcenter_core::{ApplicationSnapshot, Direction, LimitMode, Rule, RuleTarget};
 use std::fs;
 use std::process::Command;
 use zbus::proxy;
@@ -9,7 +9,7 @@ const GLOBAL_DOWNLOAD_RULE_ID: &str = "global-download";
 
 #[derive(Parser)]
 #[command(name = "netcenterctl")]
-#[command(about = "CLI for the NetCenter global-upload prototype")]
+#[command(about = "CLI for the NetCenter bandwidth-control prototype")]
 #[command(version)]
 struct Cli {
     #[command(subcommand)]
@@ -20,7 +20,9 @@ struct Cli {
 enum Commands {
     /// Show daemon connectivity and the active default interface
     Status,
-    /// Manage the currently supported global upload rule
+    /// List applications with active network sockets
+    Applications,
+    /// Manage the currently supported global traffic rules
     Rules {
         #[command(subcommand)]
         action: RulesCommand,
@@ -57,6 +59,7 @@ enum RulesCommand {
 trait NetCenterManager {
     fn get_version(&self) -> zbus::Result<String>;
     fn get_rules(&self) -> zbus::Result<String>;
+    fn get_applications(&self) -> zbus::Result<String>;
     fn set_rule(&self, rule_json: &str) -> zbus::Result<bool>;
     fn remove_rule(&self, rule_id: &str) -> zbus::Result<bool>;
 }
@@ -107,6 +110,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Err(error) => println!("netcenterd: offline ({error})"),
                 },
                 Err(error) => println!("netcenterd: offline ({error})"),
+            }
+        }
+        Commands::Applications => {
+            let proxy = proxy().await?;
+            let json = proxy.get_applications().await?;
+            let applications: Vec<ApplicationSnapshot> = serde_json::from_str(&json)?;
+            if applications.is_empty() {
+                println!("No applications with active network sockets detected.");
+            } else {
+                for app in applications {
+                    println!(
+                        "{}: {} PID(s), uid {}, {}",
+                        app.display_name,
+                        app.pids.len(),
+                        app.uid,
+                        if app.primary_exe_path.is_empty() {
+                            "unknown executable"
+                        } else {
+                            &app.primary_exe_path
+                        }
+                    );
+                }
             }
         }
         Commands::Rules { action } => {

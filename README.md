@@ -12,9 +12,12 @@ The current vertical prototype supports one real operation:
   interface using a CAKE root qdisc
 - apply, persist, restore, and remove an experimental global download limit
   using an IFB redirect and a CAKE qdisc
+- list applications with active network sockets through read-only `/proc`
+  telemetry
 
 The daemon rejects unsupported rules. Per-application limits, live application
-telemetry, eBPF map pinning, and TCX attachment are planned but not implemented.
+traffic rates, eBPF map pinning, and TCX attachment are planned but not
+implemented.
 Download shaping is labeled experimental because host-side ingress control is
 best effort, especially for UDP and QUIC traffic.
 
@@ -24,7 +27,7 @@ the desktop UI. Mutating calls are authorized server-side with polkit.
 ## Workspace
 
 - `netcenter-core`: shared data types and bandwidth parser
-- `netcenterd`: privileged system-bus daemon and global upload shaping
+- `netcenterd`: privileged system-bus daemon and traffic-control application
 - `netcenterctl`: root-only CLI for the supported daemon operation
 - `netcenter-ui`: native status UI and global upload-limit control
 - `bpf/`: accounting experiment retained for later integration
@@ -51,6 +54,7 @@ Use the CLI from another terminal:
 ```bash
 just run-ctl status
 just run-ctl rules set-global-upload "1 MiB/s"
+just run-ctl applications
 just run-ctl doctor
 just run-ctl rules clear-global-upload
 just run-ctl rules set-global-download "25 Mbit/s"

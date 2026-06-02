@@ -1,6 +1,11 @@
-use netcenter_core::{Direction, LimitMode, Rule, RuleTarget};
+use netcenter_core::{
+    AppIdentity, ApplicationSnapshot, Direction, LimitMode, Rule, RuleState, RuleTarget,
+};
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
@@ -306,6 +311,157 @@ fn default_interface() -> Result<String, String> {
         .ok_or_else(|| "could not find an IPv4 default route".to_string())
 }
 
+fn collect_applications() -> Result<Vec<ApplicationSnapshot>, String> {
+    collect_applications_from_proc(Path::new("/proc"))
+}
+
+fn collect_applications_from_proc(proc_root: &Path) -> Result<Vec<ApplicationSnapshot>, String> {
+    let network_inodes = network_socket_inodes(proc_root);
+    let mut applications = BTreeMap::<String, ApplicationAccumulator>::new();
+
+    for entry in fs::read_dir(proc_root)
+        .map_err(|e| format!("failed to read {}: {e}", proc_root.display()))?
+    {
+        let entry = entry.map_err(|e| format!("failed to read process entry: {e}"))?;
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let process_path = entry.path();
+        let sockets = process_socket_inodes(&process_path);
+        if sockets.is_disjoint(&network_inodes) {
+            continue;
+        }
+
+        let metadata = match fs::metadata(&process_path) {
+            Ok(metadata) => metadata,
+            Err(_) => continue,
+        };
+        let exe_path = fs::read_link(process_path.join("exe"))
+            .ok()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let command = fs::read_to_string(process_path.join("comm"))
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "Unknown process".to_string());
+        let display_name = executable_name(&exe_path).unwrap_or(command);
+        let cgroup_path = read_cgroup_path(&process_path).unwrap_or_default();
+        let identity = if exe_path.is_empty() {
+            AppIdentity::ProcessName(display_name.clone())
+        } else {
+            AppIdentity::ExePath(exe_path.clone())
+        };
+        let key = identity.to_string();
+
+        applications
+            .entry(key)
+            .or_insert_with(|| ApplicationAccumulator {
+                identity,
+                display_name,
+                primary_exe_path: exe_path,
+                uid: metadata.uid(),
+                cgroup_path,
+                pids: Vec::new(),
+            })
+            .pids
+            .push(pid);
+    }
+
+    let mut snapshots: Vec<_> = applications
+        .into_values()
+        .map(|mut app| {
+            app.pids.sort_unstable();
+            ApplicationSnapshot {
+                identity: app.identity,
+                display_name: app.display_name,
+                icon_name: None,
+                primary_exe_path: app.primary_exe_path,
+                uid: app.uid,
+                cgroup_path: app.cgroup_path,
+                pids: app.pids,
+                upload_bytes_total: 0,
+                download_bytes_total: 0,
+                upload_rate_bps: 0,
+                download_rate_bps: 0,
+                matched_rule_ids: Vec::new(),
+                state: RuleState::Active,
+                error_message: None,
+            }
+        })
+        .collect();
+    snapshots.sort_by(|left, right| {
+        left.display_name
+            .to_lowercase()
+            .cmp(&right.display_name.to_lowercase())
+            .then_with(|| left.primary_exe_path.cmp(&right.primary_exe_path))
+    });
+    Ok(snapshots)
+}
+
+struct ApplicationAccumulator {
+    identity: AppIdentity,
+    display_name: String,
+    primary_exe_path: String,
+    uid: u32,
+    cgroup_path: String,
+    pids: Vec<u32>,
+}
+
+fn network_socket_inodes(proc_root: &Path) -> HashSet<u64> {
+    ["tcp", "tcp6", "udp", "udp6"]
+        .into_iter()
+        .filter_map(|name| fs::read_to_string(proc_root.join("net").join(name)).ok())
+        .flat_map(|content| parse_proc_net_socket_inodes(&content))
+        .collect()
+}
+
+fn parse_proc_net_socket_inodes(content: &str) -> HashSet<u64> {
+    content
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_whitespace().nth(9))
+        .filter_map(|inode| inode.parse::<u64>().ok())
+        .collect()
+}
+
+fn process_socket_inodes(process_path: &Path) -> HashSet<u64> {
+    let Ok(entries) = fs::read_dir(process_path.join("fd")) else {
+        return HashSet::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| fs::read_link(entry.path()).ok())
+        .filter_map(|target| parse_socket_symlink(&target.to_string_lossy()))
+        .collect()
+}
+
+fn parse_socket_symlink(target: &str) -> Option<u64> {
+    target
+        .strip_prefix("socket:[")
+        .and_then(|value| value.strip_suffix(']'))
+        .and_then(|value| value.parse::<u64>().ok())
+}
+
+fn executable_name(exe_path: &str) -> Option<String> {
+    Path::new(exe_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(ToOwned::to_owned)
+        .filter(|name| !name.is_empty())
+}
+
+fn read_cgroup_path(process_path: &Path) -> Option<String> {
+    fs::read_to_string(process_path.join("cgroup"))
+        .ok()?
+        .lines()
+        .find_map(|line| line.splitn(3, ':').nth(2).map(ToOwned::to_owned))
+}
+
 fn validate_global_rule(rule: &Rule) -> Result<u64, String> {
     let expected_id = match rule.direction {
         Direction::Upload => GLOBAL_UPLOAD_RULE_ID,
@@ -374,6 +530,12 @@ impl NetCenterManager {
 
     async fn get_default_interface(&self) -> Result<String, zbus::fdo::Error> {
         default_interface().map_err(zbus::fdo::Error::Failed)
+    }
+
+    async fn get_applications(&self) -> Result<String, zbus::fdo::Error> {
+        let applications = collect_applications().map_err(zbus::fdo::Error::Failed)?;
+        serde_json::to_string(&applications)
+            .map_err(|e| zbus::fdo::Error::Failed(format!("failed to serialize applications: {e}")))
     }
 
     async fn set_rule(
@@ -563,6 +725,21 @@ mod tests {
     #[test]
     fn rejects_zero_rate() {
         assert!(validate_global_rule(&global_rule(Direction::Upload, 0)).is_err());
+    }
+
+    #[test]
+    fn parses_proc_net_socket_inodes() {
+        let content = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: 0100007F:0035 00000000:0000 0A 00000000:00000000 00:00000000 00000000   102        0 12345 1 0000000000000000 100 0 0 10 0\n";
+        let inodes = parse_proc_net_socket_inodes(content);
+        assert!(inodes.contains(&12345));
+    }
+
+    #[test]
+    fn parses_socket_symlink_target() {
+        assert_eq!(parse_socket_symlink("socket:[98765]"), Some(98765));
+        assert_eq!(parse_socket_symlink("anon_inode:[eventfd]"), None);
     }
 
     #[test]
