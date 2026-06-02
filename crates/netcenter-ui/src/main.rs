@@ -1,5 +1,7 @@
 use adw::prelude::*;
 use netcenter_core::{Direction, LimitMode, Rule, RuleTarget};
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::Duration;
 use zbus::proxy;
@@ -89,179 +91,92 @@ fn build_ui(app: &adw::Application) {
         .build();
     overview.add(&interface_row);
 
-    let traffic_row = adw::ActionRow::builder()
-        .title("Global traffic limits")
+    let rules_group = adw::PreferencesGroup::builder()
+        .title("Rules")
+        .description("Enable a rule and expand it to edit traffic limits.")
+        .build();
+    content.append(&rules_group);
+
+    let global_row = adw::ActionRow::builder()
+        .title("Global")
         .subtitle("Waiting for service...")
-        .icon_name("network-workgroup-symbolic")
         .build();
-    let upload_badge = gtk::Label::builder()
-        .label("Unknown")
-        .css_classes(["pill"])
+    let global_enabled = gtk::CheckButton::builder()
+        .tooltip_text("Enable or disable the global traffic rule")
+        .build();
+    global_row.add_prefix(&global_enabled);
+    global_row.add_prefix(&gtk::Image::from_icon_name("network-workgroup-symbolic"));
+    let rule_summary = gtk::Label::builder()
+        .label("Unlimited")
+        .css_classes(["dim-label"])
         .valign(gtk::Align::Center)
         .build();
-    let download_badge = gtk::Label::builder()
-        .label("Unknown")
-        .css_classes(["pill"])
+    global_row.add_suffix(&rule_summary);
+    let detail_button = gtk::MenuButton::builder()
+        .icon_name("pan-down-symbolic")
+        .tooltip_text("Edit global traffic rule")
         .valign(gtk::Align::Center)
         .build();
-    let traffic_summary = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(10)
-        .valign(gtk::Align::Center)
-        .build();
-    traffic_summary.append(&gtk::Image::from_icon_name("network-receive-symbolic"));
-    traffic_summary.append(&gtk::Label::new(Some("Download")));
-    traffic_summary.append(&download_badge);
-    traffic_summary.append(
-        &gtk::Separator::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .build(),
-    );
-    traffic_summary.append(&gtk::Image::from_icon_name("network-transmit-symbolic"));
-    traffic_summary.append(&gtk::Label::new(Some("Upload")));
-    traffic_summary.append(&upload_badge);
-    traffic_row.add_suffix(&traffic_summary);
-    overview.add(&traffic_row);
+    global_row.add_suffix(&detail_button);
+    rules_group.add(&global_row);
 
-    let control_group = adw::PreferencesGroup::builder()
-        .title("Global traffic limits")
-        .description(
-            "Upload and download are configured independently. Changes are authorized by the desktop authentication agent.",
-        )
-        .build();
-    content.append(&control_group);
-
-    let limits_card = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .css_classes(["card"])
-        .build();
-    control_group.add(&limits_card);
-
-    let download_panel = gtk::Box::builder()
+    let popover = gtk::Popover::new();
+    let popover_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(10)
-        .hexpand(true)
-        .margin_start(16)
-        .margin_end(16)
-        .margin_top(14)
-        .margin_bottom(14)
+        .margin_start(12)
+        .margin_end(12)
+        .margin_top(12)
+        .margin_bottom(12)
+        .width_request(320)
         .build();
-    let download_title = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(8)
-        .build();
-    download_title.append(&gtk::Image::from_icon_name("network-receive-symbolic"));
-    download_title.append(
-        &gtk::Label::builder()
-            .label("Download")
-            .css_classes(["heading"])
-            .build(),
-    );
-    download_title.append(
-        &gtk::Label::builder()
-            .label("Experimental")
-            .css_classes(["warning", "pill"])
-            .build(),
-    );
-    download_panel.append(&download_title);
-    download_panel.append(
-        &gtk::Label::builder()
-            .label("Best effort through an IFB redirect")
-            .xalign(0.0)
-            .css_classes(["dim-label"])
-            .build(),
-    );
-    let limit_entry = gtk::Entry::builder()
-        .placeholder_text("1")
-        .input_purpose(gtk::InputPurpose::Number)
-        .width_chars(8)
-        .valign(gtk::Align::Center)
-        .build();
-    let unit_dropdown = gtk::DropDown::from_strings(&BANDWIDTH_UNITS);
-    unit_dropdown.set_selected(1);
-    unit_dropdown.set_valign(gtk::Align::Center);
-    let apply_button = gtk::Button::builder()
-        .label("Apply")
-        .valign(gtk::Align::Center)
-        .css_classes(["suggested-action"])
-        .build();
-    let clear_button = gtk::Button::builder()
-        .label("Remove")
-        .valign(gtk::Align::Center)
-        .build();
-    let upload_controls = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(8)
-        .build();
-    upload_controls.append(&limit_entry);
-    upload_controls.append(&unit_dropdown);
-    upload_controls.append(&apply_button);
-    upload_controls.append(&clear_button);
 
-    let download_entry = gtk::Entry::builder()
-        .placeholder_text("25")
-        .input_purpose(gtk::InputPurpose::Number)
-        .width_chars(8)
-        .valign(gtk::Align::Center)
-        .build();
-    let download_dropdown = gtk::DropDown::from_strings(&BANDWIDTH_UNITS);
-    download_dropdown.set_selected(3);
-    download_dropdown.set_valign(gtk::Align::Center);
-    let download_apply_button = gtk::Button::builder()
-        .label("Apply")
-        .valign(gtk::Align::Center)
-        .css_classes(["suggested-action"])
-        .build();
-    let download_clear_button = gtk::Button::builder()
-        .label("Remove")
-        .valign(gtk::Align::Center)
-        .build();
     let download_controls = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(8)
         .build();
-    download_controls.append(&download_entry);
-    download_controls.append(&download_dropdown);
-    download_controls.append(&download_apply_button);
-    download_controls.append(&download_clear_button);
-    download_panel.append(&download_controls);
-    limits_card.append(&download_panel);
-    limits_card.append(
-        &gtk::Separator::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .build(),
-    );
-
-    let upload_panel = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(10)
+    let download_icon = gtk::Image::from_icon_name("go-down-symbolic");
+    download_icon.set_tooltip_text(Some("Download limit (experimental)"));
+    download_controls.append(&download_icon);
+    let download_entry = gtk::Entry::builder()
+        .placeholder_text("25")
+        .input_purpose(gtk::InputPurpose::Number)
+        .width_chars(8)
         .hexpand(true)
-        .margin_start(16)
-        .margin_end(16)
-        .margin_top(14)
-        .margin_bottom(14)
         .build();
-    let upload_title = gtk::Box::builder()
+    download_controls.append(&download_entry);
+    let download_dropdown = gtk::DropDown::from_strings(&BANDWIDTH_UNITS);
+    download_dropdown.set_selected(3);
+    download_controls.append(&download_dropdown);
+    popover_box.append(&download_controls);
+
+    let upload_controls = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(8)
         .build();
-    upload_title.append(&gtk::Image::from_icon_name("network-transmit-symbolic"));
-    upload_title.append(
-        &gtk::Label::builder()
-            .label("Upload")
-            .css_classes(["heading"])
-            .build(),
-    );
-    upload_panel.append(&upload_title);
-    upload_panel.append(
-        &gtk::Label::builder()
-            .label("Precise shaping through a CAKE queue")
-            .xalign(0.0)
-            .css_classes(["dim-label"])
-            .build(),
-    );
-    upload_panel.append(&upload_controls);
-    limits_card.append(&upload_panel);
+    let upload_icon = gtk::Image::from_icon_name("go-up-symbolic");
+    upload_icon.set_tooltip_text(Some("Upload limit"));
+    upload_controls.append(&upload_icon);
+    let upload_entry = gtk::Entry::builder()
+        .placeholder_text("10")
+        .input_purpose(gtk::InputPurpose::Number)
+        .width_chars(8)
+        .hexpand(true)
+        .build();
+    upload_controls.append(&upload_entry);
+    let upload_dropdown = gtk::DropDown::from_strings(&BANDWIDTH_UNITS);
+    upload_dropdown.set_selected(3);
+    upload_controls.append(&upload_dropdown);
+    popover_box.append(&upload_controls);
+
+    let apply_button = gtk::Button::builder()
+        .label("Apply")
+        .halign(gtk::Align::End)
+        .css_classes(["suggested-action"])
+        .build();
+    popover_box.append(&apply_button);
+    popover.set_child(Some(&popover_box));
+    detail_button.set_popover(Some(&popover));
 
     let feedback = gtk::Label::builder()
         .label("Application telemetry and per-application rules are the next implementation step.")
@@ -285,49 +200,47 @@ fn build_ui(app: &adw::Application) {
     refresh_button.connect_clicked(move |_| request_snapshot(refresh_sender.clone()));
 
     let apply_sender = sender.clone();
-    let apply_entry = limit_entry.clone();
-    let apply_dropdown = unit_dropdown.clone();
+    let upload_entry_for_apply = upload_entry.clone();
+    let upload_dropdown_for_apply = upload_dropdown.clone();
+    let download_entry_for_apply = download_entry.clone();
+    let download_dropdown_for_apply = download_dropdown.clone();
+    let popover_for_apply = popover.clone();
     apply_button.connect_clicked(move |_| {
-        let value = apply_entry.text().to_string();
-        if value.trim().is_empty() {
-            let _ = apply_sender.send(UiMessage::Mutation(Err(
-                "Enter an upload limit value before applying it.".to_string(),
-            )));
-        } else {
-            let unit = BANDWIDTH_UNITS
-                .get(apply_dropdown.selected() as usize)
-                .copied()
-                .unwrap_or("MB/s");
-            let limit = format!("{} {}", value.trim(), unit);
-            apply_upload_limit(apply_sender.clone(), limit);
-        }
+        let upload = limit_from_controls(&upload_entry_for_apply, &upload_dropdown_for_apply);
+        let download = limit_from_controls(&download_entry_for_apply, &download_dropdown_for_apply);
+        apply_global_limits(apply_sender.clone(), download, upload);
+        popover_for_apply.popdown();
     });
 
-    let clear_sender = sender.clone();
-    clear_button.connect_clicked(move |_| remove_upload_limit(clear_sender.clone()));
+    let updating_enabled = Rc::new(Cell::new(false));
+    let toggle_sender = sender.clone();
+    let toggle_guard = updating_enabled.clone();
+    let upload_entry_for_toggle = upload_entry.clone();
+    let upload_dropdown_for_toggle = upload_dropdown.clone();
+    let download_entry_for_toggle = download_entry.clone();
+    let download_dropdown_for_toggle = download_dropdown.clone();
+    global_enabled.connect_toggled(move |button| {
+        if toggle_guard.get() {
+            return;
+        }
 
-    let download_apply_sender = sender.clone();
-    let apply_download_entry = download_entry.clone();
-    let apply_download_dropdown = download_dropdown.clone();
-    download_apply_button.connect_clicked(move |_| {
-        let value = apply_download_entry.text().to_string();
-        if value.trim().is_empty() {
-            let _ = download_apply_sender.send(UiMessage::Mutation(Err(
-                "Enter a download limit value before applying it.".to_string(),
-            )));
+        if button.is_active() {
+            let upload = limit_from_controls(&upload_entry_for_toggle, &upload_dropdown_for_toggle);
+            let download =
+                limit_from_controls(&download_entry_for_toggle, &download_dropdown_for_toggle);
+            if download.is_none() && upload.is_none() {
+                let _ = toggle_sender.send(UiMessage::Mutation(Err(
+                    "Open the rule details and enter at least one limit before enabling Global."
+                        .to_string(),
+                )));
+                request_snapshot(toggle_sender.clone());
+            } else {
+                apply_global_limits(toggle_sender.clone(), download, upload);
+            }
         } else {
-            let unit = BANDWIDTH_UNITS
-                .get(apply_download_dropdown.selected() as usize)
-                .copied()
-                .unwrap_or("Mbit/s");
-            let limit = format!("{} {}", value.trim(), unit);
-            apply_download_limit(download_apply_sender.clone(), limit);
+            remove_global_limits(toggle_sender.clone());
         }
     });
-
-    let download_clear_sender = sender.clone();
-    download_clear_button
-        .connect_clicked(move |_| remove_download_limit(download_clear_sender.clone()));
 
     let status_sender = sender.clone();
     glib::timeout_add_local(Duration::from_millis(200), move || {
@@ -336,34 +249,37 @@ fn build_ui(app: &adw::Application) {
                 UiMessage::Snapshot(Ok(snapshot)) => {
                     service_row.set_subtitle(&format!("Online, version {}", snapshot.version));
                     interface_row.set_subtitle(&snapshot.interface);
-                    traffic_row.set_subtitle("Download best effort via IFB • Upload via CAKE");
+                    global_row.set_sensitive(true);
+                    global_row.set_subtitle("Download and upload limits");
                     if let Some(limit) = snapshot.upload_limit {
-                        upload_badge.set_text(&netcenter_core::format_bandwidth(limit));
-                        upload_badge.set_css_classes(&["warning", "pill"]);
-                        let value = editable_bandwidth(limit, unit_dropdown.selected());
-                        limit_entry.set_text(&value);
-                    } else {
-                        upload_badge.set_text("Unlimited");
-                        upload_badge.set_css_classes(&["success", "pill"]);
+                        let value = editable_bandwidth(limit, upload_dropdown.selected());
+                        upload_entry.set_text(&value);
                     }
                     if let Some(limit) = snapshot.download_limit {
-                        download_badge.set_text(&netcenter_core::format_bandwidth(limit));
-                        download_badge.set_css_classes(&["warning", "pill"]);
                         let value = editable_bandwidth(limit, download_dropdown.selected());
                         download_entry.set_text(&value);
-                    } else {
-                        download_badge.set_text("Unlimited");
-                        download_badge.set_css_classes(&["success", "pill"]);
                     }
+                    updating_enabled.set(true);
+                    global_enabled.set_active(
+                        snapshot.download_limit.is_some() || snapshot.upload_limit.is_some(),
+                    );
+                    updating_enabled.set(false);
+                    rule_summary.set_text(&format_rule_summary(
+                        snapshot.download_limit,
+                        snapshot.upload_limit,
+                        download_dropdown.selected(),
+                        upload_dropdown.selected(),
+                    ));
                 }
                 UiMessage::Snapshot(Err(error)) => {
                     service_row.set_subtitle(&format!("Offline or inaccessible: {error}"));
                     interface_row.set_subtitle("Unavailable");
-                    traffic_row.set_subtitle("Unavailable while netcenterd is offline");
-                    upload_badge.set_text("Offline");
-                    upload_badge.set_css_classes(&["error", "pill"]);
-                    download_badge.set_text("Offline");
-                    download_badge.set_css_classes(&["error", "pill"]);
+                    global_row.set_sensitive(false);
+                    global_row.set_subtitle("Unavailable while netcenterd is offline");
+                    updating_enabled.set(true);
+                    global_enabled.set_active(false);
+                    updating_enabled.set(false);
+                    rule_summary.set_text("Offline");
                 }
                 UiMessage::Mutation(Ok(message)) => {
                     feedback.set_text(&message);
@@ -393,6 +309,47 @@ fn editable_bandwidth(bytes_per_second: u64, unit_index: u32) -> String {
     format_decimal(bytes_per_second as f64 / divisor)
 }
 
+fn limit_from_controls(entry: &gtk::Entry, dropdown: &gtk::DropDown) -> Option<String> {
+    let value = entry.text();
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+
+    let unit = BANDWIDTH_UNITS
+        .get(dropdown.selected() as usize)
+        .copied()
+        .unwrap_or("Mbit/s");
+    Some(format!("{value} {unit}"))
+}
+
+fn format_rule_summary(
+    download_limit: Option<u64>,
+    upload_limit: Option<u64>,
+    download_unit: u32,
+    upload_unit: u32,
+) -> String {
+    format!(
+        "↓ {}   ↑ {}",
+        format_limit_summary(download_limit, download_unit),
+        format_limit_summary(upload_limit, upload_unit),
+    )
+}
+
+fn format_limit_summary(limit: Option<u64>, unit_index: u32) -> String {
+    match limit {
+        Some(limit) => format!(
+            "{} {}",
+            editable_bandwidth(limit, unit_index),
+            BANDWIDTH_UNITS
+                .get(unit_index as usize)
+                .copied()
+                .unwrap_or("Mbit/s")
+        ),
+        None => "Unlimited".to_string(),
+    }
+}
+
 fn format_decimal(value: f64) -> String {
     let formatted = format!("{value:.3}");
     formatted
@@ -407,27 +364,19 @@ fn request_snapshot(sender: mpsc::Sender<UiMessage>) {
     });
 }
 
-fn apply_upload_limit(sender: mpsc::Sender<UiMessage>, limit: String) {
+fn apply_global_limits(
+    sender: mpsc::Sender<UiMessage>,
+    download_limit: Option<String>,
+    upload_limit: Option<String>,
+) {
     run_async(sender, move |runtime| {
-        UiMessage::Mutation(runtime.block_on(set_upload_limit(limit)))
+        UiMessage::Mutation(runtime.block_on(set_global_limits(download_limit, upload_limit)))
     });
 }
 
-fn remove_upload_limit(sender: mpsc::Sender<UiMessage>) {
+fn remove_global_limits(sender: mpsc::Sender<UiMessage>) {
     run_async(sender, |runtime| {
-        UiMessage::Mutation(runtime.block_on(clear_upload_limit()))
-    });
-}
-
-fn apply_download_limit(sender: mpsc::Sender<UiMessage>, limit: String) {
-    run_async(sender, move |runtime| {
-        UiMessage::Mutation(runtime.block_on(set_global_limit(Direction::Download, limit)))
-    });
-}
-
-fn remove_download_limit(sender: mpsc::Sender<UiMessage>) {
-    run_async(sender, |runtime| {
-        UiMessage::Mutation(runtime.block_on(clear_global_limit(Direction::Download)))
+        UiMessage::Mutation(runtime.block_on(clear_global_limits()))
     });
 }
 
@@ -492,8 +441,26 @@ async fn fetch_snapshot() -> Result<ServiceSnapshot, String> {
     })
 }
 
-async fn set_upload_limit(limit: String) -> Result<String, String> {
-    set_global_limit(Direction::Upload, limit).await
+async fn set_global_limits(
+    download_limit: Option<String>,
+    upload_limit: Option<String>,
+) -> Result<String, String> {
+    if download_limit.is_none() && upload_limit.is_none() {
+        return Err("Enter at least one limit value before applying the rule.".to_string());
+    }
+    for limit in [&download_limit, &upload_limit].into_iter().flatten() {
+        netcenter_core::parse_bandwidth(limit)?;
+    }
+
+    match download_limit {
+        Some(limit) => set_global_limit(Direction::Download, limit).await?,
+        None => clear_global_limit(Direction::Download).await?,
+    };
+    match upload_limit {
+        Some(limit) => set_global_limit(Direction::Upload, limit).await?,
+        None => clear_global_limit(Direction::Upload).await?,
+    };
+    Ok("Applied global traffic rule.".to_string())
 }
 
 async fn set_global_limit(direction: Direction, limit: String) -> Result<String, String> {
@@ -521,8 +488,10 @@ async fn set_global_limit(direction: Direction, limit: String) -> Result<String,
     Ok(format!("Applied global {} limit: {limit}", direction))
 }
 
-async fn clear_upload_limit() -> Result<String, String> {
-    clear_global_limit(Direction::Upload).await
+async fn clear_global_limits() -> Result<String, String> {
+    clear_global_limit(Direction::Download).await?;
+    clear_global_limit(Direction::Upload).await?;
+    Ok("Disabled global traffic rule.".to_string())
 }
 
 async fn clear_global_limit(direction: Direction) -> Result<String, String> {
@@ -559,5 +528,13 @@ mod tests {
     #[test]
     fn trims_unnecessary_decimal_zeroes() {
         assert_eq!(editable_bandwidth(1500, 0), "1.5");
+    }
+
+    #[test]
+    fn summarizes_global_limits_in_selected_units() {
+        assert_eq!(
+            format_rule_summary(Some(25_000_000), Some(125_000), 3, 3),
+            "↓ 200 Mbit/s   ↑ 1 Mbit/s"
+        );
     }
 }
