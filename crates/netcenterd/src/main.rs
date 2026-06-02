@@ -1,5 +1,6 @@
 use netcenter_core::{
-    AppIdentity, ApplicationSnapshot, Direction, LimitMode, Rule, RuleState, RuleTarget,
+    AppIdentity, ApplicationSnapshot, Direction, LimitMode, ProcessSnapshot, Rule, RuleState,
+    RuleTarget,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
@@ -400,7 +401,11 @@ fn collect_applications_from_proc(proc_root: &Path) -> Result<Vec<ApplicationSna
             .map(|exec| exec.to_string())
             .unwrap_or_else(|| first_process.exe_path_for_display.clone());
 
-        for process in matched_processes {
+        let has_network_process = matched_processes
+            .iter()
+            .any(|process| process.network_active);
+
+        for process in &matched_processes {
             process_app_groups.insert(
                 process.pid.get(),
                 ApplicationGroup {
@@ -410,21 +415,27 @@ fn collect_applications_from_proc(proc_root: &Path) -> Result<Vec<ApplicationSna
                     primary_exe_path: primary_exe_path.clone(),
                 },
             );
-            if process.network_active {
-                let accumulator =
-                    applications
-                        .entry(key.clone())
-                        .or_insert_with(|| ApplicationAccumulator {
-                            identity: identity.clone(),
-                            display_name: app.name.to_string(),
-                            icon_name: app.icon.as_ref().map(|icon| icon.to_string()),
-                            primary_exe_path: primary_exe_path.clone(),
-                            uid: process.uid,
-                            cgroup_path: process.cgroup_path.clone(),
-                            pids: Vec::new(),
-                        });
-                claimed_pids.insert(process.pid.get());
-                accumulator.pids.push(process.pid.get());
+        }
+
+        if has_network_process {
+            let accumulator = applications
+                .entry(key)
+                .or_insert_with(|| ApplicationAccumulator {
+                    identity,
+                    display_name: app.name.to_string(),
+                    icon_name: app.icon.as_ref().map(|icon| icon.to_string()),
+                    primary_exe_path,
+                    uid: first_process.uid,
+                    cgroup_path: first_process.cgroup_path.clone(),
+                    pids: Vec::new(),
+                    processes: Vec::new(),
+                });
+            for process in matched_processes {
+                accumulator.add_process_detail(process);
+                if process.network_active {
+                    claimed_pids.insert(process.pid.get());
+                    accumulator.add_network_pid(process);
+                }
             }
         }
     }
@@ -461,9 +472,9 @@ fn collect_applications_from_proc(proc_root: &Path) -> Result<Vec<ApplicationSna
                 uid: process.uid,
                 cgroup_path: process.cgroup_path.clone(),
                 pids: Vec::new(),
+                processes: Vec::new(),
             })
-            .pids
-            .push(process.pid.get());
+            .add_network_process(process);
     }
 
     let mut snapshots: Vec<_> = applications
@@ -485,6 +496,7 @@ fn collect_applications_from_proc(proc_root: &Path) -> Result<Vec<ApplicationSna
                 matched_rule_ids: Vec::new(),
                 state: RuleState::Active,
                 error_message: None,
+                processes: app.processes,
             }
         })
         .collect();
@@ -505,6 +517,29 @@ struct ApplicationAccumulator {
     uid: u32,
     cgroup_path: String,
     pids: Vec<u32>,
+    processes: Vec<ProcessSnapshot>,
+}
+
+impl ApplicationAccumulator {
+    fn add_network_process(&mut self, process: &NetworkProcess) {
+        self.add_network_pid(process);
+        self.add_process_detail(process);
+    }
+
+    fn add_network_pid(&mut self, process: &NetworkProcess) {
+        self.pids.push(process.pid.get());
+    }
+
+    fn add_process_detail(&mut self, process: &NetworkProcess) {
+        if self
+            .processes
+            .iter()
+            .any(|snapshot| snapshot.pid == process.pid.get())
+        {
+            return;
+        }
+        self.processes.push(process.to_snapshot());
+    }
 }
 
 struct NetworkProcess {
@@ -517,6 +552,18 @@ struct NetworkProcess {
     cmdline: Vec<String>,
     uid: u32,
     cgroup_path: String,
+}
+
+impl NetworkProcess {
+    fn to_snapshot(&self) -> ProcessSnapshot {
+        ProcessSnapshot {
+            pid: self.pid.get(),
+            parent_pid: self.parent_pid,
+            name: self.name.clone(),
+            exe_path: self.exe_path_for_display.clone(),
+            network_active: self.network_active,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -537,6 +584,10 @@ fn group_processes_by_app_ancestor(
         .iter()
         .filter_map(|process| process.parent_pid.map(|parent| (process.pid.get(), parent)))
         .collect::<HashMap<_, _>>();
+    let process_by_pid = processes
+        .iter()
+        .map(|process| (process.pid.get(), process))
+        .collect::<HashMap<_, _>>();
 
     let ancestor_groups = processes
         .iter()
@@ -544,13 +595,13 @@ fn group_processes_by_app_ancestor(
         .filter(|process| !claimed_pids.contains(&process.pid.get()))
         .filter_map(|process| {
             find_ancestor_app_group(process.pid.get(), &parent_by_pid, process_app_groups)
-                .map(|group| (process, group))
+                .map(|(ancestor_pid, group)| (process, ancestor_pid, group))
         })
         .collect::<Vec<_>>();
 
-    for (process, group) in ancestor_groups {
+    for (process, ancestor_pid, group) in ancestor_groups {
         let key = group.identity.to_string();
-        applications
+        let accumulator = applications
             .entry(key)
             .or_insert_with(|| ApplicationAccumulator {
                 identity: group.identity,
@@ -560,9 +611,17 @@ fn group_processes_by_app_ancestor(
                 uid: process.uid,
                 cgroup_path: process.cgroup_path.clone(),
                 pids: Vec::new(),
-            })
-            .pids
-            .push(process.pid.get());
+                processes: Vec::new(),
+            });
+        for chain_process in process_chain_to_ancestor(
+            process.pid.get(),
+            ancestor_pid,
+            &parent_by_pid,
+            &process_by_pid,
+        ) {
+            accumulator.add_process_detail(chain_process);
+        }
+        accumulator.add_network_pid(process);
         claimed_pids.insert(process.pid.get());
     }
 }
@@ -571,7 +630,7 @@ fn find_ancestor_app_group(
     pid: u32,
     parent_by_pid: &HashMap<u32, u32>,
     process_app_groups: &HashMap<u32, ApplicationGroup>,
-) -> Option<ApplicationGroup> {
+) -> Option<(u32, ApplicationGroup)> {
     let mut visited = HashSet::new();
     let mut current = pid;
 
@@ -580,12 +639,41 @@ fn find_ancestor_app_group(
             return None;
         }
         if let Some(group) = process_app_groups.get(&parent) {
-            return Some(group.clone());
+            return Some((parent, group.clone()));
         }
         current = parent;
     }
 
     None
+}
+
+fn process_chain_to_ancestor<'a>(
+    descendant_pid: u32,
+    ancestor_pid: u32,
+    parent_by_pid: &HashMap<u32, u32>,
+    process_by_pid: &HashMap<u32, &'a NetworkProcess>,
+) -> Vec<&'a NetworkProcess> {
+    let mut chain = Vec::new();
+    let mut visited = HashSet::new();
+    let mut current = descendant_pid;
+
+    loop {
+        if !visited.insert(current) {
+            return Vec::new();
+        }
+        let Some(process) = process_by_pid.get(&current).copied() else {
+            return Vec::new();
+        };
+        chain.push(process);
+        if current == ancestor_pid {
+            chain.reverse();
+            return chain;
+        }
+        let Some(parent) = parent_by_pid.get(&current).copied() else {
+            return Vec::new();
+        };
+        current = parent;
+    }
 }
 
 fn group_launcher_processes(
@@ -612,9 +700,9 @@ fn group_launcher_processes(
                 uid: process.uid,
                 cgroup_path: process.cgroup_path.clone(),
                 pids: Vec::new(),
+                processes: Vec::new(),
             })
-            .pids
-            .push(process.pid.get());
+            .add_network_process(process);
         claimed_pids.insert(process.pid.get());
     }
 }
@@ -1075,6 +1163,22 @@ mod tests {
             .expect("descendant process should be grouped under Konsole");
         assert_eq!(group.display_name, "Konsole");
         assert_eq!(group.pids, vec![13]);
+        assert_eq!(
+            group
+                .processes
+                .iter()
+                .map(|process| process.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["konsole", "fish", "node", "codex"]
+        );
+        assert_eq!(
+            group
+                .processes
+                .iter()
+                .map(|process| process.network_active)
+                .collect::<Vec<_>>(),
+            vec![false, false, false, true]
+        );
     }
 
     #[test]

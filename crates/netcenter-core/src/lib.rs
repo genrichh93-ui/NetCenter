@@ -114,6 +114,17 @@ pub struct ApplicationSnapshot {
     pub matched_rule_ids: Vec<String>,
     pub state: RuleState,
     pub error_message: Option<String>,
+    pub processes: Vec<ProcessSnapshot>,
+}
+
+/// Process-level details attached to an application snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProcessSnapshot {
+    pub pid: u32,
+    pub parent_pid: Option<u32>,
+    pub name: String,
+    pub exe_path: String,
+    pub network_active: bool,
 }
 
 /// Parses a human-readable bandwidth string into bytes per second.

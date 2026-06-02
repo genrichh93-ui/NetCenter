@@ -1,5 +1,7 @@
 use adw::prelude::*;
-use netcenter_core::{AppIdentity, ApplicationSnapshot, Direction, LimitMode, Rule, RuleTarget};
+use netcenter_core::{
+    AppIdentity, ApplicationSnapshot, Direction, LimitMode, ProcessSnapshot, Rule, RuleTarget,
+};
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -261,21 +263,31 @@ fn build_ui(app: &adw::Application) {
 
     let application_rows = (0..64)
         .map(|_| {
-            let row = adw::ActionRow::builder()
+            let row = adw::ExpanderRow::builder()
                 .title("Waiting for telemetry...")
                 .subtitle("")
                 .build();
             row.add_prefix(&gtk::Image::from_icon_name(
                 "application-x-executable-symbolic",
             ));
+            row.set_enable_expansion(false);
+            let process_list = gtk::Box::builder()
+                .orientation(gtk::Orientation::Vertical)
+                .spacing(0)
+                .build();
+            row.add_row(&process_list);
             let summary = gtk::Label::builder()
                 .css_classes(["dim-label"])
                 .valign(gtk::Align::Center)
                 .build();
-            row.add_suffix(&summary);
+            row.add_action(&summary);
             row.set_visible(false);
             application_list.append(&row);
-            (row, summary)
+            ApplicationRow {
+                row,
+                summary,
+                process_list,
+            }
         })
         .collect::<Vec<_>>();
 
@@ -527,7 +539,7 @@ fn format_limit_summary(limit: Option<u64>, unit_index: u32) -> String {
 }
 
 fn update_application_rows(
-    rows: &[(adw::ActionRow, gtk::Label)],
+    rows: &[ApplicationRow],
     applications: &[ApplicationSnapshot],
     filter: ApplicationFilter,
     search_query: &str,
@@ -545,18 +557,36 @@ fn update_application_rows(
         .filter(|application| application_matches_search(application, search_query))
         .collect::<Vec<_>>();
 
-    for ((row, summary), application) in rows.iter().zip(filtered_applications.iter()) {
-        row.set_title(&application.display_name);
-        row.set_subtitle(&format_application_subtitle(application));
-        summary.set_text(&format!("{} PID(s)", application.pids.len()));
-        row.set_visible(true);
+    for (widgets, application) in rows.iter().zip(filtered_applications.iter()) {
+        widgets.row.set_title(&application.display_name);
+        widgets
+            .row
+            .set_subtitle(&format_application_subtitle(application));
+        widgets
+            .summary
+            .set_text(&format!("{} PID(s)", application.pids.len()));
+        update_process_rows(&widgets.process_list, &application.processes);
+        widgets
+            .row
+            .set_enable_expansion(!application.processes.is_empty());
+        widgets.row.set_visible(true);
     }
-    for (row, summary) in rows.iter().skip(filtered_applications.len()) {
-        row.set_title("");
-        row.set_subtitle("");
-        summary.set_text("");
-        row.set_visible(false);
+    for widgets in rows.iter().skip(filtered_applications.len()) {
+        widgets.row.set_title("");
+        widgets.row.set_subtitle("");
+        widgets.summary.set_text("");
+        clear_box(&widgets.process_list);
+        widgets.row.set_enable_expansion(false);
+        widgets.row.set_expanded(false);
+        widgets.row.set_visible(false);
     }
+}
+
+#[derive(Clone)]
+struct ApplicationRow {
+    row: adw::ExpanderRow,
+    summary: gtk::Label,
+    process_list: gtk::Box,
 }
 
 fn update_application_filter_counts(
@@ -620,15 +650,62 @@ fn application_matches_search(application: &ApplicationSnapshot, search_query: &
             .cgroup_path
             .to_lowercase()
             .contains(search_query)
+        || application.processes.iter().any(|process| {
+            process.name.to_lowercase().contains(search_query)
+                || process.exe_path.to_lowercase().contains(search_query)
+        })
 }
 
-fn clear_application_rows(rows: &[(adw::ActionRow, gtk::Label)]) {
-    for (row, summary) in rows {
-        row.set_title("");
-        row.set_subtitle("");
-        summary.set_text("");
-        row.set_visible(false);
+fn clear_application_rows(rows: &[ApplicationRow]) {
+    for widgets in rows {
+        widgets.row.set_title("");
+        widgets.row.set_subtitle("");
+        widgets.summary.set_text("");
+        clear_box(&widgets.process_list);
+        widgets.row.set_enable_expansion(false);
+        widgets.row.set_expanded(false);
+        widgets.row.set_visible(false);
     }
+}
+
+fn update_process_rows(process_list: &gtk::Box, processes: &[ProcessSnapshot]) {
+    clear_box(process_list);
+
+    for process in processes {
+        let process_row = adw::ActionRow::builder()
+            .title(format_process_title(process))
+            .subtitle(format_process_subtitle(process))
+            .build();
+        process_row.add_prefix(&gtk::Image::from_icon_name(if process.network_active {
+            "network-transmit-receive-symbolic"
+        } else {
+            "application-x-executable-symbolic"
+        }));
+        process_list.append(&process_row);
+    }
+}
+
+fn clear_box(box_: &gtk::Box) {
+    while let Some(child) = box_.first_child() {
+        box_.remove(&child);
+    }
+}
+
+fn format_process_title(process: &ProcessSnapshot) -> String {
+    format!("{} ({})", process.name, process.pid)
+}
+
+fn format_process_subtitle(process: &ProcessSnapshot) -> String {
+    let parent = process
+        .parent_pid
+        .map(|pid| format!("parent {pid}"))
+        .unwrap_or_else(|| "no parent".to_string());
+    let exe_path = if process.exe_path.is_empty() {
+        "unknown executable"
+    } else {
+        &process.exe_path
+    };
+    format!("{exe_path} • {parent}")
 }
 
 fn format_application_subtitle(application: &ApplicationSnapshot) -> String {
@@ -874,10 +951,18 @@ mod tests {
 
     #[test]
     fn searches_application_name_path_and_cgroup() {
-        let application = application_snapshot(1000, "/user.slice/user-1000.slice/app.slice");
+        let mut application = application_snapshot(1000, "/user.slice/user-1000.slice/app.slice");
+        application.processes.push(ProcessSnapshot {
+            pid: 43,
+            parent_pid: Some(42),
+            name: "codex".to_string(),
+            exe_path: "/usr/bin/codex".to_string(),
+            network_active: true,
+        });
         assert!(application_matches_search(&application, "example"));
         assert!(application_matches_search(&application, "usr/bin"));
         assert!(application_matches_search(&application, "app.slice"));
+        assert!(application_matches_search(&application, "codex"));
         assert!(!application_matches_search(&application, "steam"));
     }
 
@@ -897,6 +982,7 @@ mod tests {
             matched_rule_ids: Vec::new(),
             state: RuleState::Active,
             error_message: None,
+            processes: Vec::new(),
         }
     }
 }
