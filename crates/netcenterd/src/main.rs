@@ -408,6 +408,8 @@ fn collect_applications_from_proc(proc_root: &Path) -> Result<Vec<ApplicationSna
         }
     }
 
+    group_launcher_processes(&processes, &mut claimed_pids, &mut applications);
+
     for process in processes
         .iter()
         .filter(|process| !claimed_pids.contains(&process.pid.get()))
@@ -485,6 +487,62 @@ struct NetworkProcess {
     cmdline: Vec<String>,
     uid: u32,
     cgroup_path: String,
+}
+
+fn group_launcher_processes(
+    processes: &[NetworkProcess],
+    claimed_pids: &mut HashSet<u32>,
+    applications: &mut BTreeMap<String, ApplicationAccumulator>,
+) {
+    let launchers = processes
+        .iter()
+        .filter(|process| !claimed_pids.contains(&process.pid.get()))
+        .filter_map(|process| launcher_group(process).map(|group| (process, group)))
+        .collect::<Vec<_>>();
+
+    for (process, group) in launchers {
+        let key = group.identity.to_string();
+        applications
+            .entry(key)
+            .or_insert_with(|| ApplicationAccumulator {
+                identity: group.identity,
+                display_name: group.display_name,
+                icon_name: group.icon_name,
+                primary_exe_path: process.exe_path_for_display.clone(),
+                uid: process.uid,
+                cgroup_path: process.cgroup_path.clone(),
+                pids: Vec::new(),
+            })
+            .pids
+            .push(process.pid.get());
+        claimed_pids.insert(process.pid.get());
+    }
+}
+
+struct LauncherGroup {
+    identity: AppIdentity,
+    display_name: String,
+    icon_name: Option<String>,
+}
+
+fn launcher_group(process: &NetworkProcess) -> Option<LauncherGroup> {
+    if is_steam_process(process) {
+        return Some(LauncherGroup {
+            identity: AppIdentity::ProcessName("steam".to_string()),
+            display_name: "Steam".to_string(),
+            icon_name: Some("steam".to_string()),
+        });
+    }
+    None
+}
+
+fn is_steam_process(process: &NetworkProcess) -> bool {
+    let executable_name = executable_name(&process.exe_path_for_display).unwrap_or_default();
+    matches!(executable_name.as_str(), "steam" | "steamwebhelper")
+        || process
+            .exe_path_for_display
+            .contains("/.local/share/Steam/")
+        || process.exe_path_for_display.contains("/.steam/")
 }
 
 impl app_rummage::Process for NetworkProcess {
@@ -858,6 +916,57 @@ mod tests {
         assert_eq!(read_cmdline(&temp_dir), vec!["steam", "-gamepadui"]);
 
         fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn detects_steam_launcher_processes() {
+        let process = network_process(
+            42,
+            "steamwebhelper",
+            "/home/user/.local/share/Steam/ubuntu12_64/steamwebhelper",
+        );
+
+        let group = launcher_group(&process).expect("steam helper should be grouped");
+        assert_eq!(group.display_name, "Steam");
+        assert_eq!(
+            group.identity,
+            AppIdentity::ProcessName("steam".to_string())
+        );
+    }
+
+    #[test]
+    fn groups_unclaimed_steam_processes() {
+        let steam = network_process(
+            42,
+            "steam",
+            "/home/user/.local/share/Steam/ubuntu12_32/steam",
+        );
+        let chrome = network_process(43, "chrome", "/usr/bin/google-chrome-stable");
+        let processes = vec![steam, chrome];
+        let mut claimed = HashSet::from([43]);
+        let mut applications = BTreeMap::new();
+
+        group_launcher_processes(&processes, &mut claimed, &mut applications);
+
+        let group = applications
+            .get("proc:steam")
+            .expect("steam group should be present");
+        assert_eq!(group.display_name, "Steam");
+        assert_eq!(group.pids, vec![42]);
+        assert!(claimed.contains(&42));
+        assert!(claimed.contains(&43));
+    }
+
+    fn network_process(pid: u32, name: &str, exe_path: &str) -> NetworkProcess {
+        NetworkProcess {
+            pid: NonZeroU32::new(pid).unwrap(),
+            exe_path_for_matching: Some(PathBuf::from(exe_path)),
+            exe_path_for_display: exe_path.to_string(),
+            name: name.to_string(),
+            cmdline: vec![name.to_string()],
+            uid: 1000,
+            cgroup_path: "/user.slice/user-1000.slice/app.slice".to_string(),
+        }
     }
 
     #[test]
