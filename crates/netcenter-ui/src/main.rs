@@ -104,8 +104,8 @@ fn build_ui(app: &adw::Application) {
     let global_enabled = gtk::CheckButton::builder()
         .tooltip_text("Enable or disable the global traffic rule")
         .build();
-    global_row.add_prefix(&global_enabled);
     global_row.add_prefix(&gtk::Image::from_icon_name("network-workgroup-symbolic"));
+    global_row.add_prefix(&global_enabled);
     let rule_summary = gtk::Label::builder()
         .label("Unlimited")
         .css_classes(["dim-label"])
@@ -131,13 +131,24 @@ fn build_ui(app: &adw::Application) {
         .width_request(320)
         .build();
 
-    let download_controls = gtk::Box::builder()
+    let download_title = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(8)
         .build();
     let download_icon = gtk::Image::from_icon_name("go-down-symbolic");
     download_icon.set_tooltip_text(Some("Download limit (experimental)"));
-    download_controls.append(&download_icon);
+    download_title.append(&download_icon);
+    download_title.append(
+        &gtk::Label::builder()
+            .label("Download")
+            .css_classes(["heading"])
+            .build(),
+    );
+    popover_box.append(&download_title);
+    let download_controls = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .build();
     let download_entry = gtk::Entry::builder()
         .placeholder_text("25")
         .input_purpose(gtk::InputPurpose::Number)
@@ -150,13 +161,24 @@ fn build_ui(app: &adw::Application) {
     download_controls.append(&download_dropdown);
     popover_box.append(&download_controls);
 
-    let upload_controls = gtk::Box::builder()
+    let upload_title = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(8)
         .build();
     let upload_icon = gtk::Image::from_icon_name("go-up-symbolic");
     upload_icon.set_tooltip_text(Some("Upload limit"));
-    upload_controls.append(&upload_icon);
+    upload_title.append(&upload_icon);
+    upload_title.append(
+        &gtk::Label::builder()
+            .label("Upload")
+            .css_classes(["heading"])
+            .build(),
+    );
+    popover_box.append(&upload_title);
+    let upload_controls = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .build();
     let upload_entry = gtk::Entry::builder()
         .placeholder_text("10")
         .input_purpose(gtk::InputPurpose::Number)
