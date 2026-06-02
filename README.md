@@ -1,86 +1,59 @@
-# NetCenter 🚀
+# NetCenter
 
-NetCenter is a modern, premium Linux desktop application for monitoring and limiting network bandwidth. It focuses on the convenient bandwidth-control paradigms of NetLimiter, adapted cleanly for native Linux system environments.
+NetCenter is an early Linux bandwidth-control prototype. The product direction
+is a native GTK4 and Libadwaita desktop utility inspired by the clarity of
+Mission Center, with NetLimiter-style bandwidth controls.
 
-Designed with a low-noise, native system-utility aesthetic matching GTK4 and Libadwaita (similar to Mission Center), NetCenter ensures that power users can track high-frequency telemetry and apply global and per-application limits safely.
+## Current Status
 
----
+The current vertical prototype supports one real operation:
 
-## ✨ Features
+- apply, persist, restore, and remove a global upload limit on the default IPv4
+  interface using a CAKE root qdisc
 
-- **Live Rate Telemetry**: High-frequency live upload and download rates grouped by application.
-- **Global Limits**: Set and clear global bandwidth upload limits (and experimental download limiting).
-- **Per-Application Limits**: Limit outgoing bandwidth (upload) on a per-application level.
-- **Rule Persistence**: Bandwidth rules survive application restarts and system reboots.
-- **Modern Linux Stack**: Utilizes `cgroup v2` for app grouping, `eBPF` for packet accounting, and `TCX`/`BPF` link attachment.
-- **Secure Sandbox**: The GUI runs entirely unprivileged. Mutating commands are handled securely by `netcenterd` using D-Bus and `polkit` authorization.
+The daemon rejects unsupported rules. Download limits, per-application limits,
+live GUI telemetry, polkit authorization, eBPF map pinning, and TCX attachment
+are planned but not implemented.
 
----
+The control API currently runs on the system bus and is intentionally root-only.
+This is a development constraint until mutating calls are protected with
+polkit.
 
-## 🏗️ Architecture
+## Workspace
 
-NetCenter is structured as a multi-crate Rust workspace:
+- `netcenter-core`: shared data types and bandwidth parser
+- `netcenterd`: privileged system-bus daemon and global upload shaping
+- `netcenterctl`: root-only CLI for the supported daemon operation
+- `netcenter-ui`: native UI shell without live data
+- `bpf/`: accounting experiment retained for later integration
 
-- **`netcenter-ui`**: Unprivileged GTK4 + Libadwaita desktop GUI application.
-- **`netcenterd`**: Privileged system daemon that orchestrates eBPF programs, `tc` qdiscs, and rule persistence.
-- **`netcenterctl`**: Control utility for diagnostics, testing, manual rule management, and health checks (`doctor`).
-- **`netcenter-core`**: Core types, model definitions, serialization logic, and bandwidth parsing/validation tools.
-
----
-
-## 🚀 Getting Started
-
-### 📋 Prerequisites (Arch Linux / CachyOS)
-
-Ensure you have the required build dependencies:
+## Development
 
 ```bash
-sudo pacman -S --needed \
-    rustup \
-    gtk4 \
-    libadwaita \
-    pkg-config \
-    clang \
-    bpftool \
-    libbpf \
-    just \
-    polkit
-```
-
-Set up the stable Rust toolchain:
-
-```bash
-rustup default stable
-rustup update
-```
-
-### 🛠️ Developer Commands
-
-We use `just` for managing development tasks:
-
-```bash
-# List all available targets
-just
-
-# Check compilation for the whole workspace
 just check
-
-# Run unit tests
 just test
-
-# Format and lint code
 just lint
-just fmt
-
-# Launch the desktop GUI
-just run-ui
-
-# Start the dev system daemon
-just run-daemon-dev
 ```
 
----
+To exercise the prototype, install the files from `packaging/`, start
+`netcenterd.service`, and run:
 
-## 📜 License
+```bash
+sudo netcenterctl status
+sudo netcenterctl rules set-global-upload "1 MiB/s"
+sudo netcenterctl doctor
+sudo netcenterctl rules clear-global-upload
+```
 
-This project is licensed under the terms of the **GNU General Public License Version 3 (GPL-3.0-or-later)**. See the [LICENSE](file:///home/genrich/Projekte/NetCenter/LICENSE) file for details.
+Applying the prototype changes the root qdisc of the active default interface.
+Do not test it over a remote-only connection.
+
+## Plan
+
+The reviewed product and architecture plan is in
+[`PLAN_REVIEWED_V3.md`](PLAN_REVIEWED_V3.md). Implementation status is tracked
+separately from planned design.
+
+## License
+
+NetCenter is licensed under GPL-3.0-or-later. See [`LICENSE`](LICENSE).

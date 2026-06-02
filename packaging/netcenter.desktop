@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=NetCenter
+Comment=Linux bandwidth control prototype
+Exec=netcenter-ui
+Icon=network-wired
+Terminal=false
+Type=Application
+Categories=System;

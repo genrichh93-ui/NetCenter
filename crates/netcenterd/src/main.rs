@@ -1,46 +1,180 @@
-use netcenter_core::Rule;
-use std::fs;
+use netcenter_core::{Direction, LimitMode, Rule, RuleTarget};
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::Arc;
-use tokio::net::UnixStream;
 use tokio::sync::Mutex;
 use zbus::interface;
-use zbus::zvariant::OwnedFd;
+
+const GLOBAL_UPLOAD_RULE_ID: &str = "global-upload";
 
 struct DaemonState {
     rules: Vec<Rule>,
     rules_path: PathBuf,
-    telemetry_clients: Vec<UnixStream>,
 }
 
 impl DaemonState {
-    fn load(path: PathBuf) -> Self {
-        let mut rules = Vec::new();
-        if path.exists() {
-            if let Ok(content) = fs::read_to_string(&path) {
-                if let Ok(parsed) = serde_json::from_str::<Vec<Rule>>(&content) {
-                    rules = parsed;
-                }
-            }
-        }
-        Self {
+    fn load(path: PathBuf) -> Result<Self, String> {
+        let rules = if path.exists() {
+            let content = fs::read_to_string(&path)
+                .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+            serde_json::from_str(&content)
+                .map_err(|e| format!("failed to parse {}: {e}", path.display()))?
+        } else {
+            Vec::new()
+        };
+
+        Ok(Self {
             rules,
             rules_path: path,
-            telemetry_clients: Vec::new(),
-        }
+        })
     }
 
     fn save(&self) -> Result<(), String> {
-        let json_str = serde_json::to_string_pretty(&self.rules).map_err(|e| e.to_string())?;
+        let parent = self
+            .rules_path
+            .parent()
+            .ok_or_else(|| "rules path has no parent directory".to_string())?;
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+
+        let json = serde_json::to_vec_pretty(&self.rules)
+            .map_err(|e| format!("failed to serialize rules: {e}"))?;
         let temp_path = self.rules_path.with_extension("tmp");
-        fs::write(&temp_path, json_str).map_err(|e| e.to_string())?;
-        fs::rename(&temp_path, &self.rules_path).map_err(|e| e.to_string())?;
+        let mut temp = File::create(&temp_path)
+            .map_err(|e| format!("failed to create {}: {e}", temp_path.display()))?;
+        temp.write_all(&json)
+            .map_err(|e| format!("failed to write {}: {e}", temp_path.display()))?;
+        temp.sync_all()
+            .map_err(|e| format!("failed to sync {}: {e}", temp_path.display()))?;
+        fs::rename(&temp_path, &self.rules_path).map_err(|e| {
+            format!(
+                "failed to rename {} to {}: {e}",
+                temp_path.display(),
+                self.rules_path.display()
+            )
+        })?;
+        File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| format!("failed to sync {}: {e}", parent.display()))?;
         Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct TrafficControl {
+    binary: String,
+}
+
+impl TrafficControl {
+    fn from_environment() -> Self {
+        Self {
+            binary: std::env::var("NETCENTER_TC").unwrap_or_else(|_| "tc".to_string()),
+        }
+    }
+
+    fn apply_global_upload(&self, bytes_per_second: u64) -> Result<String, String> {
+        if bytes_per_second == 0 {
+            return Err("upload limit must be greater than zero".to_string());
+        }
+        let bits_per_second = bytes_per_second
+            .checked_mul(8)
+            .ok_or_else(|| "upload limit is too large".to_string())?;
+        let interface = default_interface()?;
+        self.run(&[
+            "qdisc",
+            "replace",
+            "dev",
+            &interface,
+            "root",
+            "cake",
+            "bandwidth",
+            &format!("{bits_per_second}bit"),
+        ])?;
+        Ok(interface)
+    }
+
+    fn clear_global_upload(&self) -> Result<Option<String>, String> {
+        let interface = default_interface()?;
+        if !self.has_root_cake_qdisc(&interface)? {
+            return Ok(None);
+        }
+        self.run(&["qdisc", "del", "dev", &interface, "root"])?;
+        Ok(Some(interface))
+    }
+
+    fn has_root_cake_qdisc(&self, interface: &str) -> Result<bool, String> {
+        let output = Command::new(&self.binary)
+            .args(["qdisc", "show", "dev", interface])
+            .output()
+            .map_err(|e| format!("failed to run {}: {e}", self.binary))?;
+        if !output.status.success() {
+            return Err(command_error(&self.binary, &output));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Ok(stdout
+            .lines()
+            .any(|line| line.contains("qdisc cake ") && line.contains(" root ")))
+    }
+
+    fn run(&self, args: &[&str]) -> Result<(), String> {
+        let output = Command::new(&self.binary)
+            .args(args)
+            .output()
+            .map_err(|e| format!("failed to run {}: {e}", self.binary))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(command_error(&self.binary, &output))
+        }
+    }
+}
+
+fn command_error(binary: &str, output: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    format!("{binary} failed: {}", stderr.trim())
+}
+
+fn default_interface() -> Result<String, String> {
+    let routes = fs::read_to_string("/proc/net/route")
+        .map_err(|e| format!("failed to read /proc/net/route: {e}"))?;
+
+    routes
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            (fields.len() >= 4 && fields[1] == "00000000").then(|| fields[0].to_string())
+        })
+        .next()
+        .ok_or_else(|| "could not find an IPv4 default route".to_string())
+}
+
+fn validate_global_upload_rule(rule: &Rule) -> Result<u64, String> {
+    if rule.id != GLOBAL_UPLOAD_RULE_ID {
+        return Err(format!(
+            "only rule id '{GLOBAL_UPLOAD_RULE_ID}' is supported by the current prototype"
+        ));
+    }
+    if rule.target != RuleTarget::Global || rule.direction != Direction::Upload {
+        return Err("only a global upload rule is supported by the current prototype".to_string());
+    }
+    if !rule.enabled {
+        return Err("disabled rules are not supported; remove the rule instead".to_string());
+    }
+    match rule.limit {
+        LimitMode::Rate {
+            bytes_per_second, ..
+        } if bytes_per_second > 0 => Ok(bytes_per_second),
+        LimitMode::Rate { .. } => Err("upload limit must be greater than zero".to_string()),
+        LimitMode::Unlimited => Err("remove the rule to disable the limit".to_string()),
     }
 }
 
 struct NetCenterManager {
     state: Arc<Mutex<DaemonState>>,
+    traffic_control: TrafficControl,
 }
 
 #[interface(name = "io.github.netcenter.NetCenter1.Manager")]
@@ -52,94 +186,182 @@ impl NetCenterManager {
     async fn get_rules(&self) -> Result<String, zbus::fdo::Error> {
         let state = self.state.lock().await;
         serde_json::to_string(&state.rules)
-            .map_err(|e| zbus::fdo::Error::Failed(format!("Failed to serialize rules: {}", e)))
+            .map_err(|e| zbus::fdo::Error::Failed(format!("failed to serialize rules: {e}")))
     }
 
     async fn set_rule(&self, rule_json: String) -> Result<bool, zbus::fdo::Error> {
         let rule: Rule = serde_json::from_str(&rule_json)
-            .map_err(|e| zbus::fdo::Error::InvalidArgs(format!("Invalid rule format: {}", e)))?;
+            .map_err(|e| zbus::fdo::Error::InvalidArgs(format!("invalid rule format: {e}")))?;
+        let bytes_per_second =
+            validate_global_upload_rule(&rule).map_err(zbus::fdo::Error::InvalidArgs)?;
 
         let mut state = self.state.lock().await;
+        let previous_rules = state.rules.clone();
+        state.rules.retain(|existing| existing.id != rule.id);
+        state.rules.push(rule);
+        state.save().map_err(zbus::fdo::Error::Failed)?;
 
-        if rule.id.is_empty() {
-            return Err(zbus::fdo::Error::InvalidArgs("Rule ID cannot be empty".to_string()));
-        }
+        let interface = match self.traffic_control.apply_global_upload(bytes_per_second) {
+            Ok(interface) => interface,
+            Err(error) => {
+                state.rules = previous_rules;
+                state.save().map_err(|rollback_error| {
+                    zbus::fdo::Error::Failed(format!(
+                        "{error}; additionally failed to roll back persisted rules: {rollback_error}"
+                    ))
+                })?;
+                return Err(zbus::fdo::Error::Failed(error));
+            }
+        };
 
-        if let Some(pos) = state.rules.iter().position(|r| r.id == rule.id) {
-            state.rules[pos] = rule;
-        } else {
-            state.rules.push(rule);
-        }
-
-        if let Err(e) = state.save() {
-            return Err(zbus::fdo::Error::Failed(format!("Failed to persist rules: {}", e)));
-        }
-
-        println!("netcenterd: Rule successfully set & persisted.");
+        println!("netcenterd: applied global upload limit on {interface}");
         Ok(true)
     }
 
     async fn remove_rule(&self, rule_id: String) -> Result<bool, zbus::fdo::Error> {
-        let mut state = self.state.lock().await;
-
-        if let Some(pos) = state.rules.iter().position(|r| r.id == rule_id) {
-            state.rules.remove(pos);
-            if let Err(e) = state.save() {
-                return Err(zbus::fdo::Error::Failed(format!("Failed to persist rules: {}", e)));
-            }
-            println!("netcenterd: Rule successfully removed.");
-            Ok(true)
-        } else {
-            Ok(false)
+        if rule_id != GLOBAL_UPLOAD_RULE_ID {
+            return Err(zbus::fdo::Error::InvalidArgs(format!(
+                "only rule id '{GLOBAL_UPLOAD_RULE_ID}' is supported by the current prototype"
+            )));
         }
-    }
 
-    async fn open_telemetry_stream(&self) -> Result<OwnedFd, zbus::fdo::Error> {
-        let (sock1, sock2) = match std::os::unix::net::UnixStream::pair() {
-            Ok(pair) => pair,
-            Err(e) => return Err(zbus::fdo::Error::Failed(format!("Failed to create socketpair: {}", e))),
+        let mut state = self.state.lock().await;
+        let Some(position) = state.rules.iter().position(|rule| rule.id == rule_id) else {
+            return Ok(false);
         };
 
-        sock1.set_nonblocking(true).unwrap();
-        let tokio_stream = UnixStream::from_std(sock1).unwrap();
+        let removed_rule = state.rules.remove(position);
+        state.save().map_err(zbus::fdo::Error::Failed)?;
 
-        let mut state = self.state.lock().await;
-        state.telemetry_clients.push(tokio_stream);
+        let cleared_interface = match self.traffic_control.clear_global_upload() {
+            Ok(interface) => interface,
+            Err(error) => {
+                state.rules.push(removed_rule);
+                state.save().map_err(|rollback_error| {
+                    zbus::fdo::Error::Failed(format!(
+                        "{error}; additionally failed to roll back persisted rules: {rollback_error}"
+                    ))
+                })?;
+                return Err(zbus::fdo::Error::Failed(error));
+            }
+        };
 
-        use std::os::fd::{FromRawFd, IntoRawFd};
-        let raw_fd = sock2.into_raw_fd();
-        let std_owned_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw_fd) };
-        let owned_fd: OwnedFd = std_owned_fd.into();
-
-        println!("netcenterd: Telemetry stream opened successfully.");
-        Ok(owned_fd)
+        if let Some(interface) = cleared_interface {
+            println!("netcenterd: removed global upload limit from {interface}");
+        } else {
+            println!("netcenterd: removed stored upload rule; no root CAKE qdisc was present");
+        }
+        Ok(true)
     }
+}
+
+fn state_path() -> PathBuf {
+    std::env::var_os("NETCENTER_STATE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/var/lib/netcenter"))
+        .join("rules.json")
+}
+
+fn reapply_persisted_rules(state: &DaemonState, tc: &TrafficControl) -> Result<(), String> {
+    for rule in &state.rules {
+        let bytes_per_second = validate_global_upload_rule(rule)?;
+        let interface = tc.apply_global_upload(bytes_per_second)?;
+        println!("netcenterd: restored global upload limit on {interface}");
+    }
+    Ok(())
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    println!("========================================================");
-    println!("netcenterd: Starting NetCenter Privileged System Service...");
-    println!("Version: {}", env!("CARGO_PKG_VERSION"));
-    println!("========================================================");
-
-    let rules_path = PathBuf::from("rules.json");
-    let state = Arc::new(Mutex::new(DaemonState::load(rules_path)));
+    let state = Arc::new(Mutex::new(DaemonState::load(state_path())?));
+    let traffic_control = TrafficControl::from_environment();
+    {
+        let state_guard = state.lock().await;
+        reapply_persisted_rules(&state_guard, &traffic_control)?;
+    }
 
     let manager = NetCenterManager {
-        state: state.clone(),
+        state,
+        traffic_control,
     };
-
-    let _connection = zbus::connection::Builder::session()?
+    let _connection = zbus::connection::Builder::system()?
         .name("io.github.netcenter.NetCenter1")?
         .serve_at("/io/github/netcenter/NetCenter1", manager)?
         .build()
         .await?;
 
-    println!("netcenterd: Registered D-Bus interface on session bus.");
-    println!("netcenterd: Ready. Press Ctrl+C to exit.");
+    println!("netcenterd: registered D-Bus interface on the system bus");
+    std::future::pending::<()>().await;
+    Ok(())
+}
 
-    loop {
-        tokio::time::sleep(tokio::time::Duration::from_secs(60)).await;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn global_upload_rule(bytes_per_second: u64) -> Rule {
+        Rule {
+            id: GLOBAL_UPLOAD_RULE_ID.to_string(),
+            target: RuleTarget::Global,
+            direction: Direction::Upload,
+            limit: LimitMode::Rate {
+                bytes_per_second,
+                burst_bytes: None,
+            },
+            priority: 100,
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn accepts_global_upload_rule() {
+        assert_eq!(
+            validate_global_upload_rule(&global_upload_rule(1024)).unwrap(),
+            1024
+        );
+    }
+
+    #[test]
+    fn rejects_download_rule() {
+        let mut rule = global_upload_rule(1024);
+        rule.direction = Direction::Download;
+        assert!(validate_global_upload_rule(&rule).is_err());
+    }
+
+    #[test]
+    fn rejects_zero_rate() {
+        assert!(validate_global_upload_rule(&global_upload_rule(0)).is_err());
+    }
+
+    #[test]
+    fn invokes_tc_for_global_upload() {
+        let temp_dir = std::env::temp_dir().join(format!("netcenter-test-{}", std::process::id()));
+        fs::create_dir_all(&temp_dir).unwrap();
+        let script_path = temp_dir.join("fake-tc");
+        let args_path = temp_dir.join("args");
+        fs::write(
+            &script_path,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\n",
+                args_path.display()
+            ),
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&script_path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&script_path, permissions).unwrap();
+
+        let tc = TrafficControl {
+            binary: script_path.to_string_lossy().into_owned(),
+        };
+        let interface = tc.apply_global_upload(1024).unwrap();
+        let args = fs::read_to_string(&args_path).unwrap();
+        assert_eq!(
+            args.trim(),
+            format!("qdisc replace dev {interface} root cake bandwidth 8192bit")
+        );
+
+        fs::remove_dir_all(temp_dir).unwrap();
     }
 }

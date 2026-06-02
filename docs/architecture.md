@@ -1,53 +1,40 @@
-# Architecture Notes
+# Architecture Status
 
-This document describes the high-level architecture, design decisions, and data plane mechanisms of **NetCenter**.
+This file describes implemented behavior. The broader target design remains in
+`PLAN_REVIEWED_V3.md`.
 
-## 🧱 Component Overview
+## Implemented Vertical Prototype
 
-NetCenter is designed around a strict privilege separation boundary to ensure system security and stability.
-
-```mermaid
-graph TD
-    UI[netcenter-ui<br/>GTK4 / Libadwaita<br/>Unprivileged User] <-->|D-Bus RPC / polkit| Daemon(netcenterd<br/>Privileged Daemon<br/>CAP_NET_ADMIN / CAP_BPF)
-    UI <-->|Unix Telemetry Socket<br/>bincode Stream| Daemon
-    CLI[netcenterctl<br/>Admin CLI] <-->|D-Bus RPC| Daemon
-    Daemon -->|tc / TCX links| Kernel[Linux Kernel Netem / TC]
-    Daemon -->|cgroup v2 / eBPF| BPF[bpffs / eBPF maps]
+```text
+sudo netcenterctl
+       |
+       | system D-Bus, root-only during development
+       v
+   netcenterd
+       |
+       | tc qdisc replace/del
+       v
+ CAKE root qdisc on the default IPv4 interface
 ```
 
-### Component Breakdown
+`netcenterd` persists the accepted `global-upload` rule under
+`/var/lib/netcenter/rules.json` and restores it when the service starts.
+Unsupported rules are rejected.
 
-| Crate | Privilege Level | Primary Responsibility |
-|---|---|---|
-| **`netcenter-ui`** | Unprivileged | User Interface, app list rendering, rule management dashboard, live telemetry visualization. |
-| **`netcenterctl`** | Unprivileged / Root | CLI command-line control, admin automation scripts, system diagnosis, and rescue cleanups. |
-| **`netcenterd`** | Privileged (`root`) | Kernel state management (eBPF, qdiscs, map pins), D-Bus API provider, polkit authorization, persistence. |
-| **`netcenter-core`**| N/A (Shared Library)| Common data structures, config definitions, serialization frames, and unit-tested bandwidth parsers. |
+## Retained Experiment
 
----
+`bpf/netcenter.bpf.c` contains an accounting-only cgroup v2 eBPF experiment. It
+is not loaded by the production daemon and does not enforce limits.
 
-## 📡 Telemetry & Control IPC
+## Not Implemented Yet
 
-To maximize efficiency and reliability, NetCenter splits control and high-frequency rate telemetry:
+- polkit authorization for unprivileged GUI calls
+- live application telemetry
+- per-application upload shaping
+- global or per-application download control
+- TCX attachment
+- BPF map pinning and adoption
+- interface-change reconciliation
 
-1. **Control Plane (D-Bus)**:
-   - Interface: `io.github.netcenter.NetCenter1.Manager`
-   - Actions: `SetRule`, `RemoveRule`, `ClearRules`, `GetApplications`.
-   - Security: Mutating actions check client credentials and require Polkit authorization.
-
-2. **Telemetry Plane (Unix Domain Socket Stream)**:
-   - Bootstrapping: The GUI makes a D-Bus call `OpenTelemetryStream()`.
-   - Handshake: The daemon accepts/creates a `socketpair()`, passing one file descriptor back via D-Bus FD passing.
-   - Validation: The daemon uses `SO_PEERCRED` to authenticate the peer's PID/UID and validates against `logind` to ensure it belongs to an active, local graphical session.
-   - Flow: High-frequency rate telemetry frames are serialized using a versioned binary schema and pushed across the stream.
-
----
-
-## 🔌 Kernel Enforcement & Data Plane
-
-NetCenter utilizes a hybrid approach to traffic control:
-
-- **Attribution**: Processes are tracked via `cgroup v2` paths.
-- **Accounting**: Modern eBPF socket/cgroup programs count packets and bytes dynamically, storing them in pinned maps.
-- **Egress (Upload) Shaping**: Packets are queued and shaped using Linux Traffic Control qdiscs (e.g. `CAKE`, `FQ-CoDel`, `HTB`, or `TBF`) to avoid bufferbloat while adhering to the user's limit.
-- **Ingress (Download) Shaping**: Handled as an experiment using `IFB` (Intermediate Functional Block) redirection paired with egress shaping qdiscs, dropping or queuing packets before they are dispatched to applications.
+These features must be added incrementally and accompanied by reproducible
+tests before the UI presents them as active.

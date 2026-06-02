@@ -7,8 +7,4 @@ edition = "2024"
 netcenter-core = { path = "../netcenter-core" }
 tokio = { version = "1.35", features = ["full"] }
 zbus = { version = "4.0" }
-serde = { version = "1.0", features = ["derive"] }
-toml = { version = "0.8" }
-nix = { version = "0.27", features = ["user", "fs", "socket"] }
-aya = { version = "0.13.1" }
 serde_json = { version = "1.0" }
