@@ -1017,6 +1017,7 @@ dependencies = [
 name = "netcenterd"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "netcenter-core",
  "serde_json",
  "tokio",

@@ -22,10 +22,17 @@ fmt:
 run-ui:
     cargo run -p netcenter-ui
 
-# Run the privileged service (development mode)
-run-daemon-dev:
-    cargo run -p netcenterd
+# Install the root-only system-bus policy required by the development daemon
+install-dev-policy:
+    sudo install -Dm644 packaging/io.github.netcenter.NetCenter1.conf /etc/dbus-1/system.d/io.github.netcenter.NetCenter1.conf
+    sudo busctl call org.freedesktop.DBus / org.freedesktop.DBus ReloadConfig
 
-# Run the CLI control tool
+# Run the privileged service in the foreground after `just install-dev-policy`
+run-daemon-dev:
+    cargo build -p netcenterd
+    sudo env NETCENTER_STATE_DIR=/var/tmp/netcenter-dev ./target/debug/netcenterd
+
+# Run the root-only CLI control tool
 run-ctl *args:
-    cargo run -p netcenterctl -- {{args}}
+    cargo build -p netcenterctl
+    sudo ./target/debug/netcenterctl {{args}}

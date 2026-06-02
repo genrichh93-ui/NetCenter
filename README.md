@@ -35,15 +35,35 @@ just test
 just lint
 ```
 
-To exercise the prototype, install the files from `packaging/`, start
-`netcenterd.service`, and run:
+`netcenterd` is intentionally root-only during this development phase. A plain
+`cargo run -p netcenterd` is expected to fail. Install the development D-Bus
+policy once, then run the daemon in a separate terminal. With `just` installed:
 
 ```bash
-sudo netcenterctl status
-sudo netcenterctl rules set-global-upload "1 MiB/s"
-sudo netcenterctl doctor
-sudo netcenterctl rules clear-global-upload
+just install-dev-policy
+just run-daemon-dev
 ```
+
+Use the CLI from another terminal:
+
+```bash
+just run-ctl status
+just run-ctl rules set-global-upload "1 MiB/s"
+just run-ctl doctor
+just run-ctl rules clear-global-upload
+```
+
+The equivalent commands without `just` are:
+
+```bash
+sudo install -Dm644 packaging/io.github.netcenter.NetCenter1.conf \
+  /etc/dbus-1/system.d/io.github.netcenter.NetCenter1.conf
+sudo busctl call org.freedesktop.DBus / org.freedesktop.DBus ReloadConfig
+cargo build -p netcenterd -p netcenterctl
+sudo env NETCENTER_STATE_DIR=/var/tmp/netcenter-dev ./target/debug/netcenterd
+```
+
+Then use `sudo ./target/debug/netcenterctl ...` in another terminal.
 
 Applying the prototype changes the root qdisc of the active default interface.
 Do not test it over a remote-only connection.

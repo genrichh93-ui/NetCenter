@@ -273,6 +273,14 @@ fn reapply_persisted_rules(state: &DaemonState, tc: &TrafficControl) -> Result<(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if unsafe { libc::geteuid() } != 0 {
+        return Err(
+            "netcenterd must run as root. Install the development D-Bus policy and \
+             start the daemon with sudo. See the Development section in README.md."
+                .into(),
+        );
+    }
+
     let state = Arc::new(Mutex::new(DaemonState::load(state_path())?));
     let traffic_control = TrafficControl::from_environment();
     {
