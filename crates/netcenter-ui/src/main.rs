@@ -1,6 +1,7 @@
 use adw::prelude::*;
 use netcenter_core::{ApplicationSnapshot, Direction, LimitMode, Rule, RuleTarget};
 use std::cell::Cell;
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -35,6 +36,12 @@ struct ServiceSnapshot {
 enum UiMessage {
     Snapshot(Result<ServiceSnapshot, String>),
     Mutation(Result<String, String>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApplicationFilter {
+    Apps,
+    Services,
 }
 
 fn main() {
@@ -209,7 +216,37 @@ fn build_ui(app: &adw::Application) {
         )
         .build();
     content.append(&applications_group);
-    let application_rows = (0..8)
+
+    let application_filter_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(0)
+        .halign(gtk::Align::Start)
+        .css_classes(["linked"])
+        .build();
+    let apps_button = gtk::ToggleButton::builder()
+        .label("Apps")
+        .active(true)
+        .build();
+    let services_button = gtk::ToggleButton::builder().label("Services").build();
+    services_button.set_group(Some(&apps_button));
+    application_filter_box.append(&apps_button);
+    application_filter_box.append(&services_button);
+    applications_group.add(&application_filter_box);
+
+    let application_list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .css_classes(["boxed-list"])
+        .build();
+    let application_scroller = gtk::ScrolledWindow::builder()
+        .child(&application_list)
+        .min_content_height(180)
+        .max_content_height(320)
+        .vscrollbar_policy(gtk::PolicyType::Automatic)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .build();
+    applications_group.add(&application_scroller);
+
+    let application_rows = (0..64)
         .map(|_| {
             let row = adw::ActionRow::builder()
                 .title("Waiting for telemetry...")
@@ -224,7 +261,7 @@ fn build_ui(app: &adw::Application) {
                 .build();
             row.add_suffix(&summary);
             row.set_visible(false);
-            applications_group.add(&row);
+            application_list.append(&row);
             (row, summary)
         })
         .collect::<Vec<_>>();
@@ -246,9 +283,49 @@ fn build_ui(app: &adw::Application) {
 
     let (sender, receiver) = mpsc::channel::<UiMessage>();
     request_snapshot(sender.clone());
+    let selected_application_filter = Rc::new(Cell::new(ApplicationFilter::Apps));
+    let latest_applications = Rc::new(RefCell::new(Vec::<ApplicationSnapshot>::new()));
 
     let refresh_sender = sender.clone();
     refresh_button.connect_clicked(move |_| request_snapshot(refresh_sender.clone()));
+
+    let apps_filter = selected_application_filter.clone();
+    let apps_latest = latest_applications.clone();
+    let apps_rows = application_rows.clone();
+    let apps_button_for_counts = apps_button.clone();
+    let services_button_for_apps = services_button.clone();
+    apps_button.connect_toggled(move |button| {
+        if !button.is_active() {
+            return;
+        }
+        apps_filter.set(ApplicationFilter::Apps);
+        update_application_rows(
+            &apps_rows,
+            &apps_latest.borrow(),
+            ApplicationFilter::Apps,
+            &apps_button_for_counts,
+            &services_button_for_apps,
+        );
+    });
+
+    let services_filter = selected_application_filter.clone();
+    let services_latest = latest_applications.clone();
+    let services_rows = application_rows.clone();
+    let apps_button_for_services = apps_button.clone();
+    let services_button_for_counts = services_button.clone();
+    services_button.connect_toggled(move |button| {
+        if !button.is_active() {
+            return;
+        }
+        services_filter.set(ApplicationFilter::Services);
+        update_application_rows(
+            &services_rows,
+            &services_latest.borrow(),
+            ApplicationFilter::Services,
+            &apps_button_for_services,
+            &services_button_for_counts,
+        );
+    });
 
     let apply_sender = sender.clone();
     let upload_entry_for_apply = upload_entry.clone();
@@ -321,7 +398,14 @@ fn build_ui(app: &adw::Application) {
                         download_dropdown.selected(),
                         upload_dropdown.selected(),
                     ));
-                    update_application_rows(&application_rows, &snapshot.applications);
+                    latest_applications.replace(snapshot.applications);
+                    update_application_rows(
+                        &application_rows,
+                        &latest_applications.borrow(),
+                        selected_application_filter.get(),
+                        &apps_button,
+                        &services_button,
+                    );
                 }
                 UiMessage::Snapshot(Err(error)) => {
                     service_row.set_subtitle(&format!("Offline or inaccessible: {error}"));
@@ -333,6 +417,8 @@ fn build_ui(app: &adw::Application) {
                     updating_enabled.set(false);
                     rule_summary.set_text("Offline");
                     clear_application_rows(&application_rows);
+                    latest_applications.borrow_mut().clear();
+                    update_application_filter_counts(&apps_button, &services_button, &[]);
                 }
                 UiMessage::Mutation(Ok(message)) => {
                     feedback.set_text(&message);
@@ -406,19 +492,52 @@ fn format_limit_summary(limit: Option<u64>, unit_index: u32) -> String {
 fn update_application_rows(
     rows: &[(adw::ActionRow, gtk::Label)],
     applications: &[ApplicationSnapshot],
+    filter: ApplicationFilter,
+    apps_button: &gtk::ToggleButton,
+    services_button: &gtk::ToggleButton,
 ) {
-    for ((row, summary), application) in rows.iter().zip(applications.iter()) {
+    update_application_filter_counts(apps_button, services_button, applications);
+
+    let filtered_applications = applications
+        .iter()
+        .filter(|application| match filter {
+            ApplicationFilter::Apps => !is_service_application(application),
+            ApplicationFilter::Services => is_service_application(application),
+        })
+        .collect::<Vec<_>>();
+
+    for ((row, summary), application) in rows.iter().zip(filtered_applications.iter()) {
         row.set_title(&application.display_name);
         row.set_subtitle(&format_application_subtitle(application));
         summary.set_text(&format!("{} PID(s)", application.pids.len()));
         row.set_visible(true);
     }
-    for (row, summary) in rows.iter().skip(applications.len()) {
+    for (row, summary) in rows.iter().skip(filtered_applications.len()) {
         row.set_title("");
         row.set_subtitle("");
         summary.set_text("");
         row.set_visible(false);
     }
+}
+
+fn update_application_filter_counts(
+    apps_button: &gtk::ToggleButton,
+    services_button: &gtk::ToggleButton,
+    applications: &[ApplicationSnapshot],
+) {
+    let service_count = applications
+        .iter()
+        .filter(|application| is_service_application(application))
+        .count();
+    let app_count = applications.len().saturating_sub(service_count);
+    apps_button.set_label(&format!("Apps ({app_count})"));
+    services_button.set_label(&format!("Services ({service_count})"));
+}
+
+fn is_service_application(application: &ApplicationSnapshot) -> bool {
+    application.uid < 1000
+        || application.cgroup_path.contains(".service")
+        || application.cgroup_path.contains("/system.slice/")
 }
 
 fn clear_application_rows(rows: &[(adw::ActionRow, gtk::Label)]) {
@@ -612,6 +731,7 @@ async fn clear_global_limit(direction: Direction) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use netcenter_core::{AppIdentity, RuleState};
 
     #[test]
     fn formats_limit_in_selected_decimal_byte_unit() {
@@ -634,5 +754,36 @@ mod tests {
             format_rule_summary(Some(25_000_000), Some(125_000), 3, 3),
             "↓ 200 Mbit/s   ↑ 1 Mbit/s"
         );
+    }
+
+    #[test]
+    fn classifies_systemd_units_as_services() {
+        let application = application_snapshot(1000, "/system.slice/NetworkManager.service");
+        assert!(is_service_application(&application));
+    }
+
+    #[test]
+    fn classifies_user_processes_as_apps() {
+        let application = application_snapshot(1000, "/user.slice/user-1000.slice/app.slice");
+        assert!(!is_service_application(&application));
+    }
+
+    fn application_snapshot(uid: u32, cgroup_path: &str) -> ApplicationSnapshot {
+        ApplicationSnapshot {
+            identity: AppIdentity::ProcessName("example".to_string()),
+            display_name: "example".to_string(),
+            icon_name: None,
+            primary_exe_path: "/usr/bin/example".to_string(),
+            uid,
+            cgroup_path: cgroup_path.to_string(),
+            pids: vec![42],
+            upload_bytes_total: 0,
+            download_bytes_total: 0,
+            upload_rate_bps: 0,
+            download_rate_bps: 0,
+            matched_rule_ids: Vec::new(),
+            state: RuleState::Active,
+            error_message: None,
+        }
     }
 }
