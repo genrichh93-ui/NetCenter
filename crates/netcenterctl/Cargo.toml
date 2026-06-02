@@ -6,3 +6,4 @@ edition = "2024"
 [dependencies]
 netcenter-core = { path = "../netcenter-core" }
 clap = { version = "4.4", features = ["derive"] }
+aya = { version = "0.13.1" }
