@@ -266,6 +266,7 @@ fn build_ui(app: &adw::Application) {
             let row = adw::ExpanderRow::builder()
                 .title("Waiting for telemetry...")
                 .subtitle("")
+                .expanded(false)
                 .build();
             row.add_prefix(&gtk::Image::from_icon_name(
                 "application-x-executable-symbolic",
@@ -287,6 +288,7 @@ fn build_ui(app: &adw::Application) {
                 row,
                 summary,
                 process_list,
+                identity_key: RefCell::new(None),
             }
         })
         .collect::<Vec<_>>();
@@ -558,6 +560,13 @@ fn update_application_rows(
         .collect::<Vec<_>>();
 
     for (widgets, application) in rows.iter().zip(filtered_applications.iter()) {
+        let identity_key = application.identity.to_string();
+        let identity_changed =
+            widgets.identity_key.borrow().as_deref() != Some(identity_key.as_str());
+        if identity_changed {
+            widgets.row.set_expanded(false);
+            widgets.identity_key.replace(Some(identity_key));
+        }
         widgets.row.set_title(&application.display_name);
         widgets
             .row
@@ -576,6 +585,7 @@ fn update_application_rows(
         widgets.row.set_subtitle("");
         widgets.summary.set_text("");
         clear_box(&widgets.process_list);
+        widgets.identity_key.replace(None);
         widgets.row.set_enable_expansion(false);
         widgets.row.set_expanded(false);
         widgets.row.set_visible(false);
@@ -587,6 +597,7 @@ struct ApplicationRow {
     row: adw::ExpanderRow,
     summary: gtk::Label,
     process_list: gtk::Box,
+    identity_key: RefCell<Option<String>>,
 }
 
 fn update_application_filter_counts(
@@ -662,6 +673,7 @@ fn clear_application_rows(rows: &[ApplicationRow]) {
         widgets.row.set_subtitle("");
         widgets.summary.set_text("");
         clear_box(&widgets.process_list);
+        widgets.identity_key.replace(None);
         widgets.row.set_enable_expansion(false);
         widgets.row.set_expanded(false);
         widgets.row.set_visible(false);
