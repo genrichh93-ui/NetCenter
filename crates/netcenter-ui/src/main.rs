@@ -222,6 +222,7 @@ fn build_ui(app: &adw::Application) {
     let application_filter_row = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(12)
+        .margin_bottom(8)
         .build();
     let application_filter_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
