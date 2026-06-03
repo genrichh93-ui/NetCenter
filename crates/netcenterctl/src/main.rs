@@ -243,6 +243,40 @@ async fn proxy() -> Result<NetCenterManagerProxy<'static>, Box<dyn std::error::E
     Ok(proxy)
 }
 
+struct CleanupCommands {
+    tc: String,
+    ip: String,
+}
+
+impl CleanupCommands {
+    fn from_environment() -> Self {
+        Self {
+            tc: std::env::var("NETCENTER_TC").unwrap_or_else(|_| "tc".to_string()),
+            ip: std::env::var("NETCENTER_IP").unwrap_or_else(|_| "ip".to_string()),
+        }
+    }
+
+    fn tc_output(&self, args: &[&str]) -> Result<String, String> {
+        command_output(&self.tc, args)
+    }
+
+    fn tc_mutation(&self, args: &[&str]) -> Mutation {
+        mutation_result(&self.tc, args)
+    }
+
+    fn ip_mutation(&self, args: &[&str]) -> Mutation {
+        mutation_result(&self.ip, args)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CleanupStep {
+    RedirectFilter(Mutation),
+    IfbRootQdisc(Mutation),
+    IfbLink(Mutation),
+    IngressQdisc(Mutation),
+}
+
 fn run_cleanup_netcenter() {
     println!("NetCenter cleanup");
     println!();
@@ -259,74 +293,95 @@ fn run_cleanup_netcenter() {
     };
     println!();
 
-    cleanup_redirect_filter(&interface);
-    cleanup_ifb_root_qdisc();
-    cleanup_ifb_link();
-    cleanup_ingress_qdisc(&interface);
+    let cmds = CleanupCommands::from_environment();
+    let report = cleanup_netcenter(&interface, &cmds);
+    print_cleanup_report(&interface, &report);
 }
 
-fn cleanup_redirect_filter(interface: &str) {
-    match mutation_result(
-        "tc",
-        &[
-            "filter",
-            "del",
-            "dev",
-            interface,
-            "parent",
-            "ffff:",
-            "pref",
-            DOWNLOAD_FILTER_PREF,
-        ],
-    ) {
-        Mutation::Applied => println!("OK   removed NetCenter redirect filter on {interface}"),
-        Mutation::Absent => println!("INFO NetCenter redirect filter already absent"),
-        Mutation::Warning(message) => println!("WARN {message}"),
-        Mutation::Error(message) => println!("WARN {message}"),
-    }
+fn cleanup_netcenter(interface: &str, cmds: &CleanupCommands) -> Vec<CleanupStep> {
+    vec![
+        CleanupStep::RedirectFilter(cleanup_redirect_filter(interface, cmds)),
+        CleanupStep::IfbRootQdisc(cleanup_ifb_root_qdisc(cmds)),
+        CleanupStep::IfbLink(cleanup_ifb_link(cmds)),
+        CleanupStep::IngressQdisc(cleanup_ingress_qdisc(interface, cmds)),
+    ]
 }
 
-fn cleanup_ifb_root_qdisc() {
-    match mutation_result("tc", &["qdisc", "del", "dev", DOWNLOAD_IFB, "root"]) {
-        Mutation::Applied => println!("OK   removed {DOWNLOAD_IFB} root qdisc"),
-        Mutation::Absent => println!("INFO {DOWNLOAD_IFB} root qdisc already absent"),
-        Mutation::Warning(message) => println!("WARN {message}"),
-        Mutation::Error(message) => println!("WARN {message}"),
-    }
-}
-
-fn cleanup_ifb_link() {
-    match mutation_result("ip", &["link", "del", DOWNLOAD_IFB]) {
-        Mutation::Applied => println!("OK   removed {DOWNLOAD_IFB} link"),
-        Mutation::Absent => println!("INFO {DOWNLOAD_IFB} link already absent"),
-        Mutation::Warning(message) => println!("WARN {message}"),
-        Mutation::Error(message) => println!("WARN {message}"),
-    }
-}
-
-fn cleanup_ingress_qdisc(interface: &str) {
-    match command_output(
-        "tc",
-        &["filter", "show", "dev", interface, "parent", "ffff:"],
-    ) {
-        Ok(output) if output.trim().is_empty() => {
-            match mutation_result("tc", &["qdisc", "del", "dev", interface, "ingress"]) {
-                Mutation::Applied => {
-                    println!("OK   removed empty ingress qdisc on {interface}")
-                }
-                Mutation::Absent => println!("INFO ingress qdisc on {interface} already absent"),
-                Mutation::Warning(message) => println!("WARN {message}"),
-                Mutation::Error(message) => println!("WARN {message}"),
-            }
+fn print_cleanup_report(interface: &str, report: &[CleanupStep]) {
+    for step in report {
+        match step {
+            CleanupStep::RedirectFilter(mutation) => print_mutation(
+                mutation,
+                &format!("removed NetCenter redirect filter on {interface}"),
+                "NetCenter redirect filter already absent",
+            ),
+            CleanupStep::IfbRootQdisc(mutation) => print_mutation(
+                mutation,
+                &format!("removed {DOWNLOAD_IFB} root qdisc"),
+                &format!("{DOWNLOAD_IFB} root qdisc already absent"),
+            ),
+            CleanupStep::IfbLink(mutation) => print_mutation(
+                mutation,
+                &format!("removed {DOWNLOAD_IFB} link"),
+                &format!("{DOWNLOAD_IFB} link already absent"),
+            ),
+            CleanupStep::IngressQdisc(mutation) => print_mutation(
+                mutation,
+                &format!("removed empty ingress qdisc on {interface}"),
+                "ingress qdisc already absent",
+            ),
         }
-        Ok(_) => println!("INFO other ingress filters present; leaving ingress qdisc in place"),
-        Err(error) => println!("WARN could not inspect ingress filters: {error}"),
     }
 }
 
+fn print_mutation(mutation: &Mutation, ok_label: &str, absent_label: &str) {
+    match mutation {
+        Mutation::Applied => println!("OK   {ok_label}"),
+        Mutation::Absent => println!("INFO {absent_label}"),
+        Mutation::Info(message) => println!("INFO {message}"),
+        Mutation::Warning(message) => println!("WARN {message}"),
+        Mutation::Error(message) => println!("WARN {message}"),
+    }
+}
+
+fn cleanup_redirect_filter(interface: &str, cmds: &CleanupCommands) -> Mutation {
+    cmds.tc_mutation(&[
+        "filter",
+        "del",
+        "dev",
+        interface,
+        "parent",
+        "ffff:",
+        "pref",
+        DOWNLOAD_FILTER_PREF,
+    ])
+}
+
+fn cleanup_ifb_root_qdisc(cmds: &CleanupCommands) -> Mutation {
+    cmds.tc_mutation(&["qdisc", "del", "dev", DOWNLOAD_IFB, "root"])
+}
+
+fn cleanup_ifb_link(cmds: &CleanupCommands) -> Mutation {
+    cmds.ip_mutation(&["link", "del", DOWNLOAD_IFB])
+}
+
+fn cleanup_ingress_qdisc(interface: &str, cmds: &CleanupCommands) -> Mutation {
+    match cmds.tc_output(&["filter", "show", "dev", interface, "parent", "ffff:"]) {
+        Ok(output) if output.trim().is_empty() => {
+            cmds.tc_mutation(&["qdisc", "del", "dev", interface, "ingress"])
+        }
+        Ok(_) => Mutation::Info(
+            "other ingress filters present; leaving ingress qdisc in place".to_string(),
+        ),
+        Err(error) => Mutation::Error(error),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
 enum Mutation {
     Applied,
     Absent,
+    Info(String),
     Warning(String),
     Error(String),
 }
@@ -475,4 +530,227 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    fn make_fake_tc(temp_dir: &Path, args_file: &Path, filter_show_stdout: &str) -> String {
+        let script_path = temp_dir.join("fake-tc");
+        let args_path = args_file.display();
+        let escaped_stdout = filter_show_stdout.replace('\'', "'\\''");
+        fs::write(
+            &script_path,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{args_path}'\n\
+                 case \"$*\" in\n\
+                   *filter\\ show*) printf '%s\\n' '{escaped_stdout}' ;;\n\
+                 esac\nexit 0\n"
+            ),
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&script_path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&script_path, permissions).unwrap();
+        script_path.to_string_lossy().into_owned()
+    }
+
+    fn make_fake_ip(temp_dir: &Path, args_file: &Path) -> String {
+        let script_path = temp_dir.join("fake-ip");
+        let args_path = args_file.display();
+        fs::write(
+            &script_path,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{args_path}'\nexit 0\n"),
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&script_path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&script_path, permissions).unwrap();
+        script_path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn cleanup_removes_all_netcenter_artifacts_in_order() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("netcenter-cleanup-success-{}", std::process::id()));
+        fs::create_dir_all(&temp_dir).unwrap();
+        let tc_args = temp_dir.join("tc-args");
+        let ip_args = temp_dir.join("ip-args");
+
+        let tc_path = make_fake_tc(&temp_dir, &tc_args, "");
+        let ip_path = make_fake_ip(&temp_dir, &ip_args);
+        let cmds = CleanupCommands {
+            tc: tc_path,
+            ip: ip_path,
+        };
+
+        let report = cleanup_netcenter("wlan0", &cmds);
+        let tc_log = fs::read_to_string(&tc_args).unwrap();
+
+        // All steps should be Applied
+        assert!(
+            matches!(report[0], CleanupStep::RedirectFilter(Mutation::Applied)),
+            "redirect filter: {:?}",
+            report[0]
+        );
+        assert!(
+            matches!(report[1], CleanupStep::IfbRootQdisc(Mutation::Applied)),
+            "ifb root qdisc: {:?}",
+            report[1]
+        );
+        assert!(
+            matches!(report[2], CleanupStep::IfbLink(Mutation::Applied)),
+            "ifb link: {:?}",
+            report[2]
+        );
+        assert!(
+            matches!(&report[3], CleanupStep::IngressQdisc(Mutation::Applied)),
+            "ingress qdisc: {:?}",
+            report[3]
+        );
+
+        // Verify command order in tc log
+        let tc_lines: Vec<_> = tc_log.trim().lines().collect();
+        let filter_del_pos = tc_lines
+            .iter()
+            .position(|l| l.contains("filter del"))
+            .expect("must contain filter del");
+        let _qdisc_del_ifb_pos = tc_lines
+            .iter()
+            .position(|l| l.contains("qdisc del dev ifb-netcenter"))
+            .expect("must contain ifb qdisc del");
+        let filter_show_pos = tc_lines
+            .iter()
+            .position(|l| l.contains("filter show"))
+            .expect("must contain filter show");
+        let qdisc_del_ingress_pos = tc_lines
+            .iter()
+            .position(|l| l.contains("qdisc del dev wlan0 ingress"))
+            .expect("must contain ingress qdisc del");
+        assert!(
+            filter_del_pos < filter_show_pos,
+            "filter del must happen before filter show"
+        );
+        assert!(
+            filter_show_pos < qdisc_del_ingress_pos,
+            "filter show must happen before ingress del"
+        );
+
+        fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn cleanup_preserves_foreign_ingress_filters() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("netcenter-cleanup-foreign-{}", std::process::id()));
+        fs::create_dir_all(&temp_dir).unwrap();
+        let tc_args = temp_dir.join("tc-args");
+        let ip_args = temp_dir.join("ip-args");
+
+        // filter show returns output, simulating other filters present
+        let tc_path = make_fake_tc(&temp_dir, &tc_args, "filter protocol ip pref 1 bpf chain 0");
+        let ip_path = make_fake_ip(&temp_dir, &ip_args);
+        let cmds = CleanupCommands {
+            tc: tc_path,
+            ip: ip_path,
+        };
+
+        let report = cleanup_netcenter("wlan0", &cmds);
+        let tc_log = fs::read_to_string(&tc_args).unwrap();
+
+        // Ingress step should warn about other filters
+        match &report[3] {
+            CleanupStep::IngressQdisc(mutation) => {
+                assert!(
+                    matches!(mutation, Mutation::Info(msg) if msg.contains("other ingress filters")),
+                    "should report other filters as informational: {:?}",
+                    mutation
+                );
+            }
+            _ => panic!("expected IngressQdisc step"),
+        }
+
+        // qdisc del ingress must NOT be called
+        assert!(
+            !tc_log.contains("qdisc del dev wlan0 ingress"),
+            "must not delete ingress qdisc when other filters exist"
+        );
+
+        fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn cleanup_reports_absent_when_artifacts_already_gone() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("netcenter-cleanup-absent-{}", std::process::id()));
+        fs::create_dir_all(&temp_dir).unwrap();
+        let tc_args = temp_dir.join("tc-args");
+        let ip_args = temp_dir.join("ip-args");
+
+        let script_path = temp_dir.join("fake-tc");
+        let args_path = tc_args.display();
+        fs::write(
+            &script_path,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{args_path}'\n\
+                 case \"$*\" in\n\
+                   *filter\\ show*) exit 0 ;;\n\
+                   *filter\\ del*) echo 'Cannot find filter' >&2 ; exit 1 ;;\n\
+                   *qdisc\\ del\\ dev\\ ifb-netcenter*) echo 'Cannot find qdisc' >&2 ; exit 1 ;;\n\
+                   *qdisc\\ del\\ dev\\ wlan0*) echo 'No such file or directory' >&2 ; exit 1 ;;\n\
+                 esac\nexit 0\n"
+            ),
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&script_path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&script_path, permissions).unwrap();
+
+        let script_path = temp_dir.join("fake-ip");
+        let args_path = ip_args.display();
+        fs::write(
+            &script_path,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{args_path}'\n\
+                 echo 'Cannot find device' >&2 ; exit 1\n"
+            ),
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&script_path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&script_path, permissions).unwrap();
+
+        let cmds = CleanupCommands {
+            tc: temp_dir.join("fake-tc").to_string_lossy().into_owned(),
+            ip: temp_dir.join("fake-ip").to_string_lossy().into_owned(),
+        };
+
+        let report = cleanup_netcenter("wlan0", &cmds);
+
+        assert!(
+            matches!(report[0], CleanupStep::RedirectFilter(Mutation::Absent)),
+            "redirect filter: {:?}",
+            report[0]
+        );
+        assert!(
+            matches!(report[1], CleanupStep::IfbRootQdisc(Mutation::Absent)),
+            "ifb root qdisc: {:?}",
+            report[1]
+        );
+        assert!(
+            matches!(report[2], CleanupStep::IfbLink(Mutation::Absent)),
+            "ifb link: {:?}",
+            report[2]
+        );
+        assert!(
+            matches!(&report[3], CleanupStep::IngressQdisc(Mutation::Absent)),
+            "ingress qdisc: {:?}",
+            report[3]
+        );
+
+        fs::remove_dir_all(temp_dir).unwrap();
+    }
 }
