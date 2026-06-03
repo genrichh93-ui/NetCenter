@@ -212,15 +212,8 @@ fn collect_applications_from_proc(
                 upload_rate_bps: 0,
                 download_rate_bps: 0,
                 matched_rule_ids,
-                state: if has_rule {
-                    RuleState::Unsupported
-                } else {
-                    RuleState::Active
-                },
-                error_message: has_rule.then(|| {
-                    "Application rules are saved but kernel enforcement is not implemented yet."
-                        .to_string()
-                }),
+                state: application_rule_state(has_rule),
+                error_message: application_rule_error(has_rule),
                 processes: app.processes,
             }
         })
@@ -244,6 +237,18 @@ fn matching_application_rule_ids(identity: &AppIdentity, rules: &[Rule]) -> Vec<
             _ => None,
         })
         .collect()
+}
+
+fn application_rule_state(has_rule: bool) -> RuleState {
+    if has_rule {
+        RuleState::Pending
+    } else {
+        RuleState::Active
+    }
+}
+
+fn application_rule_error(has_rule: bool) -> Option<String> {
+    has_rule.then(|| "Application rule saved; enforcement is pending.".to_string())
 }
 
 struct NetworkProcess {
@@ -736,6 +741,21 @@ ESTAB 0 0 127.0.0.1:12345 127.0.0.1:54321 uid:1000 ino:98765 sk:1 <->
             matching_application_rule_ids(&identity, &rules),
             vec!["application-download-proc:example"]
         );
+    }
+
+    #[test]
+    fn marks_saved_application_rules_as_pending() {
+        assert_eq!(application_rule_state(true), RuleState::Pending);
+        assert_eq!(
+            application_rule_error(true),
+            Some("Application rule saved; enforcement is pending.".to_string())
+        );
+    }
+
+    #[test]
+    fn marks_applications_without_rules_as_active() {
+        assert_eq!(application_rule_state(false), RuleState::Active);
+        assert_eq!(application_rule_error(false), None);
     }
 
     #[test]

@@ -3,7 +3,8 @@ use crate::global_rules_view::{
 };
 use adw::prelude::*;
 use netcenter_core::{
-    AppIdentity, ApplicationSnapshot, Direction, LimitMode, ProcessSnapshot, Rule, RuleTarget,
+    AppIdentity, ApplicationSnapshot, Direction, LimitMode, ProcessSnapshot, Rule, RuleState,
+    RuleTarget,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -59,7 +60,6 @@ pub(crate) fn create_application_rows(
                 .css_classes(["dim-label"])
                 .valign(gtk::Align::Center)
                 .build();
-            row.add_action(&summary);
             let rule_button = gtk::MenuButton::builder()
                 .icon_name("emblem-system-symbolic")
                 .tooltip_text("Edit application traffic rule")
@@ -118,6 +118,7 @@ pub(crate) fn create_application_rows(
             rule_popover.set_child(Some(&rule_box));
             rule_button.set_popover(Some(&rule_popover));
             row.add_action(&rule_button);
+            row.add_action(&summary);
 
             let identity = Rc::new(RefCell::new(None::<AppIdentity>));
             let apply_sender = sender.clone();
@@ -207,11 +208,26 @@ fn update_rule_controls(
 
 fn format_application_subtitle(application: &ApplicationSnapshot) -> String {
     let traffic = format_traffic_rates(application.download_rate_bps, application.upload_rate_bps);
-    if application.matched_rule_ids.is_empty() {
-        traffic
-    } else {
-        format!("Rule saved, enforcement pending • {traffic}")
+    match application_rule_status_text(application) {
+        Some(status) => format!("{status} • {traffic}"),
+        None => traffic,
     }
+}
+
+fn application_rule_status_text(application: &ApplicationSnapshot) -> Option<&'static str> {
+    if application.matched_rule_ids.is_empty() {
+        return None;
+    }
+
+    Some(match application.state {
+        RuleState::Active => "Rule active",
+        RuleState::Pending => "Rule saved, enforcement pending",
+        RuleState::Failed => "Rule failed",
+        RuleState::Degraded => "Rule degraded",
+        RuleState::Unsupported => "Rule unsupported",
+        RuleState::Stale => "Rule stale",
+        RuleState::Inactive => "Rule inactive",
+    })
 }
 
 fn format_application_rule_summary(
@@ -598,6 +614,7 @@ mod tests {
     fn formats_application_subtitle_with_pending_rule_hint() {
         let mut application = application_snapshot(1000, "/user.slice/user-1000.slice/app.slice");
         application.matched_rule_ids = vec!["application-upload-proc:example".to_string()];
+        application.state = RuleState::Pending;
         application.download_rate_bps = 42;
         application.upload_rate_bps = 84;
 
@@ -606,6 +623,17 @@ mod tests {
         assert!(subtitle.starts_with("Rule saved, enforcement pending • "));
         assert!(subtitle.contains('↓'));
         assert!(subtitle.contains('↑'));
+    }
+
+    #[test]
+    fn formats_application_subtitle_from_rule_state() {
+        let mut application = application_snapshot(1000, "/user.slice/user-1000.slice/app.slice");
+        application.matched_rule_ids = vec!["application-upload-proc:example".to_string()];
+        application.state = RuleState::Failed;
+
+        let subtitle = format_application_subtitle(&application);
+
+        assert!(subtitle.starts_with("Rule failed • "));
     }
 
     #[test]
