@@ -251,6 +251,7 @@ impl NetworkProcess {
             parent_pid: self.parent_pid,
             name: self.name.clone(),
             exe_path: self.exe_path_for_display.clone(),
+            cgroup_path: self.cgroup_path.clone(),
             network_active: self.network_active,
             upload_bytes_total: self.traffic.upload_bytes,
             download_bytes_total: self.traffic.download_bytes,

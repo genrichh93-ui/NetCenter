@@ -272,6 +272,8 @@ pub struct ProcessSnapshot {
     pub parent_pid: Option<u32>,
     pub name: String,
     pub exe_path: String,
+    #[serde(default)]
+    pub cgroup_path: String,
     pub network_active: bool,
     #[serde(default)]
     pub upload_bytes_total: u64,

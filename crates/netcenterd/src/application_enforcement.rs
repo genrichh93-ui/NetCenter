@@ -20,7 +20,7 @@ pub struct ApplicationUploadPlanEntry {
     pub identity: AppIdentity,
     pub display_name: String,
     pub bytes_per_second: u64,
-    pub cgroup_path: String,
+    pub cgroup_paths: Vec<String>,
     pub pids: Vec<u32>,
 }
 
@@ -117,17 +117,17 @@ impl ApplicationEnforcer for CgroupApplicationEnforcer {
                 RuleState::Pending => {
                     application.state = RuleState::Active;
                     application.error_message = Some(format!(
-                        "Application upload limit is active for {} process(es) in {} at {} B/s.",
+                        "Application upload limit is active for {} process(es) across {} cgroup(s) at {} B/s.",
                         entry.pids.len(),
-                        entry.cgroup_path,
+                        entry.cgroup_paths.len(),
                         entry.bytes_per_second
                     ));
                 }
                 RuleState::Degraded => {
                     application.error_message = Some(format!(
-                        "Application upload limit is active for {} process(es) in {} at {} B/s; download enforcement is unsupported.",
+                        "Application upload limit is active for {} process(es) across {} cgroup(s) at {} B/s; download enforcement is unsupported.",
                         entry.pids.len(),
-                        entry.cgroup_path,
+                        entry.cgroup_paths.len(),
                         entry.bytes_per_second
                     ));
                 }
@@ -220,7 +220,21 @@ fn application_upload_plan(
             continue;
         }
 
-        if application.cgroup_path.trim().is_empty() {
+        let mut cgroup_paths = application
+            .processes
+            .iter()
+            .filter(|process| process.network_active)
+            .map(|process| process.cgroup_path.trim())
+            .filter(|path| !path.is_empty())
+            .map(ToOwned::to_owned)
+            .collect::<Vec<_>>();
+        if !application.cgroup_path.trim().is_empty() {
+            cgroup_paths.push(application.cgroup_path.clone());
+        }
+        cgroup_paths.sort();
+        cgroup_paths.dedup();
+
+        if cgroup_paths.is_empty() {
             skipped.push(skip(ApplicationUploadPlanSkipReason::MissingCgroupPath));
             continue;
         }
@@ -230,7 +244,7 @@ fn application_upload_plan(
             identity: identity.clone(),
             display_name: application.display_name.clone(),
             bytes_per_second,
-            cgroup_path: application.cgroup_path.clone(),
+            cgroup_paths,
             pids,
         });
     }
@@ -295,6 +309,7 @@ fn matching_application_rule_ids(identity: &AppIdentity, rules: &[Rule]) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use netcenter_core::ProcessSnapshot;
 
     #[test]
     fn evaluates_applications_without_rules_as_active() {
@@ -498,9 +513,51 @@ mod tests {
                 identity,
                 display_name: "Example".to_string(),
                 bytes_per_second: 1024,
-                cgroup_path: "/user.slice/user-1000.slice/app.slice/app-example.scope".to_string(),
+                cgroup_paths: vec![
+                    "/user.slice/user-1000.slice/app.slice/app-example.scope".to_string(),
+                ],
                 pids: vec![42, 43],
             }]
+        );
+    }
+
+    #[test]
+    fn plans_all_network_process_cgroups_for_application_upload_rule() {
+        let identity = AppIdentity::DesktopId("org.example.App".to_string());
+        let mut application = application_snapshot(identity.clone());
+        application.processes = vec![
+            process_snapshot(
+                42,
+                "/user.slice/user-1000.slice/app.slice/app-example-a.scope",
+                true,
+            ),
+            process_snapshot(
+                43,
+                "/user.slice/user-1000.slice/app.slice/app-example-b.scope",
+                true,
+            ),
+            process_snapshot(
+                44,
+                "/user.slice/user-1000.slice/app.slice/app-example-idle.scope",
+                false,
+            ),
+        ];
+        let rules = vec![application_rule(
+            "application-upload-desktop://org.example.App",
+            identity,
+            Direction::Upload,
+            1024,
+        )];
+
+        let plan = CgroupApplicationEnforcer.upload_plan(&[application], &rules);
+
+        assert_eq!(
+            plan.entries[0].cgroup_paths,
+            vec![
+                "/user.slice/user-1000.slice/app.slice/app-example-a.scope".to_string(),
+                "/user.slice/user-1000.slice/app.slice/app-example-b.scope".to_string(),
+                "/user.slice/user-1000.slice/app.slice/app-example.scope".to_string(),
+            ]
         );
     }
 
@@ -714,6 +771,21 @@ mod tests {
             state: RuleState::Active,
             error_message: None,
             processes: Vec::new(),
+        }
+    }
+
+    fn process_snapshot(pid: u32, cgroup_path: &str, network_active: bool) -> ProcessSnapshot {
+        ProcessSnapshot {
+            pid,
+            parent_pid: None,
+            name: "example".to_string(),
+            exe_path: "/usr/bin/example".to_string(),
+            cgroup_path: cgroup_path.to_string(),
+            network_active,
+            upload_bytes_total: 0,
+            download_bytes_total: 0,
+            upload_rate_bps: 0,
+            download_rate_bps: 0,
         }
     }
 }

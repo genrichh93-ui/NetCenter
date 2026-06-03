@@ -355,26 +355,28 @@ impl TrafficControl {
 
         for (index, entry) in entries.iter().enumerate() {
             let mark = application_upload_mark(index)?;
-            let cgroup = normalized_cgroup_path(&entry.cgroup_path)?;
-            let cgroup_literal = nft_string_literal(&cgroup);
-            let cgroup_level = cgroup_level(&cgroup)?;
-            self.run_nft(&[
-                "add",
-                "rule",
-                "inet",
-                APP_UPLOAD_NFT_TABLE,
-                APP_UPLOAD_NFT_CHAIN,
-                "socket",
-                "cgroupv2",
-                "level",
-                &cgroup_level.to_string(),
-                &cgroup_literal,
-                "counter",
-                "meta",
-                "mark",
-                "set",
-                &format!("0x{mark:08x}"),
-            ])?;
+            for cgroup_path in &entry.cgroup_paths {
+                let cgroup = normalized_cgroup_path(cgroup_path)?;
+                let cgroup_literal = nft_string_literal(&cgroup);
+                let cgroup_level = cgroup_level(&cgroup)?;
+                self.run_nft(&[
+                    "add",
+                    "rule",
+                    "inet",
+                    APP_UPLOAD_NFT_TABLE,
+                    APP_UPLOAD_NFT_CHAIN,
+                    "socket",
+                    "cgroupv2",
+                    "level",
+                    &cgroup_level.to_string(),
+                    &cgroup_literal,
+                    "counter",
+                    "meta",
+                    "mark",
+                    "set",
+                    &format!("0x{mark:08x}"),
+                ])?;
+            }
         }
         Ok(())
     }
@@ -799,8 +801,9 @@ mod tests {
                     identity: AppIdentity::DesktopId("org.example.App".to_string()),
                     display_name: "Example".to_string(),
                     bytes_per_second: 1024,
-                    cgroup_path: "/user.slice/user-1000.slice/app.slice/app-example.scope"
-                        .to_string(),
+                    cgroup_paths: vec![
+                        "/user.slice/user-1000.slice/app.slice/app-example.scope".to_string(),
+                    ],
                     pids: vec![42],
                 }],
                 skipped: Vec::new(),

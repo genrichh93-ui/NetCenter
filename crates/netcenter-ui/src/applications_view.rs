@@ -587,6 +587,7 @@ mod tests {
             parent_pid: Some(42),
             name: "codex".to_string(),
             exe_path: "/usr/bin/codex".to_string(),
+            cgroup_path: String::new(),
             network_active: true,
             upload_bytes_total: 0,
             download_bytes_total: 0,
