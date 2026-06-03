@@ -33,6 +33,8 @@ package() {
     "$pkgdir/usr/share/dbus-1/system.d/io.github.netcenter.NetCenter1.conf"
   install -Dm644 packaging/io.github.netcenter.policy \
     "$pkgdir/usr/share/polkit-1/actions/io.github.netcenter.policy"
-  install -Dm644 packaging/netcenter.desktop \
-    "$pkgdir/usr/share/applications/netcenter.desktop"
+  install -Dm644 packaging/io.github.netcenter.NetCenter1.desktop \
+    "$pkgdir/usr/share/applications/io.github.netcenter.NetCenter1.desktop"
+  install -Dm644 packaging/icons/hicolor/512x512/apps/io.github.netcenter.NetCenter1.png \
+    "$pkgdir/usr/share/icons/hicolor/512x512/apps/io.github.netcenter.NetCenter1.png"
 }
