@@ -113,13 +113,25 @@ impl ApplicationEnforcer for CgroupApplicationEnforcer {
             else {
                 continue;
             };
-            if matches!(application.state, RuleState::Pending | RuleState::Degraded) {
-                application.error_message = Some(format!(
-                    "Application upload rule is planned for {} process(es) in {} at {} B/s; kernel enforcement is not active yet.",
-                    entry.pids.len(),
-                    entry.cgroup_path,
-                    entry.bytes_per_second
-                ));
+            match application.state {
+                RuleState::Pending => {
+                    application.state = RuleState::Active;
+                    application.error_message = Some(format!(
+                        "Application upload limit is active for {} process(es) in {} at {} B/s.",
+                        entry.pids.len(),
+                        entry.cgroup_path,
+                        entry.bytes_per_second
+                    ));
+                }
+                RuleState::Degraded => {
+                    application.error_message = Some(format!(
+                        "Application upload limit is active for {} process(es) in {} at {} B/s; download enforcement is unsupported.",
+                        entry.pids.len(),
+                        entry.cgroup_path,
+                        entry.bytes_per_second
+                    ));
+                }
+                _ => {}
             }
         }
 
@@ -617,7 +629,7 @@ mod tests {
     }
 
     #[test]
-    fn enrich_describes_planned_upload_rule() {
+    fn enrich_marks_planned_upload_rule_as_active() {
         let identity = AppIdentity::DesktopId("org.example.App".to_string());
         let mut applications = vec![application_snapshot(identity.clone())];
         applications[0].state = RuleState::Pending;
@@ -630,13 +642,13 @@ mod tests {
 
         CgroupApplicationEnforcer.enrich(&mut applications, &rules);
 
-        assert_eq!(applications[0].state, RuleState::Pending);
+        assert_eq!(applications[0].state, RuleState::Active);
         assert!(
             applications[0]
                 .error_message
                 .as_deref()
-                .is_some_and(|message| message.contains("planned for 2 process(es)")),
-            "expected planned upload details, got: {:?}",
+                .is_some_and(|message| message.contains("active for 2 process(es)")),
+            "expected active upload details, got: {:?}",
             applications[0].error_message
         );
     }

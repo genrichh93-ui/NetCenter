@@ -102,9 +102,88 @@ impl NetCenterManager {
         state.save().map_err(zbus::fdo::Error::Failed)?;
 
         let Some(bytes_per_second) = active_global_limit else {
-            println!("netcenterd: stored unsupported application {direction} rule");
+            let rules = state.rules.clone();
+            let applications = match collect_applications(&rules, &self.application_enforcer) {
+                Ok(applications) => applications,
+                Err(error) => {
+                    state.rules = previous_rules;
+                    state.save().map_err(|rollback_error| {
+                        zbus::fdo::Error::Failed(format!(
+                            "{error}; additionally failed to roll back persisted rules: {rollback_error}"
+                        ))
+                    })?;
+                    return Err(zbus::fdo::Error::Failed(error));
+                }
+            };
+            let plan = self.application_enforcer.upload_plan(&applications, &rules);
+            if !plan.entries.is_empty()
+                && rules.iter().any(|rule| {
+                    rule.enabled
+                        && matches!(rule.target, RuleTarget::Global)
+                        && rule.direction == Direction::Upload
+                })
+            {
+                state.rules = previous_rules;
+                state.save().map_err(zbus::fdo::Error::Failed)?;
+                return Err(zbus::fdo::Error::Failed(
+                    "application upload limits cannot be enabled while a global upload limit is active"
+                        .to_string(),
+                ));
+            }
+            if !plan.entries.is_empty() {
+                match self.traffic_control.apply_application_upload(&plan) {
+                    Ok(interface) => {
+                        println!("netcenterd: applied application upload limits on {interface}");
+                    }
+                    Err(error) => {
+                        state.rules = previous_rules;
+                        state.save().map_err(|rollback_error| {
+                            zbus::fdo::Error::Failed(format!(
+                                "{error}; additionally failed to roll back persisted rules: {rollback_error}"
+                            ))
+                        })?;
+                        return Err(zbus::fdo::Error::Failed(error));
+                    }
+                }
+            } else {
+                if let Err(error) = self.traffic_control.clear_application_upload() {
+                    state.rules = previous_rules;
+                    state.save().map_err(|rollback_error| {
+                        zbus::fdo::Error::Failed(format!(
+                            "{error}; additionally failed to roll back persisted rules: {rollback_error}"
+                        ))
+                    })?;
+                    return Err(zbus::fdo::Error::Failed(error));
+                }
+                println!("netcenterd: stored application {direction} rule; no active upload plan");
+            }
             return Ok(true);
         };
+
+        if matches!(target, RuleTarget::Global) && direction == Direction::Upload {
+            let rules = state.rules.clone();
+            let applications = match collect_applications(&rules, &self.application_enforcer) {
+                Ok(applications) => applications,
+                Err(error) => {
+                    state.rules = previous_rules;
+                    state.save().map_err(|rollback_error| {
+                        zbus::fdo::Error::Failed(format!(
+                            "{error}; additionally failed to roll back persisted rules: {rollback_error}"
+                        ))
+                    })?;
+                    return Err(zbus::fdo::Error::Failed(error));
+                }
+            };
+            let plan = self.application_enforcer.upload_plan(&applications, &rules);
+            if !plan.entries.is_empty() {
+                state.rules = previous_rules;
+                state.save().map_err(zbus::fdo::Error::Failed)?;
+                return Err(zbus::fdo::Error::Failed(
+                    "global upload limits cannot be enabled while application upload limits are active"
+                        .to_string(),
+                ));
+            }
+        }
 
         let apply_result = match direction {
             Direction::Upload => self.traffic_control.apply_global_upload(bytes_per_second),
@@ -144,6 +223,36 @@ impl NetCenterManager {
         state.save().map_err(zbus::fdo::Error::Failed)?;
 
         if !matches!(removed_rule.target, RuleTarget::Global) {
+            let rules = state.rules.clone();
+            let applications = match collect_applications(&rules, &self.application_enforcer) {
+                Ok(applications) => applications,
+                Err(error) => {
+                    state.rules.push(removed_rule);
+                    state.save().map_err(|rollback_error| {
+                        zbus::fdo::Error::Failed(format!(
+                            "{error}; additionally failed to roll back persisted rules: {rollback_error}"
+                        ))
+                    })?;
+                    return Err(zbus::fdo::Error::Failed(error));
+                }
+            };
+            let plan = self.application_enforcer.upload_plan(&applications, &rules);
+            let update_result = if plan.entries.is_empty() {
+                self.traffic_control.clear_application_upload().map(|_| ())
+            } else {
+                self.traffic_control
+                    .apply_application_upload(&plan)
+                    .map(|_| ())
+            };
+            if let Err(error) = update_result {
+                state.rules.push(removed_rule);
+                state.save().map_err(|rollback_error| {
+                    zbus::fdo::Error::Failed(format!(
+                        "{error}; additionally failed to roll back persisted rules: {rollback_error}"
+                    ))
+                })?;
+                return Err(zbus::fdo::Error::Failed(error));
+            }
             println!(
                 "netcenterd: removed stored application rule {}",
                 removed_rule.id

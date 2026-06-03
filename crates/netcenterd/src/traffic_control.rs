@@ -1,3 +1,4 @@
+use crate::application_enforcement::{ApplicationUploadPlan, ApplicationUploadPlanEntry};
 use crate::state::{DaemonState, validate_global_rule};
 use netcenter_core::{DiagnosticState, Direction, RuleTarget, ServiceDiagnostics};
 use std::fs;
@@ -5,11 +6,20 @@ use std::process::Command;
 
 pub const DOWNLOAD_IFB: &str = "ifb-netcenter";
 pub const DOWNLOAD_FILTER_PREF: &str = "49152";
+pub const APP_UPLOAD_FILTER_PREF: &str = "49160";
+const APP_UPLOAD_QDISC_HANDLE: &str = "4e43:";
+const APP_UPLOAD_CLASS_MAJOR: &str = "4e43";
+const APP_UPLOAD_DEFAULT_CLASS: &str = "4e43:1";
+const APP_UPLOAD_NFT_TABLE: &str = "netcenter";
+const APP_UPLOAD_NFT_CHAIN: &str = "app_upload";
+const APP_UPLOAD_MARK_BASE: u32 = 0x4e43_0000;
+const APP_UPLOAD_UNLIMITED_BITS_PER_SECOND: &str = "1000000000000bit";
 
 #[derive(Clone)]
 pub struct TrafficControl {
     tc_binary: String,
     ip_binary: String,
+    nft_binary: String,
 }
 
 impl TrafficControl {
@@ -17,6 +27,7 @@ impl TrafficControl {
         Self {
             tc_binary: std::env::var("NETCENTER_TC").unwrap_or_else(|_| "tc".to_string()),
             ip_binary: std::env::var("NETCENTER_IP").unwrap_or_else(|_| "ip".to_string()),
+            nft_binary: std::env::var("NETCENTER_NFT").unwrap_or_else(|_| "nft".to_string()),
         }
     }
 
@@ -157,6 +168,34 @@ impl TrafficControl {
         Ok(Some(interface))
     }
 
+    pub fn apply_application_upload(&self, plan: &ApplicationUploadPlan) -> Result<String, String> {
+        if plan.entries.is_empty() {
+            return self
+                .clear_application_upload()
+                .map(|interface| interface.unwrap_or_default());
+        }
+
+        let interface = default_interface()?;
+        self.ensure_application_upload_root_available(&interface)?;
+        self.apply_application_upload_nft_rules(&plan.entries)?;
+        let setup_result = self.apply_application_upload_tc_rules(&interface, &plan.entries);
+        if let Err(error) = setup_result {
+            let _ = self.clear_application_upload();
+            return Err(error);
+        }
+        Ok(interface)
+    }
+
+    pub fn clear_application_upload(&self) -> Result<Option<String>, String> {
+        let interface = default_interface()?;
+        let _ = self.run_nft(&["delete", "table", "inet", APP_UPLOAD_NFT_TABLE]);
+        if !self.has_application_upload_qdisc(&interface)? {
+            return Ok(None);
+        }
+        self.run_tc(&["qdisc", "del", "dev", &interface, "root"])?;
+        Ok(Some(interface))
+    }
+
     pub fn diagnostics(&self) -> ServiceDiagnostics {
         let interface = match default_interface() {
             Ok(interface) => interface,
@@ -237,6 +276,179 @@ impl TrafficControl {
         ))
     }
 
+    fn ensure_application_upload_root_available(&self, interface: &str) -> Result<(), String> {
+        let output = self.tc_output(&["qdisc", "show", "dev", interface])?;
+        if output.contains(&format!("qdisc htb {APP_UPLOAD_QDISC_HANDLE} root")) {
+            return Ok(());
+        }
+        if output.contains("qdisc cake ") && output.contains(" root ") {
+            return Err(
+                "application upload limits cannot run while a global upload CAKE qdisc is active"
+                    .to_string(),
+            );
+        }
+        if output
+            .lines()
+            .any(|line| line.contains(" root ") && !line.contains(" noqueue "))
+        {
+            return Err(format!(
+                "{interface} already has unmanaged root traffic-control configuration; refusing to overwrite it"
+            ));
+        }
+        Ok(())
+    }
+
+    fn has_application_upload_qdisc(&self, interface: &str) -> Result<bool, String> {
+        let output = self.tc_output(&["qdisc", "show", "dev", interface])?;
+        Ok(output.contains(&format!("qdisc htb {APP_UPLOAD_QDISC_HANDLE} root")))
+    }
+
+    fn apply_application_upload_nft_rules(
+        &self,
+        entries: &[ApplicationUploadPlanEntry],
+    ) -> Result<(), String> {
+        if self
+            .nft_output(&["list", "table", "inet", APP_UPLOAD_NFT_TABLE])
+            .is_err()
+        {
+            self.run_nft(&["add", "table", "inet", APP_UPLOAD_NFT_TABLE])?;
+        }
+        if self
+            .nft_output(&[
+                "list",
+                "chain",
+                "inet",
+                APP_UPLOAD_NFT_TABLE,
+                APP_UPLOAD_NFT_CHAIN,
+            ])
+            .is_err()
+        {
+            self.run_nft(&[
+                "add",
+                "chain",
+                "inet",
+                APP_UPLOAD_NFT_TABLE,
+                APP_UPLOAD_NFT_CHAIN,
+                "{",
+                "type",
+                "route",
+                "hook",
+                "output",
+                "priority",
+                "mangle;",
+                "policy",
+                "accept;",
+                "}",
+            ])?;
+        }
+        self.run_nft(&[
+            "flush",
+            "chain",
+            "inet",
+            APP_UPLOAD_NFT_TABLE,
+            APP_UPLOAD_NFT_CHAIN,
+        ])?;
+
+        for (index, entry) in entries.iter().enumerate() {
+            let mark = application_upload_mark(index)?;
+            let cgroup = normalized_cgroup_path(&entry.cgroup_path)?;
+            let cgroup_level = cgroup_level(&cgroup)?;
+            self.run_nft(&[
+                "add",
+                "rule",
+                "inet",
+                APP_UPLOAD_NFT_TABLE,
+                APP_UPLOAD_NFT_CHAIN,
+                "socket",
+                "cgroupv2",
+                "level",
+                &cgroup_level.to_string(),
+                &cgroup,
+                "meta",
+                "mark",
+                "set",
+                &format!("0x{mark:08x}"),
+            ])?;
+        }
+        Ok(())
+    }
+
+    fn apply_application_upload_tc_rules(
+        &self,
+        interface: &str,
+        entries: &[ApplicationUploadPlanEntry],
+    ) -> Result<(), String> {
+        self.run_tc(&[
+            "qdisc",
+            "replace",
+            "dev",
+            interface,
+            "root",
+            "handle",
+            APP_UPLOAD_QDISC_HANDLE,
+            "htb",
+            "default",
+            "1",
+        ])?;
+        self.run_tc(&[
+            "class",
+            "replace",
+            "dev",
+            interface,
+            "parent",
+            APP_UPLOAD_QDISC_HANDLE,
+            "classid",
+            APP_UPLOAD_DEFAULT_CLASS,
+            "htb",
+            "rate",
+            APP_UPLOAD_UNLIMITED_BITS_PER_SECOND,
+            "ceil",
+            APP_UPLOAD_UNLIMITED_BITS_PER_SECOND,
+        ])?;
+
+        for (index, entry) in entries.iter().enumerate() {
+            let bits_per_second = entry
+                .bytes_per_second
+                .checked_mul(8)
+                .ok_or_else(|| "application upload limit is too large".to_string())?;
+            let mark = application_upload_mark(index)?;
+            let classid = application_upload_classid(index)?;
+            self.run_tc(&[
+                "class",
+                "replace",
+                "dev",
+                interface,
+                "parent",
+                APP_UPLOAD_QDISC_HANDLE,
+                "classid",
+                &classid,
+                "htb",
+                "rate",
+                &format!("{bits_per_second}bit"),
+                "ceil",
+                &format!("{bits_per_second}bit"),
+            ])?;
+            self.run_tc(&[
+                "filter",
+                "replace",
+                "dev",
+                interface,
+                "parent",
+                APP_UPLOAD_QDISC_HANDLE,
+                "protocol",
+                "all",
+                "pref",
+                APP_UPLOAD_FILTER_PREF,
+                "handle",
+                &format!("0x{mark:08x}"),
+                "fw",
+                "classid",
+                &classid,
+            ])?;
+        }
+        Ok(())
+    }
+
     fn cleanup_partial_download_setup(&self, interface: &str) {
         let _ = self.run_tc(&[
             "filter",
@@ -302,6 +514,54 @@ impl TrafficControl {
             Err(command_error(&self.ip_binary, &output))
         }
     }
+
+    fn nft_output(&self, args: &[&str]) -> Result<String, String> {
+        let output = Command::new(&self.nft_binary)
+            .args(args)
+            .output()
+            .map_err(|e| format!("failed to run {}: {e}", self.nft_binary))?;
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        } else {
+            Err(command_error(&self.nft_binary, &output))
+        }
+    }
+
+    fn run_nft(&self, args: &[&str]) -> Result<(), String> {
+        self.nft_output(args).map(|_| ())
+    }
+}
+
+fn application_upload_mark(index: usize) -> Result<u32, String> {
+    let offset = u32::try_from(index + 1)
+        .map_err(|_| "too many application upload rules to mark".to_string())?;
+    APP_UPLOAD_MARK_BASE
+        .checked_add(offset)
+        .ok_or_else(|| "too many application upload rules to mark".to_string())
+}
+
+fn application_upload_classid(index: usize) -> Result<String, String> {
+    let offset = u32::try_from(index + 0x100)
+        .map_err(|_| "too many application upload classes".to_string())?;
+    Ok(format!("{APP_UPLOAD_CLASS_MAJOR}:{offset:x}"))
+}
+
+fn normalized_cgroup_path(path: &str) -> Result<String, String> {
+    let normalized = path.trim().trim_start_matches('/').trim_end_matches('/');
+    if normalized.is_empty() {
+        Err("application cgroup path is empty".to_string())
+    } else {
+        Ok(normalized.to_string())
+    }
+}
+
+fn cgroup_level(path: &str) -> Result<usize, String> {
+    let level = path.split('/').filter(|part| !part.is_empty()).count();
+    if level == 0 {
+        Err("application cgroup path is empty".to_string())
+    } else {
+        Ok(level)
+    }
 }
 
 fn command_error(binary: &str, output: &std::process::Output) -> String {
@@ -345,6 +605,7 @@ pub fn reapply_persisted_rules(state: &DaemonState, tc: &TrafficControl) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use netcenter_core::AppIdentity;
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -368,6 +629,7 @@ mod tests {
         let tc = TrafficControl {
             tc_binary: script_path.to_string_lossy().into_owned(),
             ip_binary: "ip".to_string(),
+            nft_binary: "nft".to_string(),
         };
         let interface = tc.apply_global_upload(1024).unwrap();
         let args = fs::read_to_string(&args_path).unwrap();
@@ -417,6 +679,7 @@ mod tests {
         let tc = TrafficControl {
             tc_binary: tc_script.to_string_lossy().into_owned(),
             ip_binary: ip_script.to_string_lossy().into_owned(),
+            nft_binary: "nft".to_string(),
         };
         let interface = tc.apply_global_download(1024).unwrap();
         let tc_log = fs::read_to_string(tc_args).unwrap();
@@ -436,5 +699,105 @@ mod tests {
         )));
 
         fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn applies_application_upload_with_nft_mark_and_tc_fw_class() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "netcenter-application-upload-test-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&temp_dir).unwrap();
+        let tc_script = temp_dir.join("fake-tc");
+        let nft_script = temp_dir.join("fake-nft");
+        let tc_args = temp_dir.join("tc-args");
+        let nft_args = temp_dir.join("nft-args");
+
+        fs::write(
+            &tc_script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
+                 if [ \"$1 $2 $3\" = \"qdisc show dev\" ]; then echo 'qdisc noqueue 0: root refcnt 2'; fi\n\
+                 exit 0\n",
+                tc_args.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &nft_script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
+                 if [ \"$1 $2 $3 $4\" = \"list table inet {}\" ]; then exit 1; fi\n\
+                 if [ \"$1 $2 $3 $4 $5\" = \"list chain inet {} {}\" ]; then exit 1; fi\n\
+                 exit 0\n",
+                nft_args.display(),
+                APP_UPLOAD_NFT_TABLE,
+                APP_UPLOAD_NFT_TABLE,
+                APP_UPLOAD_NFT_CHAIN,
+            ),
+        )
+        .unwrap();
+        for path in [&tc_script, &nft_script] {
+            let mut permissions = fs::metadata(path).unwrap().permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(path, permissions).unwrap();
+        }
+
+        let tc = TrafficControl {
+            tc_binary: tc_script.to_string_lossy().into_owned(),
+            ip_binary: "ip".to_string(),
+            nft_binary: nft_script.to_string_lossy().into_owned(),
+        };
+        let interface = tc
+            .apply_application_upload(&ApplicationUploadPlan {
+                entries: vec![ApplicationUploadPlanEntry {
+                    rule_id: "application-upload-desktop://org.example.App".to_string(),
+                    identity: AppIdentity::DesktopId("org.example.App".to_string()),
+                    display_name: "Example".to_string(),
+                    bytes_per_second: 1024,
+                    cgroup_path: "/user.slice/user-1000.slice/app.slice/app-example.scope"
+                        .to_string(),
+                    pids: vec![42],
+                }],
+                skipped: Vec::new(),
+            })
+            .unwrap();
+        let tc_log = fs::read_to_string(tc_args).unwrap();
+        let nft_log = fs::read_to_string(nft_args).unwrap();
+
+        assert!(nft_log.contains(&format!("add table inet {APP_UPLOAD_NFT_TABLE}")));
+        assert!(nft_log.contains(&format!(
+            "add chain inet {APP_UPLOAD_NFT_TABLE} {APP_UPLOAD_NFT_CHAIN} {{ type route hook output priority mangle; policy accept; }}"
+        )));
+        assert!(nft_log.contains(&format!(
+            "flush chain inet {APP_UPLOAD_NFT_TABLE} {APP_UPLOAD_NFT_CHAIN}"
+        )));
+        assert!(nft_log.contains(
+            "add rule inet netcenter app_upload socket cgroupv2 level 4 user.slice/user-1000.slice/app.slice/app-example.scope meta mark set 0x4e430001"
+        ));
+        assert!(tc_log.contains(&format!(
+            "qdisc replace dev {interface} root handle {APP_UPLOAD_QDISC_HANDLE} htb default 1"
+        )));
+        assert!(tc_log.contains(&format!(
+            "class replace dev {interface} parent {APP_UPLOAD_QDISC_HANDLE} classid 4e43:100 htb rate 8192bit ceil 8192bit"
+        )));
+        assert!(tc_log.contains(&format!(
+            "filter replace dev {interface} parent {APP_UPLOAD_QDISC_HANDLE} protocol all pref {APP_UPLOAD_FILTER_PREF} handle 0x4e430001 fw classid 4e43:100"
+        )));
+
+        fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn derives_cgroup_level_from_normalized_path() {
+        let normalized =
+            normalized_cgroup_path("/user.slice/user-1000.slice/app.slice/app-example.scope/")
+                .unwrap();
+
+        assert_eq!(
+            normalized,
+            "user.slice/user-1000.slice/app.slice/app-example.scope"
+        );
+        assert_eq!(cgroup_level(&normalized).unwrap(), 4);
     }
 }

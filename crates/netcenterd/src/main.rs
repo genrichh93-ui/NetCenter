@@ -6,6 +6,7 @@ mod telemetry;
 mod traffic_control;
 
 use crate::application_enforcement::CgroupApplicationEnforcer;
+use crate::applications::collect_applications;
 use crate::daemon::NetCenterManager;
 use crate::state::{DaemonState, state_path};
 use crate::telemetry::ApplicationTrafficSampler;
@@ -25,14 +26,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let state = Arc::new(Mutex::new(DaemonState::load(state_path())?));
     let traffic_control = TrafficControl::from_environment();
+    let application_enforcer = CgroupApplicationEnforcer;
     {
         let state_guard = state.lock().await;
         reapply_persisted_rules(&state_guard, &traffic_control)?;
+        let applications = collect_applications(&state_guard.rules, &application_enforcer)?;
+        let application_upload_plan =
+            application_enforcer.upload_plan(&applications, &state_guard.rules);
+        if !application_upload_plan.entries.is_empty() {
+            let interface = traffic_control.apply_application_upload(&application_upload_plan)?;
+            println!("netcenterd: restored application upload limits on {interface}");
+        } else {
+            let _ = traffic_control.clear_application_upload()?;
+        }
     }
 
     let manager = NetCenterManager {
         state,
-        application_enforcer: CgroupApplicationEnforcer,
+        application_enforcer,
         telemetry: std::sync::Mutex::new(ApplicationTrafficSampler::default()),
         traffic_control,
     };

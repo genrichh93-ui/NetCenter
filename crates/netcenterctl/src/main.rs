@@ -293,6 +293,13 @@ fn run_capabilities() {
     print_probe("tc available", command_output("tc", &["-V"]));
     print_tc_qdisc_capability("clsact");
     print_tc_qdisc_capability("cake");
+    print_tc_qdisc_capability("htb");
+    print_tc_filter_capability("fw");
+    println!();
+
+    println!("Application upload enforcement");
+    print_probe("nft available", command_output("nft", &["--version"]));
+    socket_cgroupv2_check();
     println!();
 
     println!("Process attribution");
@@ -349,6 +356,32 @@ fn print_tc_qdisc_capability(kind: &str) {
         }
         Ok(_) => println!("INFO {kind} qdisc not recognized by this tc version"),
         Err(error) => println!("WARN could not probe {kind} qdisc: {error}"),
+    }
+}
+
+fn print_tc_filter_capability(kind: &str) {
+    match Command::new("tc").args(["filter", "help", kind]).output() {
+        Ok(output) if output.status.success() => {
+            println!("OK   {kind} filter supported");
+        }
+        Ok(_) => println!("INFO {kind} filter not recognized by this tc version"),
+        Err(error) => println!("WARN could not probe {kind} filter: {error}"),
+    }
+}
+
+fn socket_cgroupv2_check() {
+    match command_output("nft", &["describe", "socket", "cgroupv2", "level", "1"]) {
+        Ok(output) if output.contains("cgroupv2") || output.contains("cgroupsv2") => {
+            println!("OK   nft socket cgroupv2 expression recognized");
+        }
+        Ok(output) => println!(
+            "INFO nft socket cgroupv2 probe returned unexpected output: {}",
+            output.trim()
+        ),
+        Err(error) if error.contains("Operation not permitted") => {
+            println!("OK   nft socket cgroupv2 expression recognized; full probe requires root");
+        }
+        Err(error) => println!("WARN nft socket cgroupv2 expression unavailable: {error}"),
     }
 }
 
