@@ -223,7 +223,7 @@ fn application_rule_status_text(application: &ApplicationSnapshot) -> Option<&'s
         RuleState::Active => "Rule active",
         RuleState::Pending => "Rule saved, enforcement pending",
         RuleState::Failed => "Rule failed",
-        RuleState::Degraded => "Rule degraded",
+        RuleState::Degraded => "Rule partially supported",
         RuleState::Unsupported => "Rule unsupported",
         RuleState::Stale => "Rule stale",
         RuleState::Inactive => "Rule inactive",
@@ -634,6 +634,20 @@ mod tests {
         let subtitle = format_application_subtitle(&application);
 
         assert!(subtitle.starts_with("Rule failed • "));
+    }
+
+    #[test]
+    fn formats_application_subtitle_for_partially_supported_rules() {
+        let mut application = application_snapshot(1000, "/user.slice/user-1000.slice/app.slice");
+        application.matched_rule_ids = vec![
+            "application-upload-proc:example".to_string(),
+            "application-download-proc:example".to_string(),
+        ];
+        application.state = RuleState::Degraded;
+
+        let subtitle = format_application_subtitle(&application);
+
+        assert!(subtitle.starts_with("Rule partially supported • "));
     }
 
     #[test]

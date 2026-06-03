@@ -50,11 +50,15 @@ tests before the UI presents them as active.
 
 Application rules are persisted and surfaced in application telemetry, but the
 daemon does not install per-application kernel rules yet. The current
-`CgroupApplicationEnforcer` only classifies whether a rule target is a plausible
-future cgroup-enforcement candidate:
+`CgroupApplicationEnforcer` only classifies whether a rule target and direction
+are plausible future cgroup-enforcement candidates:
 
-- `DesktopId`, `SystemdScope`, and `CgroupPath` rules are reported as `Pending`.
-- `ExePath` and `ProcessName` fallback rules are reported as `Unsupported`.
+- Upload rules for `DesktopId`, `SystemdScope`, and `CgroupPath` identities are
+  reported as `Pending`.
+- Download rules are reported as `Unsupported`.
+- Combined upload and download rules are reported as `Degraded`, because only
+  the upload side is a future cgroup-enforcement candidate.
+- `ExePath` and `ProcessName` fallback identities are reported as `Unsupported`.
 
 This avoids presenting weak process-name matches as enforceable. Future upload
 enforcement should promote only successfully installed kernel rules to `Active`;

@@ -1,4 +1,4 @@
-use netcenter_core::{AppIdentity, ApplicationSnapshot, Rule, RuleState, RuleTarget};
+use netcenter_core::{AppIdentity, ApplicationSnapshot, Direction, Rule, RuleState, RuleTarget};
 
 pub struct ApplicationRuleEvaluation {
     pub matched_rule_ids: Vec<String>,
@@ -33,22 +33,54 @@ impl ApplicationEnforcer for CgroupApplicationEnforcer {
         }
 
         let support = application_enforcement_support(identity);
+        let has_upload_rule = has_application_rule(identity, Direction::Upload, rules);
+        let has_download_rule = has_application_rule(identity, Direction::Download, rules);
+        let upload_candidate =
+            has_upload_rule && matches!(support, ApplicationEnforcementSupport::Candidate);
+        let unsupported = has_download_rule
+            || (has_upload_rule && matches!(support, ApplicationEnforcementSupport::Unsupported));
+
+        let state = match (upload_candidate, unsupported) {
+            (true, true) => RuleState::Degraded,
+            (true, false) => RuleState::Pending,
+            (false, true) => RuleState::Unsupported,
+            (false, false) => RuleState::Active,
+        };
+
         ApplicationRuleEvaluation {
             matched_rule_ids,
-            state: match support {
-                ApplicationEnforcementSupport::Candidate => RuleState::Pending,
-                ApplicationEnforcementSupport::Unsupported => RuleState::Unsupported,
-            },
-            error_message: Some(match support {
-                ApplicationEnforcementSupport::Candidate => {
-                    "Application rule saved; cgroup upload enforcement is not active yet."
-                        .to_string()
-                }
-                ApplicationEnforcementSupport::Unsupported => {
-                    "Application identity is not stable enough for cgroup enforcement.".to_string()
-                }
-            }),
+            state,
+            error_message: application_rule_error(
+                state,
+                support,
+                has_upload_rule,
+                has_download_rule,
+            ),
         }
+    }
+}
+
+fn application_rule_error(
+    state: RuleState,
+    support: ApplicationEnforcementSupport,
+    has_upload_rule: bool,
+    has_download_rule: bool,
+) -> Option<String> {
+    match state {
+        RuleState::Pending => {
+            Some("Application upload rule saved; cgroup enforcement is not active yet.".to_string())
+        }
+        RuleState::Unsupported if has_download_rule && !has_upload_rule => {
+            Some("Application download enforcement is not supported yet.".to_string())
+        }
+        RuleState::Unsupported if matches!(support, ApplicationEnforcementSupport::Unsupported) => {
+            Some("Application identity is not stable enough for cgroup enforcement.".to_string())
+        }
+        RuleState::Degraded => Some(
+            "Application upload enforcement is pending; download enforcement is unsupported."
+                .to_string(),
+        ),
+        _ => None,
     }
 }
 
@@ -61,6 +93,13 @@ fn application_enforcement_support(identity: &AppIdentity) -> ApplicationEnforce
             ApplicationEnforcementSupport::Unsupported
         }
     }
+}
+
+fn has_application_rule(identity: &AppIdentity, direction: Direction, rules: &[Rule]) -> bool {
+    rules.iter().any(|rule| {
+        rule.direction == direction
+            && matches!(&rule.target, RuleTarget::Application(rule_identity) if rule_identity == identity)
+    })
 }
 
 fn matching_application_rule_ids(identity: &AppIdentity, rules: &[Rule]) -> Vec<String> {
@@ -115,7 +154,71 @@ mod tests {
         assert_eq!(
             evaluation.error_message,
             Some(
-                "Application rule saved; cgroup upload enforcement is not active yet.".to_string()
+                "Application upload rule saved; cgroup enforcement is not active yet.".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn evaluates_cgroup_candidate_download_rules_as_unsupported() {
+        let identity = AppIdentity::DesktopId("org.example.App".to_string());
+        let rules = vec![Rule {
+            id: "application-download-desktop://org.example.App".to_string(),
+            target: RuleTarget::Application(identity.clone()),
+            direction: Direction::Download,
+            limit: LimitMode::Rate {
+                bytes_per_second: 1024,
+                burst_bytes: None,
+            },
+            priority: 100,
+            enabled: true,
+        }];
+
+        let evaluation = CgroupApplicationEnforcer.evaluate(&identity, &rules);
+
+        assert_eq!(evaluation.state, RuleState::Unsupported);
+        assert_eq!(
+            evaluation.error_message,
+            Some("Application download enforcement is not supported yet.".to_string())
+        );
+    }
+
+    #[test]
+    fn evaluates_mixed_upload_and_download_rules_as_degraded() {
+        let identity = AppIdentity::DesktopId("org.example.App".to_string());
+        let rules = vec![
+            Rule {
+                id: "application-upload-desktop://org.example.App".to_string(),
+                target: RuleTarget::Application(identity.clone()),
+                direction: Direction::Upload,
+                limit: LimitMode::Rate {
+                    bytes_per_second: 1024,
+                    burst_bytes: None,
+                },
+                priority: 100,
+                enabled: true,
+            },
+            Rule {
+                id: "application-download-desktop://org.example.App".to_string(),
+                target: RuleTarget::Application(identity.clone()),
+                direction: Direction::Download,
+                limit: LimitMode::Rate {
+                    bytes_per_second: 2048,
+                    burst_bytes: None,
+                },
+                priority: 100,
+                enabled: true,
+            },
+        ];
+
+        let evaluation = CgroupApplicationEnforcer.evaluate(&identity, &rules);
+
+        assert_eq!(evaluation.state, RuleState::Degraded);
+        assert_eq!(
+            evaluation.error_message,
+            Some(
+                "Application upload enforcement is pending; download enforcement is unsupported."
+                    .to_string()
             )
         );
     }
