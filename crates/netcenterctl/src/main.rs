@@ -40,6 +40,8 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum DoctorCommand {
+    /// Show host capabilities for per-application traffic enforcement
+    Capabilities,
     /// Remove NetCenter traffic-control artifacts on the default interface
     CleanupNetcenter,
 }
@@ -275,6 +277,128 @@ enum CleanupStep {
     IfbRootQdisc(Mutation),
     IfbLink(Mutation),
     IngressQdisc(Mutation),
+}
+
+fn run_capabilities() {
+    println!("NetCenter capabilities");
+    println!();
+
+    println!("Kernel");
+    kernel_version_check();
+    cgroup_v2_check();
+    bpffs_check();
+    println!();
+
+    println!("Traffic control");
+    print_probe("tc available", command_output("tc", &["-V"]));
+    print_tc_qdisc_capability("clsact");
+    print_tc_qdisc_capability("cake");
+    println!();
+
+    println!("Process attribution");
+    proc_readable_check();
+    cgroup_readable_check();
+    systemd_user_slices_check();
+    desktop_metadata_check();
+}
+
+fn kernel_version_check() {
+    match fs::read_to_string("/proc/sys/kernel/osrelease") {
+        Ok(release) => println!("OK   kernel release: {}", release.trim()),
+        Err(_) => match command_output("uname", &["-r"]) {
+            Ok(release) => println!("OK   kernel release: {}", release.trim()),
+            Err(error) => println!("WARN could not determine kernel release: {error}"),
+        },
+    }
+}
+
+fn cgroup_v2_check() {
+    match probe_mount("cgroup2") {
+        Some(path) => println!("OK   cgroup v2 mounted at {path}"),
+        None => println!("WARN cgroup v2 not found in /proc/mounts"),
+    }
+}
+
+fn bpffs_check() {
+    match probe_mount("bpf") {
+        Some(path) => println!("OK   bpffs mounted at {path}"),
+        None => println!("WARN bpffs not found in /proc/mounts"),
+    }
+}
+
+fn probe_mount(fs_type: &str) -> Option<String> {
+    let content = fs::read_to_string("/proc/mounts").ok()?;
+    probe_mount_in(fs_type, &content)
+}
+
+fn probe_mount_in(fs_type: &str, mounts_content: &str) -> Option<String> {
+    mounts_content
+        .lines()
+        .find(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            fields.len() >= 3 && fields[2] == fs_type
+        })
+        .and_then(|line| line.split_whitespace().nth(1))
+        .map(ToOwned::to_owned)
+}
+
+fn print_tc_qdisc_capability(kind: &str) {
+    match Command::new("tc").args(["qdisc", "help", kind]).output() {
+        Ok(output) if output.status.success() => {
+            println!("OK   {kind} qdisc supported");
+        }
+        Ok(_) => println!("INFO {kind} qdisc not recognized by this tc version"),
+        Err(error) => println!("WARN could not probe {kind} qdisc: {error}"),
+    }
+}
+
+fn proc_readable_check() {
+    match fs::read_dir("/proc") {
+        Ok(_) => println!("OK   /proc readable"),
+        Err(_) => println!("WARN /proc not readable"),
+    }
+}
+
+fn cgroup_readable_check() {
+    match fs::read_to_string("/proc/self/cgroup") {
+        Ok(content) => {
+            if is_cgroup_v2_self(&content) {
+                println!("OK   cgroup paths readable (v2)");
+            } else {
+                println!("OK   cgroup paths readable");
+            }
+        }
+        Err(_) => println!("WARN /proc/self/cgroup not readable"),
+    }
+}
+
+fn is_cgroup_v2_self(content: &str) -> bool {
+    content.lines().any(|line| line.starts_with("0::"))
+}
+
+fn systemd_user_slices_check() {
+    if probe_mount("cgroup2").is_none() {
+        println!("INFO cgroup v2 not mounted; skipping user slice check");
+        return;
+    }
+    match fs::read_to_string("/proc/self/cgroup") {
+        Ok(content) if content.contains("user.slice") => {
+            println!("OK   systemd user slices visible");
+        }
+        Ok(_) => println!("INFO no systemd user slice detected in current cgroup"),
+        Err(_) => {
+            let path = std::path::Path::new("/sys/fs/cgroup/user.slice");
+            if path.exists() {
+                println!("OK   systemd user slices visible");
+            } else {
+                println!("INFO systemd user slices not detected");
+            }
+        }
+    }
+}
+
+fn desktop_metadata_check() {
+    println!("INFO desktop metadata matching available through app-rummage");
 }
 
 fn run_cleanup_netcenter() {
@@ -521,6 +645,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Commands::Doctor { action } => match action {
+            Some(DoctorCommand::Capabilities) => {
+                run_capabilities();
+            }
             Some(DoctorCommand::CleanupNetcenter) => {
                 run_cleanup_netcenter();
             }
@@ -752,5 +879,45 @@ mod tests {
         );
 
         fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn detects_cgroup_v2_mount_in_proc_mounts() {
+        let mounts = "sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0\n\
+                       cgroup2 /sys/fs/cgroup cgroup2 rw,nosuid,nodev,noexec,relatime 0 0\n\
+                       bpf /sys/fs/bpf bpf rw,nosuid,nodev,noexec,relatime 0 0\n";
+        assert_eq!(
+            probe_mount_in("cgroup2", mounts),
+            Some("/sys/fs/cgroup".to_string())
+        );
+    }
+
+    #[test]
+    fn detects_bpffs_mount_in_proc_mounts() {
+        let mounts = "bpf /sys/fs/bpf bpf rw,nosuid,nodev,noexec,relatime 0 0\n";
+        assert_eq!(
+            probe_mount_in("bpf", mounts),
+            Some("/sys/fs/bpf".to_string())
+        );
+    }
+
+    #[test]
+    fn reports_missing_mount_when_not_present() {
+        let mounts = "sysfs /sys sysfs rw 0 0\n";
+        assert_eq!(probe_mount_in("cgroup2", mounts), None);
+    }
+
+    #[test]
+    fn recognizes_cgroup_v2_self_line() {
+        assert!(is_cgroup_v2_self(
+            "0::/user.slice/user-1000.slice/session-1.scope\n"
+        ));
+    }
+
+    #[test]
+    fn rejects_cgroup_v1_style_self_line() {
+        assert!(!is_cgroup_v2_self(
+            "12:pids:/user.slice/user-1000.slice/session-1.scope\n"
+        ));
     }
 }
