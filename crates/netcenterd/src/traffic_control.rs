@@ -353,30 +353,54 @@ impl TrafficControl {
             APP_UPLOAD_NFT_CHAIN,
         ])?;
 
+        let mut installed_rules = 0usize;
+        let mut skipped_errors = Vec::new();
         for (index, entry) in entries.iter().enumerate() {
             let mark = application_upload_mark(index)?;
             for cgroup_path in &entry.cgroup_paths {
-                let cgroup = normalized_cgroup_path(cgroup_path)?;
-                let cgroup_literal = nft_string_literal(&cgroup);
-                let cgroup_level = cgroup_level(&cgroup)?;
-                self.run_nft(&[
-                    "add",
-                    "rule",
-                    "inet",
-                    APP_UPLOAD_NFT_TABLE,
-                    APP_UPLOAD_NFT_CHAIN,
-                    "socket",
-                    "cgroupv2",
-                    "level",
-                    &cgroup_level.to_string(),
-                    &cgroup_literal,
-                    "counter",
-                    "meta",
-                    "mark",
-                    "set",
-                    &format!("0x{mark:08x}"),
-                ])?;
+                let candidates = cgroup_path_candidates(cgroup_path)?;
+                let mut installed_candidate = false;
+                for cgroup in candidates {
+                    let cgroup_literal = nft_string_literal(&cgroup);
+                    let cgroup_level = cgroup_level(&cgroup)?;
+                    match self.run_nft(&[
+                        "add",
+                        "rule",
+                        "inet",
+                        APP_UPLOAD_NFT_TABLE,
+                        APP_UPLOAD_NFT_CHAIN,
+                        "socket",
+                        "cgroupv2",
+                        "level",
+                        &cgroup_level.to_string(),
+                        &cgroup_literal,
+                        "counter",
+                        "meta",
+                        "mark",
+                        "set",
+                        &format!("0x{mark:08x}"),
+                    ]) {
+                        Ok(()) => {
+                            installed_rules += 1;
+                            installed_candidate = true;
+                            break;
+                        }
+                        Err(error) => skipped_errors.push(error),
+                    }
+                }
+                if !installed_candidate {
+                    eprintln!(
+                        "netcenterd: skipped application upload cgroup path {}",
+                        cgroup_path
+                    );
+                }
             }
+        }
+        if installed_rules == 0 && !entries.is_empty() {
+            return Err(format!(
+                "no application upload cgroup nft rules could be installed: {}",
+                skipped_errors.join("; ")
+            ));
         }
         Ok(())
     }
@@ -579,8 +603,19 @@ fn normalized_cgroup_path(path: &str) -> Result<String, String> {
     if normalized.is_empty() {
         Err("application cgroup path is empty".to_string())
     } else {
-        unescape_cgroup_path(normalized)
+        Ok(normalized.to_string())
     }
+}
+
+fn cgroup_path_candidates(path: &str) -> Result<Vec<String>, String> {
+    let normalized = normalized_cgroup_path(path)?;
+    let mut candidates = vec![normalized.clone()];
+    if let Ok(unescaped) = unescape_cgroup_path(&normalized)
+        && unescaped != normalized
+    {
+        candidates.push(unescaped);
+    }
+    Ok(candidates)
 }
 
 fn unescape_cgroup_path(path: &str) -> Result<String, String> {
@@ -880,17 +915,20 @@ mod tests {
     }
 
     #[test]
-    fn unescapes_systemd_cgroup_path_segments() {
-        let normalized = normalized_cgroup_path(
+    fn keeps_raw_systemd_cgroup_path_and_adds_unescaped_candidate() {
+        let candidates = cgroup_path_candidates(
             "/user.slice/user-1000.slice/user@1000.service/app.slice/app-google\\x2dchrome@abc.service",
         )
         .unwrap();
 
         assert_eq!(
-            normalized,
-            "user.slice/user-1000.slice/user@1000.service/app.slice/app-google-chrome@abc.service"
+            candidates,
+            vec![
+                "user.slice/user-1000.slice/user@1000.service/app.slice/app-google\\x2dchrome@abc.service".to_string(),
+                "user.slice/user-1000.slice/user@1000.service/app.slice/app-google-chrome@abc.service".to_string(),
+            ]
         );
-        assert_eq!(cgroup_level(&normalized).unwrap(), 5);
+        assert_eq!(cgroup_level(&candidates[0]).unwrap(), 5);
     }
 
     #[test]
