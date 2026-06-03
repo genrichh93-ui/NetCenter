@@ -267,7 +267,11 @@ impl TrafficControl {
             .output()
             .map_err(|e| format!("failed to run {}: {e}", self.tc_binary))?;
         if !output.status.success() {
-            return Err(command_error(&self.tc_binary, &output));
+            return Err(command_error(
+                &self.tc_binary,
+                &["qdisc", "show", "dev", interface],
+                &output,
+            ));
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
         Ok(matches!(
@@ -379,9 +383,10 @@ impl TrafficControl {
         interface: &str,
         entries: &[ApplicationUploadPlanEntry],
     ) -> Result<(), String> {
+        let _ = self.run_tc(&["qdisc", "del", "dev", interface, "root"]);
         self.run_tc(&[
             "qdisc",
-            "replace",
+            "add",
             "dev",
             interface,
             "root",
@@ -515,7 +520,7 @@ impl TrafficControl {
         if output.status.success() {
             Ok(String::from_utf8_lossy(&output.stdout).into_owned())
         } else {
-            Err(command_error(&self.tc_binary, &output))
+            Err(command_error(&self.tc_binary, args, &output))
         }
     }
 
@@ -531,7 +536,7 @@ impl TrafficControl {
         if output.status.success() {
             Ok(())
         } else {
-            Err(command_error(&self.ip_binary, &output))
+            Err(command_error(&self.ip_binary, args, &output))
         }
     }
 
@@ -543,7 +548,7 @@ impl TrafficControl {
         if output.status.success() {
             Ok(String::from_utf8_lossy(&output.stdout).into_owned())
         } else {
-            Err(command_error(&self.nft_binary, &output))
+            Err(command_error(&self.nft_binary, args, &output))
         }
     }
 
@@ -598,9 +603,13 @@ fn nft_string_literal(value: &str) -> String {
     escaped
 }
 
-fn command_error(binary: &str, output: &std::process::Output) -> String {
+fn command_error(binary: &str, args: &[&str], output: &std::process::Output) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr);
-    format!("{binary} failed: {}", stderr.trim())
+    let command = std::iter::once(binary)
+        .chain(args.iter().copied())
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("{command} failed: {}", stderr.trim())
 }
 
 pub fn default_interface() -> Result<String, String> {
@@ -809,8 +818,9 @@ mod tests {
         assert!(nft_log.contains(
             "add rule inet netcenter app_upload socket cgroupv2 level 4 \"user.slice/user-1000.slice/app.slice/app-example.scope\" meta mark set 0x4e430001"
         ));
+        assert!(tc_log.contains(&format!("qdisc del dev {interface} root")));
         assert!(tc_log.contains(&format!(
-            "qdisc replace dev {interface} root handle {APP_UPLOAD_QDISC_HANDLE} htb default 1"
+            "qdisc add dev {interface} root handle {APP_UPLOAD_QDISC_HANDLE} htb default 1"
         )));
         assert!(tc_log.contains(&format!("class del dev {interface} classid 4e43:100")));
         assert!(tc_log.contains(&format!(
