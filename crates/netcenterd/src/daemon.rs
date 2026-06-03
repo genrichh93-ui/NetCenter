@@ -1,4 +1,4 @@
-use crate::application_enforcement::CgroupApplicationEnforcer;
+use crate::application_enforcement::{ApplicationUploadPlanEntry, CgroupApplicationEnforcer};
 use crate::applications::collect_applications;
 use crate::state::{
     DaemonState, GLOBAL_DOWNLOAD_RULE_ID, GLOBAL_UPLOAD_RULE_ID, validate_supported_rule,
@@ -43,8 +43,38 @@ fn authorize_rule_change(header: &Header<'_>) -> Result<(), zbus::fdo::Error> {
 pub struct NetCenterManager {
     pub state: Arc<Mutex<DaemonState>>,
     pub application_enforcer: CgroupApplicationEnforcer,
+    pub application_upload_signature: std::sync::Mutex<Option<Vec<ApplicationUploadPlanEntry>>>,
     pub telemetry: std::sync::Mutex<ApplicationTrafficSampler>,
     pub traffic_control: TrafficControl,
+}
+
+impl NetCenterManager {
+    fn reconcile_application_upload(
+        &self,
+        applications: &[netcenter_core::ApplicationSnapshot],
+        rules: &[netcenter_core::Rule],
+    ) -> Result<(), zbus::fdo::Error> {
+        let plan = self.application_enforcer.upload_plan(applications, rules);
+        let signature = plan.entries.clone();
+        let mut cached_signature = self.application_upload_signature.lock().map_err(|_| {
+            zbus::fdo::Error::Failed("application upload signature lock poisoned".to_string())
+        })?;
+        if cached_signature.as_ref() == Some(&signature) {
+            return Ok(());
+        }
+
+        if plan.entries.is_empty() {
+            self.traffic_control
+                .clear_application_upload()
+                .map_err(zbus::fdo::Error::Failed)?;
+        } else {
+            self.traffic_control
+                .apply_application_upload(&plan)
+                .map_err(zbus::fdo::Error::Failed)?;
+        }
+        *cached_signature = Some(signature);
+        Ok(())
+    }
 }
 
 #[interface(name = "io.github.netcenter.NetCenter1.Manager")]
@@ -74,6 +104,7 @@ impl NetCenterManager {
         drop(state);
         let mut applications = collect_applications(&rules, &self.application_enforcer)
             .map_err(zbus::fdo::Error::Failed)?;
+        self.reconcile_application_upload(&applications, &rules)?;
         self.telemetry
             .lock()
             .map_err(|_| zbus::fdo::Error::Failed("telemetry sampler lock poisoned".to_string()))?

@@ -52,6 +52,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let manager = NetCenterManager {
         state,
         application_enforcer,
+        application_upload_signature: std::sync::Mutex::new(None),
         telemetry: std::sync::Mutex::new(ApplicationTrafficSampler::default()),
         traffic_control,
     };
