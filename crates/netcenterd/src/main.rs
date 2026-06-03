@@ -34,10 +34,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let application_upload_plan =
             application_enforcer.upload_plan(&applications, &state_guard.rules);
         if !application_upload_plan.entries.is_empty() {
-            let interface = traffic_control.apply_application_upload(&application_upload_plan)?;
-            println!("netcenterd: restored application upload limits on {interface}");
+            match traffic_control.apply_application_upload(&application_upload_plan) {
+                Ok(interface) => {
+                    println!("netcenterd: restored application upload limits on {interface}");
+                }
+                Err(error) => {
+                    eprintln!("netcenterd: could not restore application upload limits: {error}");
+                }
+            }
         } else {
-            let _ = traffic_control.clear_application_upload()?;
+            let _ = traffic_control.clear_application_upload().map_err(|error| {
+                eprintln!("netcenterd: could not clear stale application upload limits: {error}");
+            });
         }
     }
 
