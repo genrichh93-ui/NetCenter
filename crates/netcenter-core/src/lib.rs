@@ -217,10 +217,20 @@ pub fn netcenter_redirect_filter_state(
     if trimmed.is_empty() {
         return DiagnosticState::Missing;
     }
-    if trimmed.contains(filter_pref) && trimmed.contains(ifb_name) {
-        DiagnosticState::Ok
+
+    let redirect_count = trimmed
+        .lines()
+        .filter(|line| line.contains("mirred") && line.contains(ifb_name))
+        .count();
+
+    if redirect_count == 0 || !trimmed.contains(filter_pref) {
+        return DiagnosticState::Warning("unmanaged ingress filters present".to_string());
+    }
+
+    if redirect_count > 1 {
+        DiagnosticState::Warning("multiple NetCenter redirect filters present".to_string())
     } else {
-        DiagnosticState::Warning("unmanaged ingress filters present".to_string())
+        DiagnosticState::Ok
     }
 }
 
@@ -480,6 +490,8 @@ mod tests {
         assert_eq!(
             netcenter_redirect_filter_state(
                 "filter protocol all pref 49152 u32 chain 0\n\
+                 filter protocol all pref 49152 u32 chain 0 fh 800: ht divisor 1\n\
+                 filter protocol all pref 49152 u32 chain 0 fh 800::800 order 2048 key ht 800 bkt 0 not_in_hw\n\
                  \taction order 1: mirred (Egress Redirect to device ifb-netcenter)",
                 "49152",
                 "ifb-netcenter"
@@ -493,6 +505,21 @@ mod tests {
                 "ifb-netcenter"
             ),
             DiagnosticState::Warning("unmanaged ingress filters present".to_string())
+        );
+    }
+
+    #[test]
+    fn detects_multiple_netcenter_redirect_filters() {
+        assert_eq!(
+            netcenter_redirect_filter_state(
+                "filter protocol all pref 49152 u32 chain 0 fh 800::800 order 2048 key ht 800 bkt 0 not_in_hw\n\
+                 \taction order 1: mirred (Egress Redirect to device ifb-netcenter) stolen\n\
+                 filter protocol all pref 49152 u32 chain 0 fh 800::801 order 2048 key ht 800 bkt 0 not_in_hw\n\
+                 \taction order 1: mirred (Egress Redirect to device ifb-netcenter) stolen",
+                "49152",
+                "ifb-netcenter"
+            ),
+            DiagnosticState::Warning("multiple NetCenter redirect filters present".to_string())
         );
     }
 }

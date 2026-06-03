@@ -79,9 +79,19 @@ impl TrafficControl {
                 ])?;
             }
 
+            let _ = self.run_tc(&[
+                "filter",
+                "del",
+                "dev",
+                &interface,
+                "parent",
+                "ffff:",
+                "pref",
+                DOWNLOAD_FILTER_PREF,
+            ]);
             self.run_tc(&[
                 "filter",
-                "replace",
+                "add",
                 "dev",
                 &interface,
                 "parent",
@@ -416,7 +426,10 @@ mod tests {
         assert!(ip_log.contains(&format!("link set dev {DOWNLOAD_IFB} up")));
         assert!(tc_log.contains(&format!("qdisc add dev {interface} handle ffff: ingress")));
         assert!(tc_log.contains(&format!(
-            "filter replace dev {interface} parent ffff: protocol all pref {DOWNLOAD_FILTER_PREF} u32 match u32 0 0 action mirred egress redirect dev {DOWNLOAD_IFB}"
+            "filter del dev {interface} parent ffff: pref {DOWNLOAD_FILTER_PREF}"
+        )));
+        assert!(tc_log.contains(&format!(
+            "filter add dev {interface} parent ffff: protocol all pref {DOWNLOAD_FILTER_PREF} u32 match u32 0 0 action mirred egress redirect dev {DOWNLOAD_IFB}"
         )));
         assert!(tc_log.contains(&format!(
             "qdisc replace dev {DOWNLOAD_IFB} root cake bandwidth 8192bit"
