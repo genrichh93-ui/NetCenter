@@ -385,6 +385,7 @@ pub(crate) fn build_ui(app: &adw::Application) {
                         interface_row.set_subtitle(&snapshot.interface);
                         shaping_status_row.set_subtitle(&format_diagnostics_summary(
                             snapshot.diagnostics.as_ref(),
+                            &snapshot.interface,
                             snapshot.download_limit.is_some(),
                             snapshot.upload_limit.is_some(),
                         ));
@@ -464,33 +465,35 @@ pub(crate) fn build_ui(app: &adw::Application) {
 
 fn format_diagnostics_summary(
     diagnostics: Option<&ServiceDiagnostics>,
+    fallback_interface: &str,
     download_rule_enabled: bool,
     upload_rule_enabled: bool,
 ) -> String {
-    let Some(diagnostics) = diagnostics else {
-        return "Diagnostics unavailable".to_string();
-    };
-
     let mut parts = Vec::new();
-    match diagnostics.default_interface.as_deref() {
-        Some(interface) => parts.push(interface.to_string()),
-        None => parts.push("No default interface".to_string()),
+
+    let interface = diagnostics
+        .and_then(|diagnostics| diagnostics.default_interface.as_deref())
+        .unwrap_or(fallback_interface);
+    if interface.is_empty() {
+        parts.push("No default interface".to_string());
+    } else {
+        parts.push(interface.to_string());
     }
 
     if upload_rule_enabled {
-        parts.push(format!(
-            "Upload {}",
-            diagnostic_activity_label(&diagnostics.root_cake_qdisc)
-        ));
+        let label = diagnostics
+            .map(|diagnostics| diagnostic_activity_label(&diagnostics.root_cake_qdisc))
+            .unwrap_or("unknown");
+        parts.push(format!("Upload {label}"));
     } else {
         parts.push("Upload idle".to_string());
     }
 
     if download_rule_enabled {
-        parts.push(format!(
-            "Download {}",
-            download_diagnostic_label(diagnostics)
-        ));
+        let label = diagnostics
+            .map(download_diagnostic_label)
+            .unwrap_or("unknown");
+        parts.push(format!("Download {label}"));
     } else {
         parts.push("Download idle".to_string());
     }
@@ -553,7 +556,7 @@ mod tests {
     #[test]
     fn summarizes_active_upload_and_download_diagnostics() {
         assert_eq!(
-            format_diagnostics_summary(Some(&diagnostics(DiagnosticState::Ok)), true, true),
+            format_diagnostics_summary(Some(&diagnostics(DiagnosticState::Ok)), "eth0", true, true),
             "wlan0 • Upload active • Download active"
         );
     }
@@ -561,8 +564,21 @@ mod tests {
     #[test]
     fn summarizes_idle_rules_without_reporting_missing_qdiscs_as_errors() {
         assert_eq!(
-            format_diagnostics_summary(Some(&diagnostics(DiagnosticState::Missing)), false, false),
+            format_diagnostics_summary(
+                Some(&diagnostics(DiagnosticState::Missing)),
+                "eth0",
+                false,
+                false
+            ),
             "wlan0 • Upload idle • Download idle"
+        );
+    }
+
+    #[test]
+    fn summarizes_without_diagnostics_using_known_interface() {
+        assert_eq!(
+            format_diagnostics_summary(None, "wlan0", true, true),
+            "wlan0 • Upload unknown • Download unknown"
         );
     }
 
@@ -573,6 +589,7 @@ mod tests {
                 Some(&diagnostics(DiagnosticState::Warning(
                     "unmanaged ingress filters present".to_string()
                 ))),
+                "eth0",
                 true,
                 true
             ),
