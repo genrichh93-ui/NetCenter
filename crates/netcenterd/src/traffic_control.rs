@@ -369,6 +369,7 @@ impl TrafficControl {
                 "level",
                 &cgroup_level.to_string(),
                 &cgroup_literal,
+                "counter",
                 "meta",
                 "mark",
                 "set",
@@ -816,7 +817,7 @@ mod tests {
             "flush chain inet {APP_UPLOAD_NFT_TABLE} {APP_UPLOAD_NFT_CHAIN}"
         )));
         assert!(nft_log.contains(
-            "add rule inet netcenter app_upload socket cgroupv2 level 4 \"user.slice/user-1000.slice/app.slice/app-example.scope\" meta mark set 0x4e430001"
+            "add rule inet netcenter app_upload socket cgroupv2 level 4 \"user.slice/user-1000.slice/app.slice/app-example.scope\" counter meta mark set 0x4e430001"
         ));
         assert!(tc_log.contains(&format!("qdisc del dev {interface} root")));
         assert!(tc_log.contains(&format!(
