@@ -1,3 +1,4 @@
+use crate::application_enforcement::NoopApplicationEnforcer;
 use crate::applications::collect_applications;
 use crate::state::{
     DaemonState, GLOBAL_DOWNLOAD_RULE_ID, GLOBAL_UPLOAD_RULE_ID, validate_supported_rule,
@@ -41,6 +42,7 @@ fn authorize_rule_change(header: &Header<'_>) -> Result<(), zbus::fdo::Error> {
 
 pub struct NetCenterManager {
     pub state: Arc<Mutex<DaemonState>>,
+    pub application_enforcer: NoopApplicationEnforcer,
     pub telemetry: std::sync::Mutex<ApplicationTrafficSampler>,
     pub traffic_control: TrafficControl,
 }
@@ -65,7 +67,8 @@ impl NetCenterManager {
         let state = self.state.lock().await;
         let rules = state.rules.clone();
         drop(state);
-        let mut applications = collect_applications(&rules).map_err(zbus::fdo::Error::Failed)?;
+        let mut applications = collect_applications(&rules, &self.application_enforcer)
+            .map_err(zbus::fdo::Error::Failed)?;
         self.telemetry
             .lock()
             .map_err(|_| zbus::fdo::Error::Failed("telemetry sampler lock poisoned".to_string()))?

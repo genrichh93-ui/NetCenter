@@ -1,6 +1,5 @@
-use netcenter_core::{
-    AppIdentity, ApplicationSnapshot, ProcessSnapshot, Rule, RuleState, RuleTarget,
-};
+use crate::application_enforcement::ApplicationEnforcer;
+use netcenter_core::{AppIdentity, ApplicationSnapshot, ProcessSnapshot, Rule};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::num::NonZeroU32;
@@ -8,13 +7,17 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub fn collect_applications(rules: &[Rule]) -> Result<Vec<ApplicationSnapshot>, String> {
-    collect_applications_from_proc(Path::new("/proc"), rules)
+pub fn collect_applications(
+    rules: &[Rule],
+    enforcer: &impl ApplicationEnforcer,
+) -> Result<Vec<ApplicationSnapshot>, String> {
+    collect_applications_from_proc(Path::new("/proc"), rules, enforcer)
 }
 
 fn collect_applications_from_proc(
     proc_root: &Path,
     rules: &[Rule],
+    enforcer: &impl ApplicationEnforcer,
 ) -> Result<Vec<ApplicationSnapshot>, String> {
     let network_inodes = network_socket_inodes(proc_root);
     let socket_traffic = tcp_socket_traffic();
@@ -197,8 +200,7 @@ fn collect_applications_from_proc(
         .into_values()
         .map(|mut app| {
             app.pids.sort_unstable();
-            let matched_rule_ids = matching_application_rule_ids(&app.identity, rules);
-            let has_rule = !matched_rule_ids.is_empty();
+            let rule_evaluation = enforcer.evaluate(&app.identity, rules);
             ApplicationSnapshot {
                 identity: app.identity,
                 display_name: app.display_name,
@@ -211,13 +213,14 @@ fn collect_applications_from_proc(
                 download_bytes_total: app.traffic.download_bytes,
                 upload_rate_bps: 0,
                 download_rate_bps: 0,
-                matched_rule_ids,
-                state: application_rule_state(has_rule),
-                error_message: application_rule_error(has_rule),
+                matched_rule_ids: rule_evaluation.matched_rule_ids,
+                state: rule_evaluation.state,
+                error_message: rule_evaluation.error_message,
                 processes: app.processes,
             }
         })
         .collect();
+    enforcer.enrich(&mut snapshots, rules);
     snapshots.sort_by(|left, right| {
         left.display_name
             .to_lowercase()
@@ -225,30 +228,6 @@ fn collect_applications_from_proc(
             .then_with(|| left.primary_exe_path.cmp(&right.primary_exe_path))
     });
     Ok(snapshots)
-}
-
-fn matching_application_rule_ids(identity: &AppIdentity, rules: &[Rule]) -> Vec<String> {
-    rules
-        .iter()
-        .filter_map(|rule| match &rule.target {
-            RuleTarget::Application(rule_identity) if rule_identity == identity => {
-                Some(rule.id.clone())
-            }
-            _ => None,
-        })
-        .collect()
-}
-
-fn application_rule_state(has_rule: bool) -> RuleState {
-    if has_rule {
-        RuleState::Pending
-    } else {
-        RuleState::Active
-    }
-}
-
-fn application_rule_error(has_rule: bool) -> Option<String> {
-    has_rule.then(|| "Application rule saved; enforcement is pending.".to_string())
 }
 
 struct NetworkProcess {
@@ -720,42 +699,6 @@ ESTAB 0 0 127.0.0.1:12345 127.0.0.1:54321 uid:1000 ino:98765 sk:1 <->
 
         assert_eq!(application.traffic.upload_bytes, 1234);
         assert_eq!(application.traffic.download_bytes, 5678);
-    }
-
-    #[test]
-    fn matches_application_rule_ids_by_identity() {
-        let identity = AppIdentity::ProcessName("example".to_string());
-        let rules = vec![Rule {
-            id: "application-download-proc:example".to_string(),
-            target: RuleTarget::Application(identity.clone()),
-            direction: netcenter_core::Direction::Download,
-            limit: netcenter_core::LimitMode::Rate {
-                bytes_per_second: 1024,
-                burst_bytes: None,
-            },
-            priority: 100,
-            enabled: true,
-        }];
-
-        assert_eq!(
-            matching_application_rule_ids(&identity, &rules),
-            vec!["application-download-proc:example"]
-        );
-    }
-
-    #[test]
-    fn marks_saved_application_rules_as_pending() {
-        assert_eq!(application_rule_state(true), RuleState::Pending);
-        assert_eq!(
-            application_rule_error(true),
-            Some("Application rule saved; enforcement is pending.".to_string())
-        );
-    }
-
-    #[test]
-    fn marks_applications_without_rules_as_active() {
-        assert_eq!(application_rule_state(false), RuleState::Active);
-        assert_eq!(application_rule_error(false), None);
     }
 
     #[test]
