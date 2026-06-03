@@ -1,9 +1,44 @@
-use netcenter_core::{AppIdentity, ApplicationSnapshot, Direction, Rule, RuleState, RuleTarget};
+use netcenter_core::{
+    AppIdentity, ApplicationSnapshot, Direction, LimitMode, Rule, RuleState, RuleTarget,
+};
 
 pub struct ApplicationRuleEvaluation {
     pub matched_rule_ids: Vec<String>,
     pub state: RuleState,
     pub error_message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplicationUploadPlan {
+    pub entries: Vec<ApplicationUploadPlanEntry>,
+    pub skipped: Vec<ApplicationUploadPlanSkip>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplicationUploadPlanEntry {
+    pub rule_id: String,
+    pub identity: AppIdentity,
+    pub display_name: String,
+    pub bytes_per_second: u64,
+    pub cgroup_path: String,
+    pub pids: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplicationUploadPlanSkip {
+    pub rule_id: String,
+    pub identity: AppIdentity,
+    pub reason: ApplicationUploadPlanSkipReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplicationUploadPlanSkipReason {
+    Disabled,
+    Unlimited,
+    UnsupportedIdentity,
+    ApplicationNotRunning,
+    NoMatchingProcesses,
+    MissingCgroupPath,
 }
 
 pub trait ApplicationEnforcer {
@@ -20,6 +55,16 @@ enum ApplicationEnforcementSupport {
 
 #[derive(Default)]
 pub struct CgroupApplicationEnforcer;
+
+impl CgroupApplicationEnforcer {
+    pub fn upload_plan(
+        &self,
+        applications: &[ApplicationSnapshot],
+        rules: &[Rule],
+    ) -> ApplicationUploadPlan {
+        application_upload_plan(applications, rules)
+    }
+}
 
 impl ApplicationEnforcer for CgroupApplicationEnforcer {
     fn evaluate(&self, identity: &AppIdentity, rules: &[Rule]) -> ApplicationRuleEvaluation {
@@ -58,6 +103,127 @@ impl ApplicationEnforcer for CgroupApplicationEnforcer {
             ),
         }
     }
+
+    fn enrich(&self, applications: &mut [ApplicationSnapshot], rules: &[Rule]) {
+        let plan = self.upload_plan(applications, rules);
+        for entry in plan.entries {
+            let Some(application) = applications
+                .iter_mut()
+                .find(|application| application.identity == entry.identity)
+            else {
+                continue;
+            };
+            if matches!(application.state, RuleState::Pending | RuleState::Degraded) {
+                application.error_message = Some(format!(
+                    "Application upload rule is planned for {} process(es) in {} at {} B/s; kernel enforcement is not active yet.",
+                    entry.pids.len(),
+                    entry.cgroup_path,
+                    entry.bytes_per_second
+                ));
+            }
+        }
+
+        for skipped in plan.skipped {
+            let Some(application) = applications
+                .iter_mut()
+                .find(|application| application.identity == skipped.identity)
+            else {
+                continue;
+            };
+            match skipped.reason {
+                ApplicationUploadPlanSkipReason::NoMatchingProcesses => {
+                    application.state = RuleState::Stale;
+                    application.error_message = Some(
+                        "Application upload rule has no matching running processes.".to_string(),
+                    );
+                }
+                ApplicationUploadPlanSkipReason::MissingCgroupPath => {
+                    application.state = RuleState::Stale;
+                    application.error_message = Some(
+                        "Application upload rule cannot be planned because no cgroup path is available."
+                            .to_string(),
+                    );
+                }
+                ApplicationUploadPlanSkipReason::Disabled
+                | ApplicationUploadPlanSkipReason::Unlimited
+                | ApplicationUploadPlanSkipReason::UnsupportedIdentity
+                | ApplicationUploadPlanSkipReason::ApplicationNotRunning => {}
+            }
+        }
+    }
+}
+
+fn application_upload_plan(
+    applications: &[ApplicationSnapshot],
+    rules: &[Rule],
+) -> ApplicationUploadPlan {
+    let mut entries = Vec::new();
+    let mut skipped = Vec::new();
+
+    for rule in rules
+        .iter()
+        .filter(|rule| rule.direction == Direction::Upload)
+    {
+        let RuleTarget::Application(identity) = &rule.target else {
+            continue;
+        };
+
+        let skip = |reason| ApplicationUploadPlanSkip {
+            rule_id: rule.id.clone(),
+            identity: identity.clone(),
+            reason,
+        };
+
+        if !rule.enabled {
+            skipped.push(skip(ApplicationUploadPlanSkipReason::Disabled));
+            continue;
+        }
+
+        let LimitMode::Rate {
+            bytes_per_second, ..
+        } = rule.limit
+        else {
+            skipped.push(skip(ApplicationUploadPlanSkipReason::Unlimited));
+            continue;
+        };
+
+        if matches!(
+            application_enforcement_support(identity),
+            ApplicationEnforcementSupport::Unsupported
+        ) {
+            skipped.push(skip(ApplicationUploadPlanSkipReason::UnsupportedIdentity));
+            continue;
+        }
+
+        let Some(application) = applications.iter().find(|app| &app.identity == identity) else {
+            skipped.push(skip(ApplicationUploadPlanSkipReason::ApplicationNotRunning));
+            continue;
+        };
+
+        let mut pids = application.pids.clone();
+        pids.sort_unstable();
+        pids.dedup();
+        if pids.is_empty() {
+            skipped.push(skip(ApplicationUploadPlanSkipReason::NoMatchingProcesses));
+            continue;
+        }
+
+        if application.cgroup_path.trim().is_empty() {
+            skipped.push(skip(ApplicationUploadPlanSkipReason::MissingCgroupPath));
+            continue;
+        }
+
+        entries.push(ApplicationUploadPlanEntry {
+            rule_id: rule.id.clone(),
+            identity: identity.clone(),
+            display_name: application.display_name.clone(),
+            bytes_per_second,
+            cgroup_path: application.cgroup_path.clone(),
+            pids,
+        });
+    }
+
+    ApplicationUploadPlan { entries, skipped }
 }
 
 fn application_rule_error(
@@ -117,7 +283,6 @@ fn matching_application_rule_ids(identity: &AppIdentity, rules: &[Rule]) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use netcenter_core::{Direction, LimitMode};
 
     #[test]
     fn evaluates_applications_without_rules_as_active() {
@@ -298,5 +463,245 @@ mod tests {
             application_enforcement_support(&AppIdentity::ProcessName("example".to_string())),
             ApplicationEnforcementSupport::Unsupported
         );
+    }
+
+    #[test]
+    fn plans_supported_application_upload_rule() {
+        let identity = AppIdentity::DesktopId("org.example.App".to_string());
+        let applications = vec![application_snapshot(identity.clone())];
+        let rules = vec![application_rule(
+            "application-upload-desktop://org.example.App",
+            identity.clone(),
+            Direction::Upload,
+            1024,
+        )];
+
+        let plan = CgroupApplicationEnforcer.upload_plan(&applications, &rules);
+
+        assert_eq!(plan.skipped, Vec::new());
+        assert_eq!(
+            plan.entries,
+            vec![ApplicationUploadPlanEntry {
+                rule_id: "application-upload-desktop://org.example.App".to_string(),
+                identity,
+                display_name: "Example".to_string(),
+                bytes_per_second: 1024,
+                cgroup_path: "/user.slice/user-1000.slice/app.slice/app-example.scope".to_string(),
+                pids: vec![42, 43],
+            }]
+        );
+    }
+
+    #[test]
+    fn ignores_application_download_rule_in_upload_plan() {
+        let identity = AppIdentity::DesktopId("org.example.App".to_string());
+        let applications = vec![application_snapshot(identity.clone())];
+        let rules = vec![application_rule(
+            "application-download-desktop://org.example.App",
+            identity,
+            Direction::Download,
+            1024,
+        )];
+
+        let plan = CgroupApplicationEnforcer.upload_plan(&applications, &rules);
+
+        assert_eq!(plan.entries, Vec::new());
+        assert_eq!(plan.skipped, Vec::new());
+    }
+
+    #[test]
+    fn plans_upload_side_of_mixed_application_rules() {
+        let identity = AppIdentity::DesktopId("org.example.App".to_string());
+        let applications = vec![application_snapshot(identity.clone())];
+        let rules = vec![
+            application_rule(
+                "application-upload-desktop://org.example.App",
+                identity.clone(),
+                Direction::Upload,
+                1024,
+            ),
+            application_rule(
+                "application-download-desktop://org.example.App",
+                identity.clone(),
+                Direction::Download,
+                2048,
+            ),
+        ];
+
+        let evaluation = CgroupApplicationEnforcer.evaluate(&identity, &rules);
+        let plan = CgroupApplicationEnforcer.upload_plan(&applications, &rules);
+
+        assert_eq!(evaluation.state, RuleState::Degraded);
+        assert_eq!(plan.entries.len(), 1);
+        assert_eq!(plan.entries[0].bytes_per_second, 1024);
+        assert_eq!(plan.skipped, Vec::new());
+    }
+
+    #[test]
+    fn skips_unstable_application_identity_in_upload_plan() {
+        let identity = AppIdentity::ProcessName("example".to_string());
+        let applications = vec![application_snapshot(identity.clone())];
+        let rules = vec![application_rule(
+            "application-upload-proc:example",
+            identity.clone(),
+            Direction::Upload,
+            1024,
+        )];
+
+        let plan = CgroupApplicationEnforcer.upload_plan(&applications, &rules);
+
+        assert_eq!(plan.entries, Vec::new());
+        assert_eq!(
+            plan.skipped,
+            vec![ApplicationUploadPlanSkip {
+                rule_id: "application-upload-proc:example".to_string(),
+                identity,
+                reason: ApplicationUploadPlanSkipReason::UnsupportedIdentity,
+            }]
+        );
+    }
+
+    #[test]
+    fn skips_upload_rule_for_application_that_is_not_running() {
+        let identity = AppIdentity::DesktopId("org.example.App".to_string());
+        let rules = vec![application_rule(
+            "application-upload-desktop://org.example.App",
+            identity.clone(),
+            Direction::Upload,
+            1024,
+        )];
+
+        let plan = CgroupApplicationEnforcer.upload_plan(&[], &rules);
+
+        assert_eq!(plan.entries, Vec::new());
+        assert_eq!(
+            plan.skipped,
+            vec![ApplicationUploadPlanSkip {
+                rule_id: "application-upload-desktop://org.example.App".to_string(),
+                identity,
+                reason: ApplicationUploadPlanSkipReason::ApplicationNotRunning,
+            }]
+        );
+    }
+
+    #[test]
+    fn skips_upload_rule_without_processes_or_cgroup_path() {
+        let identity = AppIdentity::DesktopId("org.example.App".to_string());
+        let mut application = application_snapshot(identity.clone());
+        application.pids.clear();
+        let rule = application_rule(
+            "application-upload-desktop://org.example.App",
+            identity.clone(),
+            Direction::Upload,
+            1024,
+        );
+
+        let plan = CgroupApplicationEnforcer.upload_plan(
+            std::slice::from_ref(&application),
+            std::slice::from_ref(&rule),
+        );
+
+        assert_eq!(
+            plan.skipped[0].reason,
+            ApplicationUploadPlanSkipReason::NoMatchingProcesses
+        );
+
+        application.pids = vec![42];
+        application.cgroup_path.clear();
+        let plan = CgroupApplicationEnforcer.upload_plan(&[application], &[rule]);
+
+        assert_eq!(
+            plan.skipped[0].reason,
+            ApplicationUploadPlanSkipReason::MissingCgroupPath
+        );
+    }
+
+    #[test]
+    fn enrich_describes_planned_upload_rule() {
+        let identity = AppIdentity::DesktopId("org.example.App".to_string());
+        let mut applications = vec![application_snapshot(identity.clone())];
+        applications[0].state = RuleState::Pending;
+        let rules = vec![application_rule(
+            "application-upload-desktop://org.example.App",
+            identity,
+            Direction::Upload,
+            1024,
+        )];
+
+        CgroupApplicationEnforcer.enrich(&mut applications, &rules);
+
+        assert_eq!(applications[0].state, RuleState::Pending);
+        assert!(
+            applications[0]
+                .error_message
+                .as_deref()
+                .is_some_and(|message| message.contains("planned for 2 process(es)")),
+            "expected planned upload details, got: {:?}",
+            applications[0].error_message
+        );
+    }
+
+    #[test]
+    fn enrich_marks_missing_cgroup_upload_plan_as_stale() {
+        let identity = AppIdentity::DesktopId("org.example.App".to_string());
+        let mut applications = vec![application_snapshot(identity.clone())];
+        applications[0].state = RuleState::Pending;
+        applications[0].cgroup_path.clear();
+        let rules = vec![application_rule(
+            "application-upload-desktop://org.example.App",
+            identity,
+            Direction::Upload,
+            1024,
+        )];
+
+        CgroupApplicationEnforcer.enrich(&mut applications, &rules);
+
+        assert_eq!(applications[0].state, RuleState::Stale);
+        assert_eq!(
+            applications[0].error_message,
+            Some(
+                "Application upload rule cannot be planned because no cgroup path is available."
+                    .to_string()
+            )
+        );
+    }
+
+    fn application_rule(
+        id: &str,
+        identity: AppIdentity,
+        direction: Direction,
+        bytes_per_second: u64,
+    ) -> Rule {
+        Rule {
+            id: id.to_string(),
+            target: RuleTarget::Application(identity),
+            direction,
+            limit: LimitMode::Rate {
+                bytes_per_second,
+                burst_bytes: None,
+            },
+            priority: 100,
+            enabled: true,
+        }
+    }
+
+    fn application_snapshot(identity: AppIdentity) -> ApplicationSnapshot {
+        ApplicationSnapshot {
+            identity,
+            display_name: "Example".to_string(),
+            icon_name: Some("example".to_string()),
+            primary_exe_path: "/usr/bin/example".to_string(),
+            uid: 1000,
+            cgroup_path: "/user.slice/user-1000.slice/app.slice/app-example.scope".to_string(),
+            pids: vec![43, 42, 42],
+            upload_bytes_total: 0,
+            download_bytes_total: 0,
+            upload_rate_bps: 0,
+            download_rate_bps: 0,
+            matched_rule_ids: Vec::new(),
+            state: RuleState::Active,
+            error_message: None,
+            processes: Vec::new(),
+        }
     }
 }
