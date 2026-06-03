@@ -6,6 +6,8 @@ use zbus::proxy;
 
 const GLOBAL_UPLOAD_RULE_ID: &str = "global-upload";
 const GLOBAL_DOWNLOAD_RULE_ID: &str = "global-download";
+const DOWNLOAD_IFB: &str = "ifb-netcenter";
+const DOWNLOAD_FILTER_PREF: &str = "49152";
 
 #[derive(Parser)]
 #[command(name = "netcenterctl")]
@@ -78,18 +80,168 @@ fn default_interface() -> Result<String, String> {
         .ok_or_else(|| "could not find an IPv4 default route".to_string())
 }
 
-fn print_command(command: &str, args: &[&str]) {
+fn command_output(command: &str, args: &[&str]) -> Result<String, String> {
     match Command::new(command).args(args).output() {
         Ok(output) if output.status.success() => {
-            print!("{}", String::from_utf8_lossy(&output.stdout));
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
         }
+        Ok(output) => Err(format!(
+            "{command} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+        Err(error) => Err(format!("failed to run {command}: {error}")),
+    }
+}
+
+fn print_probe(label: &str, result: Result<String, String>) {
+    match result {
         Ok(output) => {
-            eprintln!(
-                "{command} failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
+            let detail = output.trim();
+            if detail.is_empty() {
+                println!("OK   {label}");
+            } else {
+                println!("OK   {label}: {detail}");
+            }
         }
-        Err(error) => eprintln!("failed to run {command}: {error}"),
+        Err(error) => println!("WARN {label}: {error}"),
+    }
+}
+
+fn print_output_block(output: &str) {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        println!("     none");
+        return;
+    }
+    for line in trimmed.lines() {
+        println!("     {line}");
+    }
+}
+
+fn has_root_cake_qdisc(output: &str) -> bool {
+    output
+        .lines()
+        .any(|line| line.contains("qdisc cake ") && line.contains(" root "))
+}
+
+fn has_ingress_qdisc(output: &str) -> bool {
+    output.lines().any(|line| line.contains(" ingress "))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IngressFilterState {
+    None,
+    NetCenterRedirect,
+    Other,
+}
+
+fn ingress_filter_state(output: &str) -> IngressFilterState {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return IngressFilterState::None;
+    }
+
+    if trimmed.contains(DOWNLOAD_FILTER_PREF) && trimmed.contains(DOWNLOAD_IFB) {
+        IngressFilterState::NetCenterRedirect
+    } else {
+        IngressFilterState::Other
+    }
+}
+
+async fn print_daemon_status() {
+    match proxy().await {
+        Ok(proxy) => match proxy.get_version().await {
+            Ok(version) => println!("OK   netcenterd: online ({version})"),
+            Err(error) => println!("WARN netcenterd: offline ({error})"),
+        },
+        Err(error) => println!("WARN netcenterd: offline ({error})"),
+    }
+}
+
+async fn run_doctor() {
+    println!("NetCenter doctor");
+    println!();
+
+    println!("Tools");
+    print_probe("tc available", command_output("tc", &["-V"]));
+    print_probe("ip available", command_output("ip", &["-V"]));
+    println!();
+
+    println!("Daemon");
+    print_daemon_status().await;
+    println!();
+
+    println!("Default route");
+    let interface = match default_interface() {
+        Ok(interface) => {
+            println!("OK   default IPv4 interface: {interface}");
+            interface
+        }
+        Err(error) => {
+            println!("FAIL default IPv4 interface: {error}");
+            return;
+        }
+    };
+    println!();
+
+    println!("Upload shaping");
+    match command_output("tc", &["qdisc", "show", "dev", &interface]) {
+        Ok(output) => {
+            if has_root_cake_qdisc(&output) {
+                println!("OK   root CAKE qdisc present on {interface}");
+            } else {
+                println!("INFO root CAKE qdisc not present on {interface}");
+            }
+            print_output_block(&output);
+        }
+        Err(error) => println!("WARN could not inspect root qdisc: {error}"),
+    }
+    println!();
+
+    println!("Download shaping");
+    match command_output("ip", &["link", "show", "dev", DOWNLOAD_IFB]) {
+        Ok(output) => {
+            println!("OK   {DOWNLOAD_IFB} exists");
+            print_output_block(&output);
+        }
+        Err(error) => println!("INFO {DOWNLOAD_IFB} not present: {error}"),
+    }
+    match command_output("tc", &["qdisc", "show", "dev", &interface]) {
+        Ok(output) => {
+            if has_ingress_qdisc(&output) {
+                println!("OK   ingress qdisc present on {interface}");
+            } else {
+                println!("INFO ingress qdisc not present on {interface}");
+            }
+        }
+        Err(error) => println!("WARN could not inspect ingress qdisc: {error}"),
+    }
+    match command_output(
+        "tc",
+        &["filter", "show", "dev", &interface, "parent", "ffff:"],
+    ) {
+        Ok(output) => {
+            match ingress_filter_state(&output) {
+                IngressFilterState::None => println!("INFO ingress filters: none"),
+                IngressFilterState::NetCenterRedirect => {
+                    println!("OK   NetCenter IFB redirect filter present")
+                }
+                IngressFilterState::Other => println!("WARN unmanaged ingress filters present"),
+            }
+            print_output_block(&output);
+        }
+        Err(error) => println!("WARN could not inspect ingress filters: {error}"),
+    }
+    match command_output("tc", &["qdisc", "show", "dev", DOWNLOAD_IFB]) {
+        Ok(output) => {
+            if has_root_cake_qdisc(&output) {
+                println!("OK   root CAKE qdisc present on {DOWNLOAD_IFB}");
+            } else {
+                println!("INFO root CAKE qdisc not present on {DOWNLOAD_IFB}");
+            }
+            print_output_block(&output);
+        }
+        Err(error) => println!("INFO could not inspect {DOWNLOAD_IFB} qdisc: {error}"),
     }
 }
 
@@ -208,21 +360,47 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Commands::Doctor => {
-            let interface = default_interface()?;
-            println!("Default interface: {interface}");
-            println!("\nRoot qdisc on default interface:");
-            print_command("tc", &["qdisc", "show", "dev", &interface]);
-            println!("\nNetCenter IFB device:");
-            print_command("ip", &["link", "show", "dev", "ifb-netcenter"]);
-            println!("\nSystem bus service:");
-            match proxy().await {
-                Ok(proxy) => match proxy.get_version().await {
-                    Ok(version) => println!("netcenterd: online ({version})"),
-                    Err(error) => println!("netcenterd: offline ({error})"),
-                },
-                Err(error) => println!("netcenterd: offline ({error})"),
-            }
+            run_doctor().await;
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_root_cake_qdisc() {
+        assert!(has_root_cake_qdisc(
+            "qdisc cake 8001: root refcnt 2 bandwidth 25Mbit"
+        ));
+        assert!(!has_root_cake_qdisc(
+            "qdisc fq_codel 0: root refcnt 2 limit 10240p"
+        ));
+    }
+
+    #[test]
+    fn detects_ingress_qdisc() {
+        assert!(has_ingress_qdisc(
+            "qdisc ingress ffff: parent ffff:fff1 ----------------"
+        ));
+        assert!(!has_ingress_qdisc("qdisc cake 8001: root refcnt 2"));
+    }
+
+    #[test]
+    fn classifies_ingress_filters() {
+        assert_eq!(ingress_filter_state(""), IngressFilterState::None);
+        assert_eq!(
+            ingress_filter_state(
+                "filter protocol all pref 49152 u32 chain 0\n\
+                 \taction order 1: mirred (Egress Redirect to device ifb-netcenter)"
+            ),
+            IngressFilterState::NetCenterRedirect
+        );
+        assert_eq!(
+            ingress_filter_state("filter protocol ip pref 1 bpf chain 0"),
+            IngressFilterState::Other
+        );
+    }
 }

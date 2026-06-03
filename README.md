@@ -14,6 +14,8 @@ The current vertical prototype supports one real operation:
   using an IFB redirect and a CAKE qdisc
 - list applications with active network sockets through read-only `/proc`
   telemetry and desktop-entry matching
+- inspect daemon, default route, `tc`, `ip`, qdisc, ingress, and IFB state with
+  `netcenterctl doctor`
 
 The daemon rejects unsupported rules. Per-application limits, live application
 traffic rates, eBPF map pinning, and TCX attachment are planned but not
