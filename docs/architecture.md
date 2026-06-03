@@ -37,7 +37,6 @@ is not loaded by the production daemon and does not enforce limits.
 
 ## Not Implemented Yet
 
-- live application telemetry
 - per-application upload shaping
 - per-application download control
 - TCX attachment
@@ -46,3 +45,18 @@ is not loaded by the production daemon and does not enforce limits.
 
 These features must be added incrementally and accompanied by reproducible
 tests before the UI presents them as active.
+
+## Application Enforcement Preparation
+
+Application rules are persisted and surfaced in application telemetry, but the
+daemon does not install per-application kernel rules yet. The current
+`CgroupApplicationEnforcer` only classifies whether a rule target is a plausible
+future cgroup-enforcement candidate:
+
+- `DesktopId`, `SystemdScope`, and `CgroupPath` rules are reported as `Pending`.
+- `ExePath` and `ProcessName` fallback rules are reported as `Unsupported`.
+
+This avoids presenting weak process-name matches as enforceable. Future upload
+enforcement should promote only successfully installed kernel rules to `Active`;
+failed tc/BPF setup should become `Failed`, and best-effort behavior should use
+`Degraded`.

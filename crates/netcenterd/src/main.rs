@@ -5,7 +5,7 @@ mod state;
 mod telemetry;
 mod traffic_control;
 
-use crate::application_enforcement::NoopApplicationEnforcer;
+use crate::application_enforcement::CgroupApplicationEnforcer;
 use crate::daemon::NetCenterManager;
 use crate::state::{DaemonState, state_path};
 use crate::telemetry::ApplicationTrafficSampler;
@@ -32,7 +32,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let manager = NetCenterManager {
         state,
-        application_enforcer: NoopApplicationEnforcer,
+        application_enforcer: CgroupApplicationEnforcer,
         telemetry: std::sync::Mutex::new(ApplicationTrafficSampler::default()),
         traffic_control,
     };
