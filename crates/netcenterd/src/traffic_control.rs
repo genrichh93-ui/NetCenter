@@ -579,8 +579,34 @@ fn normalized_cgroup_path(path: &str) -> Result<String, String> {
     if normalized.is_empty() {
         Err("application cgroup path is empty".to_string())
     } else {
-        Ok(normalized.to_string())
+        unescape_cgroup_path(normalized)
     }
+}
+
+fn unescape_cgroup_path(path: &str) -> Result<String, String> {
+    let bytes = path.as_bytes();
+    let mut unescaped = String::with_capacity(path.len());
+    let mut index = 0;
+
+    while index < bytes.len() {
+        if bytes[index] == b'\\' && bytes.get(index + 1) == Some(&b'x') {
+            let Some(hex) = path.get(index + 2..index + 4) else {
+                return Err(format!("invalid cgroup escape in {path}"));
+            };
+            let value = u8::from_str_radix(hex, 16)
+                .map_err(|_| format!("invalid cgroup escape \\x{hex} in {path}"))?;
+            unescaped.push(value as char);
+            index += 4;
+        } else {
+            let Some(character) = path[index..].chars().next() else {
+                break;
+            };
+            unescaped.push(character);
+            index += character.len_utf8();
+        }
+    }
+
+    Ok(unescaped)
 }
 
 fn cgroup_level(path: &str) -> Result<usize, String> {
@@ -851,6 +877,20 @@ mod tests {
             "user.slice/user-1000.slice/app.slice/app-example.scope"
         );
         assert_eq!(cgroup_level(&normalized).unwrap(), 4);
+    }
+
+    #[test]
+    fn unescapes_systemd_cgroup_path_segments() {
+        let normalized = normalized_cgroup_path(
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/app-google\\x2dchrome@abc.service",
+        )
+        .unwrap();
+
+        assert_eq!(
+            normalized,
+            "user.slice/user-1000.slice/user@1000.service/app.slice/app-google-chrome@abc.service"
+        );
+        assert_eq!(cgroup_level(&normalized).unwrap(), 5);
     }
 
     #[test]
