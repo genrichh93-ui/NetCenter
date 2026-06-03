@@ -391,9 +391,17 @@ impl TrafficControl {
             "default",
             "1",
         ])?;
+        let _ = self.run_tc(&[
+            "class",
+            "del",
+            "dev",
+            interface,
+            "classid",
+            APP_UPLOAD_DEFAULT_CLASS,
+        ]);
         self.run_tc(&[
             "class",
-            "replace",
+            "add",
             "dev",
             interface,
             "parent",
@@ -406,6 +414,16 @@ impl TrafficControl {
             "ceil",
             APP_UPLOAD_UNLIMITED_BITS_PER_SECOND,
         ])?;
+        let _ = self.run_tc(&[
+            "filter",
+            "del",
+            "dev",
+            interface,
+            "parent",
+            APP_UPLOAD_QDISC_HANDLE,
+            "pref",
+            APP_UPLOAD_FILTER_PREF,
+        ]);
 
         for (index, entry) in entries.iter().enumerate() {
             let bits_per_second = entry
@@ -414,9 +432,10 @@ impl TrafficControl {
                 .ok_or_else(|| "application upload limit is too large".to_string())?;
             let mark = application_upload_mark(index)?;
             let classid = application_upload_classid(index)?;
+            let _ = self.run_tc(&["class", "del", "dev", interface, "classid", &classid]);
             self.run_tc(&[
                 "class",
-                "replace",
+                "add",
                 "dev",
                 interface,
                 "parent",
@@ -431,7 +450,7 @@ impl TrafficControl {
             ])?;
             self.run_tc(&[
                 "filter",
-                "replace",
+                "add",
                 "dev",
                 interface,
                 "parent",
@@ -793,11 +812,15 @@ mod tests {
         assert!(tc_log.contains(&format!(
             "qdisc replace dev {interface} root handle {APP_UPLOAD_QDISC_HANDLE} htb default 1"
         )));
+        assert!(tc_log.contains(&format!("class del dev {interface} classid 4e43:100")));
         assert!(tc_log.contains(&format!(
-            "class replace dev {interface} parent {APP_UPLOAD_QDISC_HANDLE} classid 4e43:100 htb rate 8192bit ceil 8192bit"
+            "class add dev {interface} parent {APP_UPLOAD_QDISC_HANDLE} classid 4e43:100 htb rate 8192bit ceil 8192bit"
         )));
         assert!(tc_log.contains(&format!(
-            "filter replace dev {interface} parent {APP_UPLOAD_QDISC_HANDLE} protocol all pref {APP_UPLOAD_FILTER_PREF} handle 0x4e430001 fw classid 4e43:100"
+            "filter del dev {interface} parent {APP_UPLOAD_QDISC_HANDLE} pref {APP_UPLOAD_FILTER_PREF}"
+        )));
+        assert!(tc_log.contains(&format!(
+            "filter add dev {interface} parent {APP_UPLOAD_QDISC_HANDLE} protocol all pref {APP_UPLOAD_FILTER_PREF} handle 0x4e430001 fw classid 4e43:100"
         )));
 
         fs::remove_dir_all(temp_dir).unwrap();
