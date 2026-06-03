@@ -83,7 +83,7 @@ pub(crate) fn build_ui(app: &adw::Application) {
         .build();
     global_row.add_suffix(&rule_summary);
     let detail_button = gtk::MenuButton::builder()
-        .icon_name("pan-down-symbolic")
+        .icon_name("emblem-system-symbolic")
         .tooltip_text("Edit global traffic rule")
         .valign(gtk::Align::Center)
         .build();

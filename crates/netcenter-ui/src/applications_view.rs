@@ -290,13 +290,11 @@ pub(crate) fn update_application_rows(rows: &[ApplicationRow], update: Applicati
             widgets.identity.replace(Some(application.identity.clone()));
         }
         widgets.row.set_title(&application.display_name);
-        widgets
-            .row
-            .set_subtitle(&format_application_subtitle(application));
-        widgets.summary.set_text(&format_traffic_rates(
+        widgets.row.set_subtitle(&format_traffic_rates(
             application.download_rate_bps,
             application.upload_rate_bps,
         ));
+        widgets.summary.set_text("");
         update_rule_controls(widgets, application, update.rules);
         update_process_rows(&widgets.process_list, &application.processes);
         widgets
@@ -443,17 +441,6 @@ fn format_process_subtitle(process: &ProcessSnapshot) -> String {
         "{exe_path} • {parent} • {}",
         format_traffic_rates(process.download_rate_bps, process.upload_rate_bps)
     )
-}
-
-fn format_application_subtitle(application: &ApplicationSnapshot) -> String {
-    if application.primary_exe_path.is_empty() {
-        format!("uid {} • active sockets detected", application.uid)
-    } else {
-        format!(
-            "{} • uid {} • active sockets detected",
-            application.primary_exe_path, application.uid
-        )
-    }
 }
 
 #[cfg(test)]
