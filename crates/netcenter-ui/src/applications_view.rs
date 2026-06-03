@@ -205,6 +205,46 @@ fn update_rule_controls(
     }
 }
 
+fn format_application_subtitle(application: &ApplicationSnapshot) -> String {
+    let traffic = format_traffic_rates(application.download_rate_bps, application.upload_rate_bps);
+    if application.matched_rule_ids.is_empty() {
+        traffic
+    } else {
+        format!("Rule saved, enforcement pending • {traffic}")
+    }
+}
+
+fn format_application_rule_summary(
+    identity: &AppIdentity,
+    rules: &[Rule],
+    download_unit: u32,
+    upload_unit: u32,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(limit) = application_rule_limit(identity, Direction::Download, rules) {
+        parts.push(format!(
+            "↓ {} {}",
+            editable_bandwidth(limit, download_unit),
+            bandwidth_unit_label(download_unit)
+        ));
+    }
+    if let Some(limit) = application_rule_limit(identity, Direction::Upload, rules) {
+        parts.push(format!(
+            "↑ {} {}",
+            editable_bandwidth(limit, upload_unit),
+            bandwidth_unit_label(upload_unit)
+        ));
+    }
+    parts.join("   ")
+}
+
+fn bandwidth_unit_label(selected: u32) -> &'static str {
+    BANDWIDTH_UNITS
+        .get(selected as usize)
+        .copied()
+        .unwrap_or(BANDWIDTH_UNITS[0])
+}
+
 fn application_rule_limit(
     identity: &AppIdentity,
     direction: Direction,
@@ -290,11 +330,15 @@ pub(crate) fn update_application_rows(rows: &[ApplicationRow], update: Applicati
             widgets.identity.replace(Some(application.identity.clone()));
         }
         widgets.row.set_title(&application.display_name);
-        widgets.row.set_subtitle(&format_traffic_rates(
-            application.download_rate_bps,
-            application.upload_rate_bps,
+        widgets
+            .row
+            .set_subtitle(&format_application_subtitle(application));
+        widgets.summary.set_text(&format_application_rule_summary(
+            &application.identity,
+            update.rules,
+            widgets.download_dropdown.selected(),
+            widgets.upload_dropdown.selected(),
         ));
-        widgets.summary.set_text("");
         update_rule_controls(widgets, application, update.rules);
         update_process_rows(&widgets.process_list, &application.processes);
         widgets
@@ -526,6 +570,53 @@ mod tests {
             application_rule_limit(&identity, Direction::Upload, &rules),
             None
         );
+    }
+
+    #[test]
+    fn formats_application_rule_summary_without_unlimited_entries() {
+        let identity = AppIdentity::ProcessName("example".to_string());
+        let rules = vec![Rule {
+            id: "application-upload-proc:example".to_string(),
+            target: RuleTarget::Application(identity.clone()),
+            direction: Direction::Upload,
+            limit: LimitMode::Rate {
+                bytes_per_second: 125_000,
+                burst_bytes: None,
+            },
+            priority: 100,
+            enabled: true,
+        }];
+
+        let summary = format_application_rule_summary(&identity, &rules, 3, 3);
+
+        assert_eq!(summary, "↑ 1 Mbit/s");
+        assert!(!summary.contains("Unlimited"));
+        assert!(!summary.contains('↓'));
+    }
+
+    #[test]
+    fn formats_application_subtitle_with_pending_rule_hint() {
+        let mut application = application_snapshot(1000, "/user.slice/user-1000.slice/app.slice");
+        application.matched_rule_ids = vec!["application-upload-proc:example".to_string()];
+        application.download_rate_bps = 42;
+        application.upload_rate_bps = 84;
+
+        let subtitle = format_application_subtitle(&application);
+
+        assert!(subtitle.starts_with("Rule saved, enforcement pending • "));
+        assert!(subtitle.contains('↓'));
+        assert!(subtitle.contains('↑'));
+    }
+
+    #[test]
+    fn formats_application_subtitle_without_hint_when_no_rule_is_saved() {
+        let application = application_snapshot(1000, "/user.slice/user-1000.slice/app.slice");
+
+        let subtitle = format_application_subtitle(&application);
+
+        assert!(!subtitle.contains("Rule saved"));
+        assert!(subtitle.contains('↓'));
+        assert!(subtitle.contains('↑'));
     }
 
     fn application_snapshot(uid: u32, cgroup_path: &str) -> ApplicationSnapshot {
