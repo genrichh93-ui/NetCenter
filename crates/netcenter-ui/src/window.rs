@@ -6,7 +6,7 @@ use crate::global_rules_view::{
     BANDWIDTH_UNITS, editable_bandwidth, format_rule_summary, limit_from_controls,
 };
 use adw::prelude::*;
-use netcenter_core::{DiagnosticState, ServiceDiagnostics};
+use netcenter_core::ServiceDiagnostics;
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -383,12 +383,14 @@ pub(crate) fn build_ui(app: &adw::Application) {
                     Ok(snapshot) => {
                         service_row.set_subtitle(&format!("Online, version {}", snapshot.version));
                         interface_row.set_subtitle(&snapshot.interface);
-                        shaping_status_row.set_subtitle(&format_diagnostics_summary(
-                            snapshot.diagnostics.as_ref(),
-                            &snapshot.interface,
-                            snapshot.download_limit.is_some(),
-                            snapshot.upload_limit.is_some(),
-                        ));
+                        shaping_status_row.set_subtitle(
+                            &ServiceDiagnostics::traffic_shaping_summary(
+                                snapshot.diagnostics.as_ref(),
+                                &snapshot.interface,
+                                snapshot.download_limit.is_some(),
+                                snapshot.upload_limit.is_some(),
+                            ),
+                        );
                         global_row.set_sensitive(true);
                         global_row.set_subtitle("Download and upload limits");
                         if let Some(limit) = snapshot.upload_limit {
@@ -461,139 +463,4 @@ pub(crate) fn build_ui(app: &adw::Application) {
     });
 
     window.present();
-}
-
-fn format_diagnostics_summary(
-    diagnostics: Option<&ServiceDiagnostics>,
-    fallback_interface: &str,
-    download_rule_enabled: bool,
-    upload_rule_enabled: bool,
-) -> String {
-    let mut parts = Vec::new();
-
-    let interface = diagnostics
-        .and_then(|diagnostics| diagnostics.default_interface.as_deref())
-        .unwrap_or(fallback_interface);
-    if interface.is_empty() {
-        parts.push("No default interface".to_string());
-    } else {
-        parts.push(interface.to_string());
-    }
-
-    if upload_rule_enabled {
-        let label = diagnostics
-            .map(|diagnostics| diagnostic_activity_label(&diagnostics.root_cake_qdisc))
-            .unwrap_or("unknown");
-        parts.push(format!("Upload {label}"));
-    } else {
-        parts.push("Upload idle".to_string());
-    }
-
-    if download_rule_enabled {
-        let label = diagnostics
-            .map(download_diagnostic_label)
-            .unwrap_or("unknown");
-        parts.push(format!("Download {label}"));
-    } else {
-        parts.push("Download idle".to_string());
-    }
-
-    parts.join(" • ")
-}
-
-fn diagnostic_activity_label(state: &DiagnosticState) -> &'static str {
-    match state {
-        DiagnosticState::Ok => "active",
-        DiagnosticState::Missing => "inactive",
-        DiagnosticState::Warning(_) => "warning",
-        DiagnosticState::Error(_) => "error",
-    }
-}
-
-fn download_diagnostic_label(diagnostics: &ServiceDiagnostics) -> &'static str {
-    if matches!(
-        diagnostics.ifb_device,
-        DiagnosticState::Warning(_) | DiagnosticState::Error(_)
-    ) || matches!(
-        diagnostics.ingress_qdisc,
-        DiagnosticState::Warning(_) | DiagnosticState::Error(_)
-    ) || matches!(
-        diagnostics.netcenter_redirect_filter,
-        DiagnosticState::Warning(_) | DiagnosticState::Error(_)
-    ) || matches!(
-        diagnostics.ifb_cake_qdisc,
-        DiagnosticState::Warning(_) | DiagnosticState::Error(_)
-    ) {
-        return "warning";
-    }
-
-    if matches!(diagnostics.ifb_device, DiagnosticState::Ok)
-        && matches!(diagnostics.ingress_qdisc, DiagnosticState::Ok)
-        && matches!(diagnostics.netcenter_redirect_filter, DiagnosticState::Ok)
-        && matches!(diagnostics.ifb_cake_qdisc, DiagnosticState::Ok)
-    {
-        "active"
-    } else {
-        "inactive"
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn diagnostics(state: DiagnosticState) -> ServiceDiagnostics {
-        ServiceDiagnostics {
-            default_interface: Some("wlan0".to_string()),
-            root_cake_qdisc: state.clone(),
-            ifb_device: state.clone(),
-            ingress_qdisc: state.clone(),
-            netcenter_redirect_filter: state.clone(),
-            ifb_cake_qdisc: state,
-        }
-    }
-
-    #[test]
-    fn summarizes_active_upload_and_download_diagnostics() {
-        assert_eq!(
-            format_diagnostics_summary(Some(&diagnostics(DiagnosticState::Ok)), "eth0", true, true),
-            "wlan0 • Upload active • Download active"
-        );
-    }
-
-    #[test]
-    fn summarizes_idle_rules_without_reporting_missing_qdiscs_as_errors() {
-        assert_eq!(
-            format_diagnostics_summary(
-                Some(&diagnostics(DiagnosticState::Missing)),
-                "eth0",
-                false,
-                false
-            ),
-            "wlan0 • Upload idle • Download idle"
-        );
-    }
-
-    #[test]
-    fn summarizes_without_diagnostics_using_known_interface() {
-        assert_eq!(
-            format_diagnostics_summary(None, "wlan0", true, true),
-            "wlan0 • Upload unknown • Download unknown"
-        );
-    }
-
-    #[test]
-    fn summarizes_download_warning_when_rule_is_enabled() {
-        assert_eq!(
-            format_diagnostics_summary(
-                Some(&diagnostics(DiagnosticState::Warning(
-                    "unmanaged ingress filters present".to_string()
-                ))),
-                "eth0",
-                true,
-                true
-            ),
-            "wlan0 • Upload warning • Download warning"
-        );
-    }
 }

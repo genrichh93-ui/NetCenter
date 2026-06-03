@@ -1,5 +1,7 @@
 use clap::{Parser, Subcommand};
-use netcenter_core::{ApplicationSnapshot, Direction, LimitMode, Rule, RuleTarget};
+use netcenter_core::{
+    ApplicationSnapshot, DiagnosticState, Direction, LimitMode, Rule, RuleTarget,
+};
 use std::fs;
 use std::process::Command;
 use zbus::proxy;
@@ -118,33 +120,44 @@ fn print_output_block(output: &str) {
     }
 }
 
-fn has_root_cake_qdisc(output: &str) -> bool {
-    output
+fn root_cake_qdisc_state(output: &str) -> DiagnosticState {
+    if output
         .lines()
         .any(|line| line.contains("qdisc cake ") && line.contains(" root "))
+    {
+        DiagnosticState::Ok
+    } else {
+        DiagnosticState::Missing
+    }
 }
 
-fn has_ingress_qdisc(output: &str) -> bool {
-    output.lines().any(|line| line.contains(" ingress "))
+fn ingress_qdisc_state(output: &str) -> DiagnosticState {
+    if output.lines().any(|line| line.contains(" ingress ")) {
+        DiagnosticState::Ok
+    } else {
+        DiagnosticState::Missing
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum IngressFilterState {
-    None,
-    NetCenterRedirect,
-    Other,
-}
-
-fn ingress_filter_state(output: &str) -> IngressFilterState {
+fn ingress_filter_state(output: &str) -> DiagnosticState {
     let trimmed = output.trim();
     if trimmed.is_empty() {
-        return IngressFilterState::None;
+        return DiagnosticState::Missing;
     }
 
     if trimmed.contains(DOWNLOAD_FILTER_PREF) && trimmed.contains(DOWNLOAD_IFB) {
-        IngressFilterState::NetCenterRedirect
+        DiagnosticState::Ok
     } else {
-        IngressFilterState::Other
+        DiagnosticState::Warning("unmanaged ingress filters present".to_string())
+    }
+}
+
+fn print_diagnostic_state(ok_label: &str, missing_label: &str, state: &DiagnosticState) {
+    match state {
+        DiagnosticState::Ok => println!("OK   {ok_label}"),
+        DiagnosticState::Missing => println!("INFO {missing_label}"),
+        DiagnosticState::Warning(message) => println!("WARN {message}"),
+        DiagnosticState::Error(message) => println!("WARN {message}"),
     }
 }
 
@@ -187,11 +200,11 @@ async fn run_doctor() {
     println!("Upload shaping");
     match command_output("tc", &["qdisc", "show", "dev", &interface]) {
         Ok(output) => {
-            if has_root_cake_qdisc(&output) {
-                println!("OK   root CAKE qdisc present on {interface}");
-            } else {
-                println!("INFO root CAKE qdisc not present on {interface}");
-            }
+            print_diagnostic_state(
+                &format!("root CAKE qdisc present on {interface}"),
+                &format!("root CAKE qdisc not present on {interface}"),
+                &root_cake_qdisc_state(&output),
+            );
             print_output_block(&output);
         }
         Err(error) => println!("WARN could not inspect root qdisc: {error}"),
@@ -208,11 +221,11 @@ async fn run_doctor() {
     }
     match command_output("tc", &["qdisc", "show", "dev", &interface]) {
         Ok(output) => {
-            if has_ingress_qdisc(&output) {
-                println!("OK   ingress qdisc present on {interface}");
-            } else {
-                println!("INFO ingress qdisc not present on {interface}");
-            }
+            print_diagnostic_state(
+                &format!("ingress qdisc present on {interface}"),
+                &format!("ingress qdisc not present on {interface}"),
+                &ingress_qdisc_state(&output),
+            );
         }
         Err(error) => println!("WARN could not inspect ingress qdisc: {error}"),
     }
@@ -221,24 +234,22 @@ async fn run_doctor() {
         &["filter", "show", "dev", &interface, "parent", "ffff:"],
     ) {
         Ok(output) => {
-            match ingress_filter_state(&output) {
-                IngressFilterState::None => println!("INFO ingress filters: none"),
-                IngressFilterState::NetCenterRedirect => {
-                    println!("OK   NetCenter IFB redirect filter present")
-                }
-                IngressFilterState::Other => println!("WARN unmanaged ingress filters present"),
-            }
+            print_diagnostic_state(
+                "NetCenter IFB redirect filter present",
+                "ingress filters: none",
+                &ingress_filter_state(&output),
+            );
             print_output_block(&output);
         }
         Err(error) => println!("WARN could not inspect ingress filters: {error}"),
     }
     match command_output("tc", &["qdisc", "show", "dev", DOWNLOAD_IFB]) {
         Ok(output) => {
-            if has_root_cake_qdisc(&output) {
-                println!("OK   root CAKE qdisc present on {DOWNLOAD_IFB}");
-            } else {
-                println!("INFO root CAKE qdisc not present on {DOWNLOAD_IFB}");
-            }
+            print_diagnostic_state(
+                &format!("root CAKE qdisc present on {DOWNLOAD_IFB}"),
+                &format!("root CAKE qdisc not present on {DOWNLOAD_IFB}"),
+                &root_cake_qdisc_state(&output),
+            );
             print_output_block(&output);
         }
         Err(error) => println!("INFO could not inspect {DOWNLOAD_IFB} qdisc: {error}"),
@@ -372,35 +383,41 @@ mod tests {
 
     #[test]
     fn detects_root_cake_qdisc() {
-        assert!(has_root_cake_qdisc(
-            "qdisc cake 8001: root refcnt 2 bandwidth 25Mbit"
-        ));
-        assert!(!has_root_cake_qdisc(
-            "qdisc fq_codel 0: root refcnt 2 limit 10240p"
-        ));
+        assert_eq!(
+            root_cake_qdisc_state("qdisc cake 8001: root refcnt 2 bandwidth 25Mbit"),
+            DiagnosticState::Ok
+        );
+        assert_eq!(
+            root_cake_qdisc_state("qdisc fq_codel 0: root refcnt 2 limit 10240p"),
+            DiagnosticState::Missing
+        );
     }
 
     #[test]
     fn detects_ingress_qdisc() {
-        assert!(has_ingress_qdisc(
-            "qdisc ingress ffff: parent ffff:fff1 ----------------"
-        ));
-        assert!(!has_ingress_qdisc("qdisc cake 8001: root refcnt 2"));
+        assert_eq!(
+            ingress_qdisc_state("qdisc ingress ffff: parent ffff:fff1 ----------------"),
+            DiagnosticState::Ok
+        );
+        assert_eq!(
+            ingress_qdisc_state("qdisc cake 8001: root refcnt 2"),
+            DiagnosticState::Missing
+        );
     }
 
     #[test]
     fn classifies_ingress_filters() {
-        assert_eq!(ingress_filter_state(""), IngressFilterState::None);
+        assert_eq!(ingress_filter_state(""), DiagnosticState::Missing);
         assert_eq!(
             ingress_filter_state(
                 "filter protocol all pref 49152 u32 chain 0\n\
                  \taction order 1: mirred (Egress Redirect to device ifb-netcenter)"
             ),
-            IngressFilterState::NetCenterRedirect
+            DiagnosticState::Ok
         );
         assert_eq!(
             ingress_filter_state("filter protocol ip pref 1 bpf chain 0"),
-            IngressFilterState::Other
+            DiagnosticState::Warning("unmanaged ingress filters present".to_string())
         );
     }
 }

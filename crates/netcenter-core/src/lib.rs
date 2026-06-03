@@ -106,6 +106,85 @@ pub enum DiagnosticState {
     Error(String),
 }
 
+impl DiagnosticState {
+    pub fn activity_label(&self) -> &'static str {
+        match self {
+            DiagnosticState::Ok => "active",
+            DiagnosticState::Missing => "inactive",
+            DiagnosticState::Warning(_) => "warning",
+            DiagnosticState::Error(_) => "error",
+        }
+    }
+}
+
+impl ServiceDiagnostics {
+    pub fn traffic_shaping_summary(
+        diagnostics: Option<&Self>,
+        fallback_interface: &str,
+        download_rule_enabled: bool,
+        upload_rule_enabled: bool,
+    ) -> String {
+        let mut parts = Vec::new();
+
+        let interface = diagnostics
+            .and_then(|diagnostics| diagnostics.default_interface.as_deref())
+            .unwrap_or(fallback_interface);
+        if interface.is_empty() {
+            parts.push("No default interface".to_string());
+        } else {
+            parts.push(interface.to_string());
+        }
+
+        if upload_rule_enabled {
+            let label = diagnostics
+                .map(|diagnostics| diagnostics.root_cake_qdisc.activity_label())
+                .unwrap_or("unknown");
+            parts.push(format!("Upload {label}"));
+        } else {
+            parts.push("Upload idle".to_string());
+        }
+
+        if download_rule_enabled {
+            let label = diagnostics
+                .map(Self::download_activity_label)
+                .unwrap_or("unknown");
+            parts.push(format!("Download {label}"));
+        } else {
+            parts.push("Download idle".to_string());
+        }
+
+        parts.join(" • ")
+    }
+
+    pub fn download_activity_label(&self) -> &'static str {
+        if matches!(
+            self.ifb_device,
+            DiagnosticState::Warning(_) | DiagnosticState::Error(_)
+        ) || matches!(
+            self.ingress_qdisc,
+            DiagnosticState::Warning(_) | DiagnosticState::Error(_)
+        ) || matches!(
+            self.netcenter_redirect_filter,
+            DiagnosticState::Warning(_) | DiagnosticState::Error(_)
+        ) || matches!(
+            self.ifb_cake_qdisc,
+            DiagnosticState::Warning(_) | DiagnosticState::Error(_)
+        ) {
+            return "warning";
+        }
+
+        if matches!(self.ifb_device, DiagnosticState::Ok)
+            && matches!(self.ingress_qdisc, DiagnosticState::Ok)
+            && matches!(self.netcenter_redirect_filter, DiagnosticState::Ok)
+            && matches!(self.ifb_cake_qdisc, DiagnosticState::Ok)
+        {
+            "active"
+        } else {
+            "inactive"
+        }
+    }
+}
+
 /// Complete configuration for a limit rule.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Rule {
@@ -267,5 +346,65 @@ mod tests {
         .unwrap();
         assert_eq!(snapshot.upload_rate_bps, 0);
         assert_eq!(snapshot.download_rate_bps, 0);
+    }
+
+    fn diagnostics(state: DiagnosticState) -> ServiceDiagnostics {
+        ServiceDiagnostics {
+            default_interface: Some("wlan0".to_string()),
+            root_cake_qdisc: state.clone(),
+            ifb_device: state.clone(),
+            ingress_qdisc: state.clone(),
+            netcenter_redirect_filter: state.clone(),
+            ifb_cake_qdisc: state,
+        }
+    }
+
+    #[test]
+    fn summarizes_active_upload_and_download_diagnostics() {
+        assert_eq!(
+            ServiceDiagnostics::traffic_shaping_summary(
+                Some(&diagnostics(DiagnosticState::Ok)),
+                "eth0",
+                true,
+                true
+            ),
+            "wlan0 • Upload active • Download active"
+        );
+    }
+
+    #[test]
+    fn summarizes_idle_rules_without_reporting_missing_qdiscs_as_errors() {
+        assert_eq!(
+            ServiceDiagnostics::traffic_shaping_summary(
+                Some(&diagnostics(DiagnosticState::Missing)),
+                "eth0",
+                false,
+                false
+            ),
+            "wlan0 • Upload idle • Download idle"
+        );
+    }
+
+    #[test]
+    fn summarizes_without_diagnostics_using_known_interface() {
+        assert_eq!(
+            ServiceDiagnostics::traffic_shaping_summary(None, "wlan0", true, true),
+            "wlan0 • Upload unknown • Download unknown"
+        );
+    }
+
+    #[test]
+    fn summarizes_download_warning_when_rule_is_enabled() {
+        assert_eq!(
+            ServiceDiagnostics::traffic_shaping_summary(
+                Some(&diagnostics(DiagnosticState::Warning(
+                    "unmanaged ingress filters present".to_string()
+                ))),
+                "eth0",
+                true,
+                true
+            ),
+            "wlan0 • Upload warning • Download warning"
+        );
     }
 }
