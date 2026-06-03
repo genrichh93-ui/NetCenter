@@ -6,6 +6,7 @@ use crate::global_rules_view::{
     BANDWIDTH_UNITS, editable_bandwidth, format_rule_summary, limit_from_controls,
 };
 use adw::prelude::*;
+use netcenter_core::{DiagnosticState, ServiceDiagnostics};
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -60,6 +61,13 @@ pub(crate) fn build_ui(app: &adw::Application) {
         .icon_name("network-wireless-symbolic")
         .build();
     overview.add(&interface_row);
+
+    let shaping_status_row = adw::ActionRow::builder()
+        .title("Traffic shaping")
+        .subtitle("Waiting for diagnostics...")
+        .icon_name("emblem-ok-symbolic")
+        .build();
+    overview.add(&shaping_status_row);
 
     let rules_group = adw::PreferencesGroup::builder()
         .title("Rules")
@@ -371,59 +379,67 @@ pub(crate) fn build_ui(app: &adw::Application) {
     glib::timeout_add_local(Duration::from_millis(200), move || {
         while let Ok(message) = receiver.try_recv() {
             match message {
-                crate::dbus::UiMessage::Snapshot(Ok(snapshot)) => {
-                    service_row.set_subtitle(&format!("Online, version {}", snapshot.version));
-                    interface_row.set_subtitle(&snapshot.interface);
-                    global_row.set_sensitive(true);
-                    global_row.set_subtitle("Download and upload limits");
-                    if let Some(limit) = snapshot.upload_limit {
-                        let value = editable_bandwidth(limit, upload_dropdown.selected());
-                        upload_entry.set_text(&value);
+                crate::dbus::UiMessage::Snapshot(snapshot) => match *snapshot {
+                    Ok(snapshot) => {
+                        service_row.set_subtitle(&format!("Online, version {}", snapshot.version));
+                        interface_row.set_subtitle(&snapshot.interface);
+                        shaping_status_row.set_subtitle(&format_diagnostics_summary(
+                            snapshot.diagnostics.as_ref(),
+                            snapshot.download_limit.is_some(),
+                            snapshot.upload_limit.is_some(),
+                        ));
+                        global_row.set_sensitive(true);
+                        global_row.set_subtitle("Download and upload limits");
+                        if let Some(limit) = snapshot.upload_limit {
+                            let value = editable_bandwidth(limit, upload_dropdown.selected());
+                            upload_entry.set_text(&value);
+                        }
+                        if let Some(limit) = snapshot.download_limit {
+                            let value = editable_bandwidth(limit, download_dropdown.selected());
+                            download_entry.set_text(&value);
+                        }
+                        updating_enabled.set(true);
+                        global_enabled.set_active(
+                            snapshot.download_limit.is_some() || snapshot.upload_limit.is_some(),
+                        );
+                        updating_enabled.set(false);
+                        rule_summary.set_text(&format_rule_summary(
+                            snapshot.download_limit,
+                            snapshot.upload_limit,
+                            download_dropdown.selected(),
+                            upload_dropdown.selected(),
+                        ));
+                        latest_applications.replace(snapshot.applications);
+                        latest_rules.replace(snapshot.rules);
+                        update_application_rows(
+                            &application_rows,
+                            ApplicationUpdate {
+                                applications: &latest_applications.borrow(),
+                                filter: selected_application_filter.get(),
+                                search_query: &application_search_query.borrow(),
+                                rules: &latest_rules.borrow(),
+                                apps_button: &apps_button,
+                                services_button: &services_button,
+                                force_collapse: false,
+                            },
+                        );
                     }
-                    if let Some(limit) = snapshot.download_limit {
-                        let value = editable_bandwidth(limit, download_dropdown.selected());
-                        download_entry.set_text(&value);
+                    Err(error) => {
+                        service_row.set_subtitle(&format!("Offline or inaccessible: {error}"));
+                        interface_row.set_subtitle("Unavailable");
+                        shaping_status_row.set_subtitle("Diagnostics unavailable");
+                        global_row.set_sensitive(false);
+                        global_row.set_subtitle("Unavailable while netcenterd is offline");
+                        updating_enabled.set(true);
+                        global_enabled.set_active(false);
+                        updating_enabled.set(false);
+                        rule_summary.set_text("Offline");
+                        crate::applications_view::clear_application_rows(&application_rows);
+                        latest_applications.borrow_mut().clear();
+                        latest_rules.borrow_mut().clear();
+                        update_application_filter_counts(&apps_button, &services_button, &[]);
                     }
-                    updating_enabled.set(true);
-                    global_enabled.set_active(
-                        snapshot.download_limit.is_some() || snapshot.upload_limit.is_some(),
-                    );
-                    updating_enabled.set(false);
-                    rule_summary.set_text(&format_rule_summary(
-                        snapshot.download_limit,
-                        snapshot.upload_limit,
-                        download_dropdown.selected(),
-                        upload_dropdown.selected(),
-                    ));
-                    latest_applications.replace(snapshot.applications);
-                    latest_rules.replace(snapshot.rules);
-                    update_application_rows(
-                        &application_rows,
-                        ApplicationUpdate {
-                            applications: &latest_applications.borrow(),
-                            filter: selected_application_filter.get(),
-                            search_query: &application_search_query.borrow(),
-                            rules: &latest_rules.borrow(),
-                            apps_button: &apps_button,
-                            services_button: &services_button,
-                            force_collapse: false,
-                        },
-                    );
-                }
-                crate::dbus::UiMessage::Snapshot(Err(error)) => {
-                    service_row.set_subtitle(&format!("Offline or inaccessible: {error}"));
-                    interface_row.set_subtitle("Unavailable");
-                    global_row.set_sensitive(false);
-                    global_row.set_subtitle("Unavailable while netcenterd is offline");
-                    updating_enabled.set(true);
-                    global_enabled.set_active(false);
-                    updating_enabled.set(false);
-                    rule_summary.set_text("Offline");
-                    crate::applications_view::clear_application_rows(&application_rows);
-                    latest_applications.borrow_mut().clear();
-                    latest_rules.borrow_mut().clear();
-                    update_application_filter_counts(&apps_button, &services_button, &[]);
-                }
+                },
                 crate::dbus::UiMessage::Mutation(Ok(message)) => {
                     feedback.set_text(&message);
                     feedback.set_css_classes(&["success"]);
@@ -444,4 +460,123 @@ pub(crate) fn build_ui(app: &adw::Application) {
     });
 
     window.present();
+}
+
+fn format_diagnostics_summary(
+    diagnostics: Option<&ServiceDiagnostics>,
+    download_rule_enabled: bool,
+    upload_rule_enabled: bool,
+) -> String {
+    let Some(diagnostics) = diagnostics else {
+        return "Diagnostics unavailable".to_string();
+    };
+
+    let mut parts = Vec::new();
+    match diagnostics.default_interface.as_deref() {
+        Some(interface) => parts.push(interface.to_string()),
+        None => parts.push("No default interface".to_string()),
+    }
+
+    if upload_rule_enabled {
+        parts.push(format!(
+            "Upload {}",
+            diagnostic_activity_label(&diagnostics.root_cake_qdisc)
+        ));
+    } else {
+        parts.push("Upload idle".to_string());
+    }
+
+    if download_rule_enabled {
+        parts.push(format!(
+            "Download {}",
+            download_diagnostic_label(diagnostics)
+        ));
+    } else {
+        parts.push("Download idle".to_string());
+    }
+
+    parts.join(" • ")
+}
+
+fn diagnostic_activity_label(state: &DiagnosticState) -> &'static str {
+    match state {
+        DiagnosticState::Ok => "active",
+        DiagnosticState::Missing => "inactive",
+        DiagnosticState::Warning(_) => "warning",
+        DiagnosticState::Error(_) => "error",
+    }
+}
+
+fn download_diagnostic_label(diagnostics: &ServiceDiagnostics) -> &'static str {
+    if matches!(
+        diagnostics.ifb_device,
+        DiagnosticState::Warning(_) | DiagnosticState::Error(_)
+    ) || matches!(
+        diagnostics.ingress_qdisc,
+        DiagnosticState::Warning(_) | DiagnosticState::Error(_)
+    ) || matches!(
+        diagnostics.netcenter_redirect_filter,
+        DiagnosticState::Warning(_) | DiagnosticState::Error(_)
+    ) || matches!(
+        diagnostics.ifb_cake_qdisc,
+        DiagnosticState::Warning(_) | DiagnosticState::Error(_)
+    ) {
+        return "warning";
+    }
+
+    if matches!(diagnostics.ifb_device, DiagnosticState::Ok)
+        && matches!(diagnostics.ingress_qdisc, DiagnosticState::Ok)
+        && matches!(diagnostics.netcenter_redirect_filter, DiagnosticState::Ok)
+        && matches!(diagnostics.ifb_cake_qdisc, DiagnosticState::Ok)
+    {
+        "active"
+    } else {
+        "inactive"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn diagnostics(state: DiagnosticState) -> ServiceDiagnostics {
+        ServiceDiagnostics {
+            default_interface: Some("wlan0".to_string()),
+            root_cake_qdisc: state.clone(),
+            ifb_device: state.clone(),
+            ingress_qdisc: state.clone(),
+            netcenter_redirect_filter: state.clone(),
+            ifb_cake_qdisc: state,
+        }
+    }
+
+    #[test]
+    fn summarizes_active_upload_and_download_diagnostics() {
+        assert_eq!(
+            format_diagnostics_summary(Some(&diagnostics(DiagnosticState::Ok)), true, true),
+            "wlan0 • Upload active • Download active"
+        );
+    }
+
+    #[test]
+    fn summarizes_idle_rules_without_reporting_missing_qdiscs_as_errors() {
+        assert_eq!(
+            format_diagnostics_summary(Some(&diagnostics(DiagnosticState::Missing)), false, false),
+            "wlan0 • Upload idle • Download idle"
+        );
+    }
+
+    #[test]
+    fn summarizes_download_warning_when_rule_is_enabled() {
+        assert_eq!(
+            format_diagnostics_summary(
+                Some(&diagnostics(DiagnosticState::Warning(
+                    "unmanaged ingress filters present".to_string()
+                ))),
+                true,
+                true
+            ),
+            "wlan0 • Upload warning • Download warning"
+        );
+    }
 }

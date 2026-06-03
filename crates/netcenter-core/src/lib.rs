@@ -86,6 +86,26 @@ pub enum TrafficSemantics {
     AccountingOnly,
 }
 
+/// Read-only host diagnostics relevant to NetCenter traffic shaping.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ServiceDiagnostics {
+    pub default_interface: Option<String>,
+    pub root_cake_qdisc: DiagnosticState,
+    pub ifb_device: DiagnosticState,
+    pub ingress_qdisc: DiagnosticState,
+    pub netcenter_redirect_filter: DiagnosticState,
+    pub ifb_cake_qdisc: DiagnosticState,
+}
+
+/// Result of one read-only diagnostic probe.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum DiagnosticState {
+    Ok,
+    Missing,
+    Warning(String),
+    Error(String),
+}
+
 /// Complete configuration for a limit rule.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Rule {

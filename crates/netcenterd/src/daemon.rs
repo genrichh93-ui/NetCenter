@@ -63,6 +63,11 @@ impl NetCenterManager {
         default_interface().map_err(zbus::fdo::Error::Failed)
     }
 
+    async fn get_diagnostics(&self) -> Result<String, zbus::fdo::Error> {
+        serde_json::to_string(&self.traffic_control.diagnostics())
+            .map_err(|e| zbus::fdo::Error::Failed(format!("failed to serialize diagnostics: {e}")))
+    }
+
     async fn get_applications(&self) -> Result<String, zbus::fdo::Error> {
         let state = self.state.lock().await;
         let rules = state.rules.clone();

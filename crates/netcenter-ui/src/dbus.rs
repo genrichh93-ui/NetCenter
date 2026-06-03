@@ -1,4 +1,6 @@
-use netcenter_core::{AppIdentity, ApplicationSnapshot, Direction, LimitMode, Rule, RuleTarget};
+use netcenter_core::{
+    AppIdentity, ApplicationSnapshot, Direction, LimitMode, Rule, RuleTarget, ServiceDiagnostics,
+};
 use std::sync::mpsc;
 use zbus::proxy;
 
@@ -14,6 +16,7 @@ trait NetCenterManager {
     fn get_version(&self) -> zbus::Result<String>;
     fn get_rules(&self) -> zbus::Result<String>;
     fn get_default_interface(&self) -> zbus::Result<String>;
+    fn get_diagnostics(&self) -> zbus::Result<String>;
     fn get_applications(&self) -> zbus::Result<String>;
     fn set_rule(&self, rule_json: &str) -> zbus::Result<bool>;
     fn remove_rule(&self, rule_id: &str) -> zbus::Result<bool>;
@@ -24,18 +27,19 @@ pub(crate) struct ServiceSnapshot {
     pub interface: String,
     pub upload_limit: Option<u64>,
     pub download_limit: Option<u64>,
+    pub diagnostics: Option<ServiceDiagnostics>,
     pub rules: Vec<Rule>,
     pub applications: Vec<ApplicationSnapshot>,
 }
 
 pub(crate) enum UiMessage {
-    Snapshot(Result<ServiceSnapshot, String>),
+    Snapshot(Box<Result<ServiceSnapshot, String>>),
     Mutation(Result<String, String>),
 }
 
 pub(crate) fn request_snapshot(sender: mpsc::Sender<UiMessage>) {
     run_async(sender, |runtime| {
-        UiMessage::Snapshot(runtime.block_on(fetch_snapshot()))
+        UiMessage::Snapshot(Box::new(runtime.block_on(fetch_snapshot())))
     });
 }
 
@@ -110,6 +114,12 @@ async fn fetch_snapshot() -> Result<ServiceSnapshot, String> {
         .map_err(|error| error.to_string())?;
     let rules_json = proxy.get_rules().await.map_err(|error| error.to_string())?;
     let rules: Vec<Rule> = serde_json::from_str(&rules_json).map_err(|error| error.to_string())?;
+    let diagnostics = match proxy.get_diagnostics().await {
+        Ok(diagnostics_json) => {
+            Some(serde_json::from_str(&diagnostics_json).map_err(|error| error.to_string())?)
+        }
+        Err(_) => None,
+    };
     let applications = match proxy.get_applications().await {
         Ok(applications_json) => {
             serde_json::from_str(&applications_json).map_err(|error| error.to_string())?
@@ -140,6 +150,7 @@ async fn fetch_snapshot() -> Result<ServiceSnapshot, String> {
         interface,
         upload_limit,
         download_limit,
+        diagnostics,
         rules,
         applications,
     })
