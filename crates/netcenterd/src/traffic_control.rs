@@ -174,8 +174,7 @@ impl TrafficControl {
 
     fn diagnose_root_cake_qdisc(&self, interface: &str) -> DiagnosticState {
         match self.tc_output(&["qdisc", "show", "dev", interface]) {
-            Ok(output) if root_cake_qdisc_present(&output) => DiagnosticState::Ok,
-            Ok(_) => DiagnosticState::Missing,
+            Ok(output) => netcenter_core::root_cake_qdisc_state(&output),
             Err(error) => DiagnosticState::Error(error),
         }
     }
@@ -190,29 +189,25 @@ impl TrafficControl {
 
     fn diagnose_ingress_qdisc(&self, interface: &str) -> DiagnosticState {
         match self.tc_output(&["qdisc", "show", "dev", interface]) {
-            Ok(output) if ingress_qdisc_present(&output) => DiagnosticState::Ok,
-            Ok(_) => DiagnosticState::Missing,
+            Ok(output) => netcenter_core::ingress_qdisc_state(&output),
             Err(error) => DiagnosticState::Error(error),
         }
     }
 
     fn diagnose_netcenter_redirect_filter(&self, interface: &str) -> DiagnosticState {
         match self.tc_output(&["filter", "show", "dev", interface, "parent", "ffff:"]) {
-            Ok(output) if output.trim().is_empty() => DiagnosticState::Missing,
-            Ok(output)
-                if output.contains(DOWNLOAD_FILTER_PREF) && output.contains(DOWNLOAD_IFB) =>
-            {
-                DiagnosticState::Ok
-            }
-            Ok(_) => DiagnosticState::Warning("unmanaged ingress filters present".to_string()),
+            Ok(output) => netcenter_core::netcenter_redirect_filter_state(
+                &output,
+                DOWNLOAD_FILTER_PREF,
+                DOWNLOAD_IFB,
+            ),
             Err(error) => DiagnosticState::Error(error),
         }
     }
 
     fn diagnose_ifb_cake_qdisc(&self) -> DiagnosticState {
         match self.tc_output(&["qdisc", "show", "dev", DOWNLOAD_IFB]) {
-            Ok(output) if root_cake_qdisc_present(&output) => DiagnosticState::Ok,
-            Ok(_) => DiagnosticState::Missing,
+            Ok(output) => netcenter_core::root_cake_qdisc_state(&output),
             Err(error) => DiagnosticState::Error(error),
         }
     }
@@ -226,7 +221,10 @@ impl TrafficControl {
             return Err(command_error(&self.tc_binary, &output));
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
-        Ok(root_cake_qdisc_present(&stdout))
+        Ok(matches!(
+            netcenter_core::root_cake_qdisc_state(&stdout),
+            DiagnosticState::Ok
+        ))
     }
 
     fn cleanup_partial_download_setup(&self, interface: &str) {
@@ -254,7 +252,10 @@ impl TrafficControl {
 
     fn has_ingress_qdisc(&self, interface: &str) -> Result<bool, String> {
         let output = self.tc_output(&["qdisc", "show", "dev", interface])?;
-        Ok(ingress_qdisc_present(&output))
+        Ok(matches!(
+            netcenter_core::ingress_qdisc_state(&output),
+            DiagnosticState::Ok
+        ))
     }
 
     fn has_ingress_filters(&self, interface: &str) -> Result<bool, String> {
@@ -296,16 +297,6 @@ impl TrafficControl {
 fn command_error(binary: &str, output: &std::process::Output) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr);
     format!("{binary} failed: {}", stderr.trim())
-}
-
-fn root_cake_qdisc_present(output: &str) -> bool {
-    output
-        .lines()
-        .any(|line| line.contains("qdisc cake ") && line.contains(" root "))
-}
-
-fn ingress_qdisc_present(output: &str) -> bool {
-    output.lines().any(|line| line.contains(" ingress "))
 }
 
 pub fn default_interface() -> Result<String, String> {
@@ -432,23 +423,5 @@ mod tests {
         )));
 
         fs::remove_dir_all(temp_dir).unwrap();
-    }
-
-    #[test]
-    fn detects_root_cake_qdisc() {
-        assert!(root_cake_qdisc_present(
-            "qdisc cake 8001: root refcnt 2 bandwidth 25Mbit"
-        ));
-        assert!(!root_cake_qdisc_present(
-            "qdisc fq_codel 0: root refcnt 2 limit 10240p"
-        ));
-    }
-
-    #[test]
-    fn detects_ingress_qdisc() {
-        assert!(ingress_qdisc_present(
-            "qdisc ingress ffff: parent ffff:fff1 ----------------"
-        ));
-        assert!(!ingress_qdisc_present("qdisc cake 8001: root refcnt 2"));
     }
 }

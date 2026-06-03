@@ -185,6 +185,45 @@ impl ServiceDiagnostics {
     }
 }
 
+/// Parses `tc qdisc show dev <iface>` output to determine root CAKE qdisc state.
+pub fn root_cake_qdisc_state(output: &str) -> DiagnosticState {
+    if output
+        .lines()
+        .any(|line| line.contains("qdisc cake ") && line.contains(" root "))
+    {
+        DiagnosticState::Ok
+    } else {
+        DiagnosticState::Missing
+    }
+}
+
+/// Parses `tc qdisc show dev <iface>` output to determine ingress qdisc state.
+pub fn ingress_qdisc_state(output: &str) -> DiagnosticState {
+    if output.lines().any(|line| line.contains(" ingress ")) {
+        DiagnosticState::Ok
+    } else {
+        DiagnosticState::Missing
+    }
+}
+
+/// Parses `tc filter show dev <iface> parent ffff:` output to determine
+/// whether the NetCenter IFB redirect filter is present.
+pub fn netcenter_redirect_filter_state(
+    output: &str,
+    filter_pref: &str,
+    ifb_name: &str,
+) -> DiagnosticState {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return DiagnosticState::Missing;
+    }
+    if trimmed.contains(filter_pref) && trimmed.contains(ifb_name) {
+        DiagnosticState::Ok
+    } else {
+        DiagnosticState::Warning("unmanaged ingress filters present".to_string())
+    }
+}
+
 /// Complete configuration for a limit rule.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Rule {
@@ -405,6 +444,55 @@ mod tests {
                 true
             ),
             "wlan0 • Upload warning • Download warning"
+        );
+    }
+
+    #[test]
+    fn detects_root_cake_qdisc_in_tc_output() {
+        assert_eq!(
+            root_cake_qdisc_state("qdisc cake 8001: root refcnt 2 bandwidth 25Mbit"),
+            DiagnosticState::Ok
+        );
+        assert_eq!(
+            root_cake_qdisc_state("qdisc fq_codel 0: root refcnt 2 limit 10240p"),
+            DiagnosticState::Missing
+        );
+    }
+
+    #[test]
+    fn detects_ingress_qdisc_in_tc_output() {
+        assert_eq!(
+            ingress_qdisc_state("qdisc ingress ffff: parent ffff:fff1 ----------------"),
+            DiagnosticState::Ok
+        );
+        assert_eq!(
+            ingress_qdisc_state("qdisc cake 8001: root refcnt 2"),
+            DiagnosticState::Missing
+        );
+    }
+
+    #[test]
+    fn classifies_redirect_filter() {
+        assert_eq!(
+            netcenter_redirect_filter_state("", "49152", "ifb-netcenter"),
+            DiagnosticState::Missing
+        );
+        assert_eq!(
+            netcenter_redirect_filter_state(
+                "filter protocol all pref 49152 u32 chain 0\n\
+                 \taction order 1: mirred (Egress Redirect to device ifb-netcenter)",
+                "49152",
+                "ifb-netcenter"
+            ),
+            DiagnosticState::Ok
+        );
+        assert_eq!(
+            netcenter_redirect_filter_state(
+                "filter protocol ip pref 1 bpf chain 0",
+                "49152",
+                "ifb-netcenter"
+            ),
+            DiagnosticState::Warning("unmanaged ingress filters present".to_string())
         );
     }
 }
