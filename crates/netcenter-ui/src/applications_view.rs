@@ -24,6 +24,7 @@ pub(crate) struct ApplicationRow {
     pub identity_key: RefCell<Option<String>>,
     identity: Rc<RefCell<Option<AppIdentity>>>,
     rule_button: gtk::MenuButton,
+    rule_note: gtk::Label,
     download_entry: gtk::Entry,
     download_dropdown: gtk::DropDown,
     upload_entry: gtk::Entry,
@@ -161,6 +162,7 @@ pub(crate) fn create_application_rows(
                 identity_key: RefCell::new(None),
                 identity,
                 rule_button,
+                rule_note: note,
                 download_entry,
                 download_dropdown,
                 upload_entry,
@@ -195,6 +197,12 @@ fn update_rule_controls(
             .map(|limit| editable_bandwidth(limit, widgets.upload_dropdown.selected()))
             .unwrap_or_default(),
     );
+    widgets.rule_note.set_label(application_rule_note(
+        application.state,
+        download_limit.is_some(),
+        upload_limit.is_some(),
+        &application.matched_rule_ids,
+    ));
     if application.matched_rule_ids.is_empty() {
         widgets
             .rule_button
@@ -228,6 +236,35 @@ fn application_rule_status_text(application: &ApplicationSnapshot) -> Option<&'s
         RuleState::Stale => "Rule stale",
         RuleState::Inactive => "Rule inactive",
     })
+}
+
+fn application_rule_note(
+    state: RuleState,
+    has_download: bool,
+    has_upload: bool,
+    matched_rule_ids: &[String],
+) -> &'static str {
+    if matched_rule_ids.is_empty() {
+        return "Application limits are saved here. Upload enforcement is planned; download enforcement is not supported yet.";
+    }
+
+    match state {
+        RuleState::Active => "Application rule is active.",
+        RuleState::Pending => "Upload rule saved. Enforcement is pending.",
+        RuleState::Failed => "Application rule failed.",
+        RuleState::Stale => "Application rule is stale.",
+        RuleState::Inactive => "Application rule is inactive.",
+        RuleState::Unsupported => {
+            if has_download && !has_upload {
+                "Application download limits are not supported yet."
+            } else {
+                "This application identity is not stable enough for upload enforcement."
+            }
+        }
+        RuleState::Degraded => {
+            "Upload enforcement is pending; download enforcement is unsupported."
+        }
+    }
 }
 
 fn format_application_rule_summary(
@@ -679,5 +716,55 @@ mod tests {
             error_message: None,
             processes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn rule_note_for_no_rule_describes_plan() {
+        let note = application_rule_note(RuleState::Active, false, false, &[]);
+        assert!(
+            note.contains("Upload enforcement is planned"),
+            "expected plan description, got: {note}"
+        );
+    }
+
+    #[test]
+    fn rule_note_for_pending_upload_only() {
+        let note =
+            application_rule_note(RuleState::Pending, false, true, &["some-rule".to_string()]);
+        assert!(
+            note.contains("pending"),
+            "expected pending note, got: {note}"
+        );
+    }
+
+    #[test]
+    fn rule_note_for_unsupported_download_only() {
+        let note = application_rule_note(
+            RuleState::Unsupported,
+            true,
+            false,
+            &["some-rule".to_string()],
+        );
+        assert!(
+            note.contains("download limits are not supported"),
+            "expected download unsupported, got: {note}"
+        );
+    }
+
+    #[test]
+    fn rule_note_for_degraded_mixed() {
+        let note =
+            application_rule_note(RuleState::Degraded, true, true, &["some-rule".to_string()]);
+        assert!(
+            note.contains("pending") && note.contains("unsupported"),
+            "expected mixed degraded note, got: {note}"
+        );
+    }
+
+    #[test]
+    fn rule_note_for_active_rule() {
+        let note =
+            application_rule_note(RuleState::Active, false, true, &["some-rule".to_string()]);
+        assert_eq!(note, "Application rule is active.");
     }
 }
