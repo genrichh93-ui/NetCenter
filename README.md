@@ -63,6 +63,13 @@ just run-ctl rules set-global-download "25 Mbit/s"
 just run-ctl rules clear-global-download
 ```
 
+If development traffic-control state gets stuck, remove only NetCenter-owned
+download-shaping artifacts with:
+
+```bash
+sudo ./target/debug/netcenterctl doctor cleanup-netcenter
+```
+
 The equivalent commands without `just` are:
 
 ```bash

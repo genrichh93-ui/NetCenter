@@ -32,7 +32,16 @@ enum Commands {
         action: RulesCommand,
     },
     /// Show relevant host networking diagnostics
-    Doctor,
+    Doctor {
+        #[command(subcommand)]
+        action: Option<DoctorCommand>,
+    },
+}
+
+#[derive(Subcommand)]
+enum DoctorCommand {
+    /// Remove NetCenter traffic-control artifacts on the default interface
+    CleanupNetcenter,
 }
 
 #[derive(Subcommand)]
@@ -234,6 +243,120 @@ async fn proxy() -> Result<NetCenterManagerProxy<'static>, Box<dyn std::error::E
     Ok(proxy)
 }
 
+fn run_cleanup_netcenter() {
+    println!("NetCenter cleanup");
+    println!();
+
+    let interface = match default_interface() {
+        Ok(interface) => {
+            println!("OK   default IPv4 interface: {interface}");
+            interface
+        }
+        Err(error) => {
+            println!("FAIL default IPv4 interface: {error}");
+            return;
+        }
+    };
+    println!();
+
+    cleanup_redirect_filter(&interface);
+    cleanup_ifb_root_qdisc();
+    cleanup_ifb_link();
+    cleanup_ingress_qdisc(&interface);
+}
+
+fn cleanup_redirect_filter(interface: &str) {
+    match mutation_result(
+        "tc",
+        &[
+            "filter",
+            "del",
+            "dev",
+            interface,
+            "parent",
+            "ffff:",
+            "pref",
+            DOWNLOAD_FILTER_PREF,
+        ],
+    ) {
+        Mutation::Applied => println!("OK   removed NetCenter redirect filter on {interface}"),
+        Mutation::Absent => println!("INFO NetCenter redirect filter already absent"),
+        Mutation::Warning(message) => println!("WARN {message}"),
+        Mutation::Error(message) => println!("WARN {message}"),
+    }
+}
+
+fn cleanup_ifb_root_qdisc() {
+    match mutation_result("tc", &["qdisc", "del", "dev", DOWNLOAD_IFB, "root"]) {
+        Mutation::Applied => println!("OK   removed {DOWNLOAD_IFB} root qdisc"),
+        Mutation::Absent => println!("INFO {DOWNLOAD_IFB} root qdisc already absent"),
+        Mutation::Warning(message) => println!("WARN {message}"),
+        Mutation::Error(message) => println!("WARN {message}"),
+    }
+}
+
+fn cleanup_ifb_link() {
+    match mutation_result("ip", &["link", "del", DOWNLOAD_IFB]) {
+        Mutation::Applied => println!("OK   removed {DOWNLOAD_IFB} link"),
+        Mutation::Absent => println!("INFO {DOWNLOAD_IFB} link already absent"),
+        Mutation::Warning(message) => println!("WARN {message}"),
+        Mutation::Error(message) => println!("WARN {message}"),
+    }
+}
+
+fn cleanup_ingress_qdisc(interface: &str) {
+    match command_output(
+        "tc",
+        &["filter", "show", "dev", interface, "parent", "ffff:"],
+    ) {
+        Ok(output) if output.trim().is_empty() => {
+            match mutation_result("tc", &["qdisc", "del", "dev", interface, "ingress"]) {
+                Mutation::Applied => {
+                    println!("OK   removed empty ingress qdisc on {interface}")
+                }
+                Mutation::Absent => println!("INFO ingress qdisc on {interface} already absent"),
+                Mutation::Warning(message) => println!("WARN {message}"),
+                Mutation::Error(message) => println!("WARN {message}"),
+            }
+        }
+        Ok(_) => println!("INFO other ingress filters present; leaving ingress qdisc in place"),
+        Err(error) => println!("WARN could not inspect ingress filters: {error}"),
+    }
+}
+
+enum Mutation {
+    Applied,
+    Absent,
+    Warning(String),
+    Error(String),
+}
+
+fn mutation_result(command: &str, args: &[&str]) -> Mutation {
+    match Command::new(command).args(args).output() {
+        Ok(output) if output.status.success() => Mutation::Applied,
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
+            if stderr.contains("cannot find") || stderr.contains("no such") {
+                Mutation::Absent
+            } else if stderr.contains("permission denied")
+                || stderr.contains("operation not permitted")
+            {
+                Mutation::Warning(format!(
+                    "{command} {}: permission denied; run with sudo",
+                    args.join(" ")
+                ))
+            } else {
+                Mutation::Error(format!(
+                    "{command} {}: {}",
+                    args.join(" "),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ))
+            }
+        }
+        Err(error) => Mutation::Error(format!("failed to run {command}: {error}")),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match Cli::parse().command {
@@ -342,9 +465,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        Commands::Doctor => {
-            run_doctor().await;
-        }
+        Commands::Doctor { action } => match action {
+            Some(DoctorCommand::CleanupNetcenter) => {
+                run_cleanup_netcenter();
+            }
+            None => {
+                run_doctor().await;
+            }
+        },
     }
     Ok(())
 }
