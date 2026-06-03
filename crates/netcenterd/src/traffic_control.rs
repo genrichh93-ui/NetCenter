@@ -352,6 +352,7 @@ impl TrafficControl {
         for (index, entry) in entries.iter().enumerate() {
             let mark = application_upload_mark(index)?;
             let cgroup = normalized_cgroup_path(&entry.cgroup_path)?;
+            let cgroup_literal = nft_string_literal(&cgroup);
             let cgroup_level = cgroup_level(&cgroup)?;
             self.run_nft(&[
                 "add",
@@ -363,7 +364,7 @@ impl TrafficControl {
                 "cgroupv2",
                 "level",
                 &cgroup_level.to_string(),
-                &cgroup,
+                &cgroup_literal,
                 "meta",
                 "mark",
                 "set",
@@ -562,6 +563,20 @@ fn cgroup_level(path: &str) -> Result<usize, String> {
     } else {
         Ok(level)
     }
+}
+
+fn nft_string_literal(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len() + 2);
+    escaped.push('"');
+    for character in value.chars() {
+        match character {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            _ => escaped.push(character),
+        }
+    }
+    escaped.push('"');
+    escaped
 }
 
 fn command_error(binary: &str, output: &std::process::Output) -> String {
@@ -773,7 +788,7 @@ mod tests {
             "flush chain inet {APP_UPLOAD_NFT_TABLE} {APP_UPLOAD_NFT_CHAIN}"
         )));
         assert!(nft_log.contains(
-            "add rule inet netcenter app_upload socket cgroupv2 level 4 user.slice/user-1000.slice/app.slice/app-example.scope meta mark set 0x4e430001"
+            "add rule inet netcenter app_upload socket cgroupv2 level 4 \"user.slice/user-1000.slice/app.slice/app-example.scope\" meta mark set 0x4e430001"
         ));
         assert!(tc_log.contains(&format!(
             "qdisc replace dev {interface} root handle {APP_UPLOAD_QDISC_HANDLE} htb default 1"
@@ -799,5 +814,13 @@ mod tests {
             "user.slice/user-1000.slice/app.slice/app-example.scope"
         );
         assert_eq!(cgroup_level(&normalized).unwrap(), 4);
+    }
+
+    #[test]
+    fn quotes_nft_string_literals() {
+        assert_eq!(
+            nft_string_literal("user.slice/app-\"quoted\"\\path.scope"),
+            "\"user.slice/app-\\\"quoted\\\"\\\\path.scope\""
+        );
     }
 }
