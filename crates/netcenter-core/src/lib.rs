@@ -285,13 +285,7 @@ pub fn app_upload_fw_filter_state(
         );
     }
 
-    if matching_filter_count > 1 {
-        DiagnosticState::Warning(
-            "multiple NetCenter application upload filters present".to_string(),
-        )
-    } else {
-        DiagnosticState::Ok
-    }
+    DiagnosticState::Ok
 }
 
 /// Parses `tc class show dev <iface>` output to determine whether the
@@ -823,6 +817,17 @@ mod tests {
             app_upload_fw_filter_state(
                 "filter protocol all pref 49160 fw chain 0\n\
                  filter protocol all pref 49160 fw chain 0 handle 0x4e430001 classid 4e43:100",
+                "49160",
+                "0x4e43",
+                "4e43"
+            ),
+            DiagnosticState::Ok
+        );
+        assert_eq!(
+            app_upload_fw_filter_state(
+                "filter protocol all pref 49160 fw chain 0\n\
+                 filter protocol all pref 49160 fw chain 0 handle 0x4e43ded6 classid 4e43:ded6\n\
+                 filter protocol all pref 49160 fw chain 0 handle 0x4e434b4b classid 4e43:4b4b",
                 "49160",
                 "0x4e43",
                 "4e43"

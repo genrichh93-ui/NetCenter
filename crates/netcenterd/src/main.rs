@@ -7,7 +7,7 @@ mod traffic_control;
 
 use crate::application_enforcement::CgroupApplicationEnforcer;
 use crate::applications::collect_applications;
-use crate::daemon::NetCenterManager;
+use crate::daemon::{NetCenterManager, application_upload_signature};
 use crate::state::{DaemonState, state_path};
 use crate::telemetry::ApplicationTrafficSampler;
 use crate::traffic_control::{TrafficControl, reapply_persisted_rules};
@@ -37,8 +37,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !application_upload_plan.entries.is_empty() {
             match traffic_control.apply_application_upload(&application_upload_plan) {
                 Ok(result) => {
-                    initial_application_upload_signature =
-                        Some(application_upload_plan.entries.clone());
+                    initial_application_upload_signature = Some(application_upload_signature(
+                        &application_upload_plan.entries,
+                    ));
                     println!(
                         "netcenterd: restored application upload limits on {}",
                         result.interface

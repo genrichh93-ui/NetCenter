@@ -48,15 +48,32 @@ pub struct NetCenterManager {
     pub traffic_control: TrafficControl,
 }
 
+pub(crate) fn application_upload_signature(
+    entries: &[ApplicationUploadPlanEntry],
+) -> Vec<ApplicationUploadPlanEntry> {
+    entries
+        .iter()
+        .map(|entry| ApplicationUploadPlanEntry {
+            rule_id: entry.rule_id.clone(),
+            identity: entry.identity.clone(),
+            display_name: String::new(),
+            bytes_per_second: entry.bytes_per_second,
+            cgroup_paths: entry.cgroup_paths.clone(),
+            skipped_broad_cgroup_paths: Vec::new(),
+            pids: Vec::new(),
+        })
+        .collect()
+}
+
 impl NetCenterManager {
     fn remember_application_upload_signature(
         &self,
-        signature: Vec<ApplicationUploadPlanEntry>,
+        entries: &[ApplicationUploadPlanEntry],
     ) -> Result<(), zbus::fdo::Error> {
         let mut cached_signature = self.application_upload_signature.lock().map_err(|_| {
             zbus::fdo::Error::Failed("application upload signature lock poisoned".to_string())
         })?;
-        *cached_signature = Some(signature);
+        *cached_signature = Some(application_upload_signature(entries));
         Ok(())
     }
 
@@ -66,7 +83,7 @@ impl NetCenterManager {
         rules: &[netcenter_core::Rule],
     ) -> Result<(), zbus::fdo::Error> {
         let plan = self.application_enforcer.upload_plan(applications, rules);
-        let signature = plan.entries.clone();
+        let signature = application_upload_signature(&plan.entries);
         let mut cached_signature = self.application_upload_signature.lock().map_err(|_| {
             zbus::fdo::Error::Failed("application upload signature lock poisoned".to_string())
         })?;
@@ -175,7 +192,7 @@ impl NetCenterManager {
             if !plan.entries.is_empty() {
                 match self.traffic_control.apply_application_upload(&plan) {
                     Ok(result) => {
-                        self.remember_application_upload_signature(plan.entries.clone())?;
+                        self.remember_application_upload_signature(&plan.entries)?;
                         println!(
                             "netcenterd: applied application upload limits on {}",
                             result.interface
@@ -201,7 +218,7 @@ impl NetCenterManager {
                     })?;
                     return Err(zbus::fdo::Error::Failed(error));
                 }
-                self.remember_application_upload_signature(Vec::new())?;
+                self.remember_application_upload_signature(&[])?;
                 println!("netcenterd: stored application {direction} rule; no active upload plan");
             }
             return Ok(true);
@@ -300,7 +317,7 @@ impl NetCenterManager {
                 })?;
                 return Err(zbus::fdo::Error::Failed(error));
             }
-            self.remember_application_upload_signature(plan.entries.clone())?;
+            self.remember_application_upload_signature(&plan.entries)?;
             println!(
                 "netcenterd: removed stored application rule {}",
                 removed_rule.id
@@ -344,5 +361,42 @@ impl NetCenterManager {
             );
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use netcenter_core::AppIdentity;
+
+    #[test]
+    fn application_upload_signature_ignores_non_enforcement_fields() {
+        let mut left = application_upload_entry();
+        left.display_name = "Chrome".to_string();
+        left.pids = vec![1, 2];
+        left.skipped_broad_cgroup_paths = vec!["/user.slice/user-1000.slice/app.slice".to_string()];
+
+        let mut right = application_upload_entry();
+        right.display_name = "Google Chrome".to_string();
+        right.pids = vec![3, 4, 5];
+
+        assert_eq!(
+            application_upload_signature(&[left]),
+            application_upload_signature(&[right])
+        );
+    }
+
+    fn application_upload_entry() -> ApplicationUploadPlanEntry {
+        ApplicationUploadPlanEntry {
+            rule_id: "application-upload-desktop://com.google.Chrome".to_string(),
+            identity: AppIdentity::DesktopId("com.google.Chrome".to_string()),
+            display_name: String::new(),
+            bytes_per_second: 1024,
+            cgroup_paths: vec![
+                "/user.slice/user-1000.slice/app.slice/app-google.scope".to_string(),
+            ],
+            skipped_broad_cgroup_paths: Vec::new(),
+            pids: Vec::new(),
+        }
     }
 }
