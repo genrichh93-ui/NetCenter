@@ -35,8 +35,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             application_enforcer.upload_plan(&applications, &state_guard.rules);
         if !application_upload_plan.entries.is_empty() {
             match traffic_control.apply_application_upload(&application_upload_plan) {
-                Ok(interface) => {
-                    println!("netcenterd: restored application upload limits on {interface}");
+                Ok(result) => {
+                    println!(
+                        "netcenterd: restored application upload limits on {}",
+                        result.interface
+                    );
                 }
                 Err(error) => {
                     eprintln!("netcenterd: could not restore application upload limits: {error}");
@@ -53,6 +56,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         state,
         application_enforcer,
         application_upload_signature: std::sync::Mutex::new(None),
+        application_upload_broad_fallback_rule_ids: std::sync::Mutex::new(Vec::new()),
         telemetry: std::sync::Mutex::new(ApplicationTrafficSampler::default()),
         traffic_control,
     };

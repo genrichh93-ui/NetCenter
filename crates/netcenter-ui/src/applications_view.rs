@@ -197,12 +197,16 @@ fn update_rule_controls(
             .map(|limit| editable_bandwidth(limit, widgets.upload_dropdown.selected()))
             .unwrap_or_default(),
     );
-    widgets.rule_note.set_label(application_rule_note(
-        application.state,
-        download_limit.is_some(),
-        upload_limit.is_some(),
-        &application.matched_rule_ids,
-    ));
+    widgets
+        .rule_note
+        .set_label(application.error_message.as_deref().unwrap_or_else(|| {
+            application_rule_note(
+                application.state,
+                download_limit.is_some(),
+                upload_limit.is_some(),
+                &application.matched_rule_ids,
+            )
+        }));
     if application.matched_rule_ids.is_empty() {
         widgets
             .rule_button
@@ -261,9 +265,7 @@ fn application_rule_note(
                 "This application identity is not stable enough for upload enforcement."
             }
         }
-        RuleState::Degraded => {
-            "Upload enforcement is pending; download enforcement is unsupported."
-        }
+        RuleState::Degraded => "Application rule is partially supported.",
     }
 }
 
@@ -757,7 +759,7 @@ mod tests {
         let note =
             application_rule_note(RuleState::Degraded, true, true, &["some-rule".to_string()]);
         assert!(
-            note.contains("pending") && note.contains("unsupported"),
+            note.contains("partially supported"),
             "expected mixed degraded note, got: {note}"
         );
     }

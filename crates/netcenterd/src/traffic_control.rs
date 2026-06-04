@@ -15,6 +15,17 @@ const APP_UPLOAD_NFT_CHAIN: &str = "app_upload";
 const APP_UPLOAD_MARK_BASE: u32 = 0x4e43_0000;
 const APP_UPLOAD_UNLIMITED_BITS_PER_SECOND: &str = "1000000000000bit";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplicationUploadApplyResult {
+    pub interface: String,
+    pub broad_fallback_rule_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ApplicationUploadNftReport {
+    broad_fallback_rule_ids: Vec<String>,
+}
+
 #[derive(Clone)]
 pub struct TrafficControl {
     tc_binary: String,
@@ -168,22 +179,31 @@ impl TrafficControl {
         Ok(Some(interface))
     }
 
-    pub fn apply_application_upload(&self, plan: &ApplicationUploadPlan) -> Result<String, String> {
+    pub fn apply_application_upload(
+        &self,
+        plan: &ApplicationUploadPlan,
+    ) -> Result<ApplicationUploadApplyResult, String> {
         if plan.entries.is_empty() {
             return self
                 .clear_application_upload()
-                .map(|interface| interface.unwrap_or_default());
+                .map(|interface| ApplicationUploadApplyResult {
+                    interface: interface.unwrap_or_default(),
+                    broad_fallback_rule_ids: Vec::new(),
+                });
         }
 
         let interface = default_interface()?;
         self.ensure_application_upload_root_available(&interface)?;
-        self.apply_application_upload_nft_rules(&plan.entries)?;
+        let nft_report = self.apply_application_upload_nft_rules(&plan.entries)?;
         let setup_result = self.apply_application_upload_tc_rules(&interface, &plan.entries);
         if let Err(error) = setup_result {
             let _ = self.clear_application_upload();
             return Err(error);
         }
-        Ok(interface)
+        Ok(ApplicationUploadApplyResult {
+            interface,
+            broad_fallback_rule_ids: nft_report.broad_fallback_rule_ids,
+        })
     }
 
     pub fn clear_application_upload(&self) -> Result<Option<String>, String> {
@@ -310,7 +330,7 @@ impl TrafficControl {
     fn apply_application_upload_nft_rules(
         &self,
         entries: &[ApplicationUploadPlanEntry],
-    ) -> Result<(), String> {
+    ) -> Result<ApplicationUploadNftReport, String> {
         if self
             .nft_output(&["list", "table", "inet", APP_UPLOAD_NFT_TABLE])
             .is_err()
@@ -355,6 +375,7 @@ impl TrafficControl {
 
         let mut installed_rules = 0usize;
         let mut skipped_errors = Vec::new();
+        let mut broad_fallback_rule_ids = Vec::new();
         for (index, entry) in entries.iter().enumerate() {
             let mark = application_upload_mark(index)?;
             for cgroup_path in &entry.cgroup_paths {
@@ -383,6 +404,11 @@ impl TrafficControl {
                         Ok(()) => {
                             installed_rules += 1;
                             installed_candidate = true;
+                            if is_broad_application_cgroup_match(&cgroup)
+                                && !broad_fallback_rule_ids.contains(&entry.rule_id)
+                            {
+                                broad_fallback_rule_ids.push(entry.rule_id.clone());
+                            }
                             eprintln!(
                                 "netcenterd: installed application upload nft match {} -> mark 0x{mark:08x}",
                                 cgroup
@@ -412,7 +438,9 @@ impl TrafficControl {
                 skipped_errors.join("; ")
             ));
         }
-        Ok(())
+        Ok(ApplicationUploadNftReport {
+            broad_fallback_rule_ids,
+        })
     }
 
     fn apply_application_upload_tc_rules(
@@ -664,6 +692,10 @@ fn application_cgroup_ancestors(path: &str) -> Vec<String> {
     ancestors
 }
 
+fn is_broad_application_cgroup_match(path: &str) -> bool {
+    path.ends_with("/app.slice")
+}
+
 fn unescape_cgroup_path(path: &str) -> Result<String, String> {
     let bytes = path.as_bytes();
     let mut unescaped = String::with_capacity(path.len());
@@ -901,7 +933,7 @@ mod tests {
             ip_binary: "ip".to_string(),
             nft_binary: nft_script.to_string_lossy().into_owned(),
         };
-        let interface = tc
+        let result = tc
             .apply_application_upload(&ApplicationUploadPlan {
                 entries: vec![ApplicationUploadPlanEntry {
                     rule_id: "application-upload-desktop://org.example.App".to_string(),
@@ -916,9 +948,11 @@ mod tests {
                 skipped: Vec::new(),
             })
             .unwrap();
+        let interface = result.interface;
         let tc_log = fs::read_to_string(tc_args).unwrap();
         let nft_log = fs::read_to_string(nft_args).unwrap();
 
+        assert!(result.broad_fallback_rule_ids.is_empty());
         assert!(nft_log.contains(&format!("add table inet {APP_UPLOAD_NFT_TABLE}")));
         assert!(nft_log.contains(&format!(
             "add chain inet {APP_UPLOAD_NFT_TABLE} {APP_UPLOAD_NFT_CHAIN} {{ type route hook output priority mangle; policy accept; }}"
@@ -943,6 +977,73 @@ mod tests {
         assert!(tc_log.contains(&format!(
             "filter add dev {interface} parent {APP_UPLOAD_QDISC_HANDLE} protocol all pref {APP_UPLOAD_FILTER_PREF} handle 0x4e430001 fw classid 4e43:100"
         )));
+
+        fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn reports_broad_application_upload_fallback() {
+        use netcenter_core::AppIdentity;
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "netcenter-app-upload-broad-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        let nft_script = temp_dir.join("nft");
+        let nft_args = temp_dir.join("nft.args");
+
+        fs::write(
+            &nft_script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
+                 if [ \"$1 $2 $3 $4\" = \"list table inet {}\" ]; then exit 1; fi\n\
+                 if [ \"$1 $2 $3 $4 $5\" = \"list chain inet {} {}\" ]; then exit 1; fi\n\
+                 case \"$*\" in\n\
+                   *app-browser.scope*) echo 'missing app scope' >&2; exit 1 ;;\n\
+                 esac\n\
+                 exit 0\n",
+                nft_args.display(),
+                APP_UPLOAD_NFT_TABLE,
+                APP_UPLOAD_NFT_TABLE,
+                APP_UPLOAD_NFT_CHAIN,
+            ),
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&nft_script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&nft_script, permissions).unwrap();
+
+        let tc = TrafficControl {
+            tc_binary: "true".to_string(),
+            ip_binary: "ip".to_string(),
+            nft_binary: nft_script.to_string_lossy().into_owned(),
+        };
+        let result = tc
+            .apply_application_upload(&ApplicationUploadPlan {
+                entries: vec![ApplicationUploadPlanEntry {
+                    rule_id: "application-upload-desktop://org.example.Browser".to_string(),
+                    identity: AppIdentity::DesktopId("org.example.Browser".to_string()),
+                    display_name: "Browser".to_string(),
+                    bytes_per_second: 1024,
+                    cgroup_paths: vec![
+                        "/user.slice/user-1000.slice/user@1000.service/app.slice/app-browser.scope/session.scope".to_string(),
+                    ],
+                    pids: vec![42],
+                }],
+                skipped: Vec::new(),
+            })
+            .unwrap();
+
+        assert_eq!(
+            result.broad_fallback_rule_ids,
+            vec!["application-upload-desktop://org.example.Browser".to_string()]
+        );
+        assert!(fs::read_to_string(nft_args).unwrap().contains(
+            "add rule inet netcenter app_upload socket cgroupv2 level 4 \"user.slice/user-1000.slice/user@1000.service/app.slice\" counter meta mark set 0x4e430001"
+        ));
 
         fs::remove_dir_all(temp_dir).unwrap();
     }
