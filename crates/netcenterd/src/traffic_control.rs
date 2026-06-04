@@ -383,9 +383,19 @@ impl TrafficControl {
                         Ok(()) => {
                             installed_rules += 1;
                             installed_candidate = true;
+                            eprintln!(
+                                "netcenterd: installed application upload nft match {} -> mark 0x{mark:08x}",
+                                cgroup
+                            );
                             break;
                         }
-                        Err(error) => skipped_errors.push(error),
+                        Err(error) => {
+                            eprintln!(
+                                "netcenterd: rejected application upload nft match {}: {}",
+                                cgroup, error
+                            );
+                            skipped_errors.push(error);
+                        }
                     }
                 }
                 if !installed_candidate {
@@ -609,13 +619,49 @@ fn normalized_cgroup_path(path: &str) -> Result<String, String> {
 
 fn cgroup_path_candidates(path: &str) -> Result<Vec<String>, String> {
     let normalized = normalized_cgroup_path(path)?;
-    let mut candidates = vec![normalized.clone()];
+    let mut candidates = Vec::new();
+    push_cgroup_candidate(&mut candidates, normalized.clone());
+    for ancestor in application_cgroup_ancestors(&normalized) {
+        push_cgroup_candidate(&mut candidates, ancestor);
+    }
     if let Ok(unescaped) = unescape_cgroup_path(&normalized)
         && unescaped != normalized
     {
-        candidates.push(unescaped);
+        push_cgroup_candidate(&mut candidates, unescaped.clone());
+        for ancestor in application_cgroup_ancestors(&unescaped) {
+            push_cgroup_candidate(&mut candidates, ancestor);
+        }
     }
     Ok(candidates)
+}
+
+fn push_cgroup_candidate(candidates: &mut Vec<String>, candidate: String) {
+    if !candidates.contains(&candidate) {
+        candidates.push(candidate);
+    }
+}
+
+fn application_cgroup_ancestors(path: &str) -> Vec<String> {
+    let parts = path
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>();
+    if parts.len() <= 1 {
+        return Vec::new();
+    }
+
+    let mut ancestors = Vec::new();
+    for level in (1..parts.len()).rev() {
+        let ancestor = parts[..level].join("/");
+        if ancestor.ends_with("/app.slice") {
+            ancestors.push(ancestor);
+            break;
+        }
+        if ancestor.contains("/app.slice/") {
+            ancestors.push(ancestor);
+        }
+    }
+    ancestors
 }
 
 fn unescape_cgroup_path(path: &str) -> Result<String, String> {
@@ -925,10 +971,27 @@ mod tests {
             candidates,
             vec![
                 "user.slice/user-1000.slice/user@1000.service/app.slice/app-google\\x2dchrome@abc.service".to_string(),
+                "user.slice/user-1000.slice/user@1000.service/app.slice".to_string(),
                 "user.slice/user-1000.slice/user@1000.service/app.slice/app-google-chrome@abc.service".to_string(),
             ]
         );
         assert_eq!(cgroup_level(&candidates[0]).unwrap(), 5);
+    }
+
+    #[test]
+    fn includes_only_application_cgroup_ancestors() {
+        let ancestors = application_cgroup_ancestors(
+            "user.slice/user-1000.slice/user@1000.service/app.slice/app-browser.scope/session.scope",
+        );
+
+        assert_eq!(
+            ancestors,
+            vec![
+                "user.slice/user-1000.slice/user@1000.service/app.slice/app-browser.scope"
+                    .to_string(),
+                "user.slice/user-1000.slice/user@1000.service/app.slice".to_string(),
+            ]
+        );
     }
 
     #[test]
