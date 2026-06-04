@@ -6,7 +6,7 @@ Mission Center, with NetLimiter-style bandwidth controls.
 
 ## Current Status
 
-The current vertical prototype supports one real operation:
+The current vertical prototype supports these real operations:
 
 - apply, persist, restore, and remove a global upload limit on the default IPv4
   interface using a CAKE root qdisc
@@ -14,14 +14,20 @@ The current vertical prototype supports one real operation:
   using an IFB redirect and a CAKE qdisc
 - list applications with active network sockets through read-only `/proc`
   telemetry and desktop-entry matching
+- apply, persist, restore, disable, and remove per-application upload limits for
+  supported cgroup-backed application identities using nftables marks and HTB
+  classes
 - inspect daemon, default route, `tc`, `ip`, qdisc, ingress, and IFB state with
   `netcenterctl doctor`
 
-The daemon rejects unsupported rules. Per-application limits, live application
-traffic rates, eBPF map pinning, and TCX attachment are planned but not
-implemented.
+The daemon rejects unsupported rules. Per-application download limits, eBPF map
+pinning, and TCX attachment are planned but not implemented.
 Download shaping is labeled experimental because host-side ingress control is
 best effort, especially for UDP and QUIC traffic.
+
+Global upload shaping and per-application upload shaping are mutually exclusive
+because both need to own the default interface root qdisc. Global download
+shaping can run alongside per-application upload shaping.
 
 The control API runs on the system bus. Read-only status calls are available to
 the desktop UI. Mutating calls are authorized server-side with polkit.
@@ -99,6 +105,9 @@ Do not test it over a remote-only connection.
 The reviewed product and architecture plan is in
 [`PLAN_REVIEWED_V3.md`](PLAN_REVIEWED_V3.md). Implementation status is tracked
 separately from planned design.
+
+Manual verification steps for the currently implemented behavior are in
+[`docs/manual-smoke-tests.md`](docs/manual-smoke-tests.md).
 
 ## License
 

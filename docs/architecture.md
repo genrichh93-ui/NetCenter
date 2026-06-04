@@ -13,22 +13,36 @@ netcenter-ui                         sudo netcenterctl
        v
    netcenterd
        |
-       | tc qdisc replace/del
+       | tc, nft, ip
        v
  CAKE root qdisc on the default IPv4 interface
  IFB redirect + CAKE qdisc for experimental download shaping
+ nft cgroupv2 marks + HTB classes for application upload shaping
 ```
 
-`netcenterd` persists the accepted `global-upload` rule under
-`/var/lib/netcenter/rules.json` and restores it when the service starts.
-Unsupported rules are rejected. The GUI reads service status without elevated
-privileges. Rule changes require the `io.github.netcenter.modify-rules` polkit
-action and are checked by the daemon against the actual D-Bus caller.
+`netcenterd` persists accepted rules under `/var/lib/netcenter/rules.json` and
+restores them when the service starts. Unsupported rules are rejected. The GUI
+reads service status without elevated privileges. Rule changes require the
+`io.github.netcenter.modify-rules` polkit action and are checked by the daemon
+against the actual D-Bus caller.
 
 The download rule creates the dedicated `ifb-netcenter` device and redirects
 ingress packets through it. NetCenter refuses to create that redirect when the
 default interface already has an unmanaged ingress qdisc. This avoids silently
 overwriting an existing traffic-control configuration.
+
+Per-application upload rules are enforced for cgroup-backed application
+identities. The daemon creates an `inet netcenter app_upload` nftables chain,
+matches precise cgroup v2 paths, sets a NetCenter-owned packet mark, and maps
+that mark to an HTB class on the default interface. Multiple application upload
+rules can run in parallel; marks and class IDs are derived stably from the rule
+ID. Broad `app.slice` fallback matches are intentionally skipped to avoid
+limiting unrelated user applications.
+
+Global upload shaping and per-application upload shaping are mutually
+exclusive, because both need to own the default interface root qdisc. Global
+download shaping uses ingress plus IFB and can coexist with per-application
+upload shaping.
 
 ## Retained Experiment
 
@@ -37,7 +51,6 @@ is not loaded by the production daemon and does not enforce limits.
 
 ## Not Implemented Yet
 
-- per-application upload shaping
 - per-application download control
 - TCX attachment
 - BPF map pinning and adoption
@@ -46,21 +59,20 @@ is not loaded by the production daemon and does not enforce limits.
 These features must be added incrementally and accompanied by reproducible
 tests before the UI presents them as active.
 
-## Application Enforcement Preparation
+## Application Enforcement
 
-Application rules are persisted and surfaced in application telemetry, but the
-daemon does not install per-application kernel rules yet. The current
-`CgroupApplicationEnforcer` only classifies whether a rule target and direction
-are plausible future cgroup-enforcement candidates:
+Application rules are persisted and surfaced in application telemetry. The
+current `CgroupApplicationEnforcer` classifies whether a rule target and
+direction are enforceable:
 
-- Upload rules for `DesktopId`, `SystemdScope`, and `CgroupPath` identities are
-  reported as `Pending`.
+- Upload rules for `DesktopId`, `SystemdScope`, and `CgroupPath` identities can
+  become `Active` after nftables and tc setup succeeds.
 - Download rules are reported as `Unsupported`.
 - Combined upload and download rules are reported as `Degraded`, because only
-  the upload side is a future cgroup-enforcement candidate.
+  the upload side is enforceable today.
 - `ExePath` and `ProcessName` fallback identities are reported as `Unsupported`.
+- Disabled application rules stay persisted and are reported as `Inactive`.
 
-This avoids presenting weak process-name matches as enforceable. Future upload
-enforcement should promote only successfully installed kernel rules to `Active`;
-failed tc/BPF setup should become `Failed`, and best-effort behavior should use
-`Degraded`.
+This avoids presenting weak process-name matches as enforceable. Failed tc or
+nftables setup is reported as a daemon error and the rule mutation is rolled
+back.

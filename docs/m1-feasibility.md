@@ -25,12 +25,18 @@ traffic from the default interface to that device, and attaches a CAKE root
 qdisc there. Its behavior still needs manual and reproducible measurements for
 TCP, UDP, QUIC, VPN, Wi-Fi, and Ethernet workloads.
 
+Per-application upload shaping is implemented for supported cgroup-backed
+application identities. The daemon installs nftables cgroup v2 match rules,
+sets NetCenter-owned packet marks, and maps those marks to HTB classes on the
+default interface. Multiple application upload rules can run in parallel with
+distinct marks and classes.
+
 ## Not Yet Proven
 
 The repository does not currently contain reproducible measurements for:
 
 - shaping accuracy or CPU overhead
-- per-application HTB shaping
+- reproducible per-application HTB shaping measurements
 - TCX classifier attachment
 - UDP, QUIC, VPN, Wi-Fi, and Ethernet behavior comparisons
 
