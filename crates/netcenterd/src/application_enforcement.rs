@@ -305,6 +305,9 @@ fn application_upload_plan(
         });
     }
 
+    entries.sort_by(|left, right| left.rule_id.cmp(&right.rule_id));
+    skipped.sort_by(|left, right| left.rule_id.cmp(&right.rule_id));
+
     ApplicationUploadPlan { entries, skipped }
 }
 
@@ -765,6 +768,43 @@ mod tests {
         assert_eq!(plan.entries.len(), 1);
         assert_eq!(plan.entries[0].bytes_per_second, 1024);
         assert_eq!(plan.skipped, Vec::new());
+    }
+
+    #[test]
+    fn sorts_application_upload_plan_entries_by_rule_id() {
+        let first_identity = AppIdentity::DesktopId("org.example.First".to_string());
+        let second_identity = AppIdentity::DesktopId("org.example.Second".to_string());
+        let applications = vec![
+            application_snapshot(first_identity.clone()),
+            application_snapshot(second_identity.clone()),
+        ];
+        let rules = vec![
+            application_rule(
+                "application-upload-desktop://org.example.Second",
+                second_identity,
+                Direction::Upload,
+                2048,
+            ),
+            application_rule(
+                "application-upload-desktop://org.example.First",
+                first_identity,
+                Direction::Upload,
+                1024,
+            ),
+        ];
+
+        let plan = CgroupApplicationEnforcer.upload_plan(&applications, &rules);
+
+        assert_eq!(
+            plan.entries
+                .iter()
+                .map(|entry| entry.rule_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "application-upload-desktop://org.example.First",
+                "application-upload-desktop://org.example.Second",
+            ]
+        );
     }
 
     #[test]

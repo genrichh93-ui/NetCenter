@@ -49,6 +49,17 @@ pub struct NetCenterManager {
 }
 
 impl NetCenterManager {
+    fn remember_application_upload_signature(
+        &self,
+        signature: Vec<ApplicationUploadPlanEntry>,
+    ) -> Result<(), zbus::fdo::Error> {
+        let mut cached_signature = self.application_upload_signature.lock().map_err(|_| {
+            zbus::fdo::Error::Failed("application upload signature lock poisoned".to_string())
+        })?;
+        *cached_signature = Some(signature);
+        Ok(())
+    }
+
     fn reconcile_application_upload(
         &self,
         applications: &[netcenter_core::ApplicationSnapshot],
@@ -164,6 +175,7 @@ impl NetCenterManager {
             if !plan.entries.is_empty() {
                 match self.traffic_control.apply_application_upload(&plan) {
                     Ok(result) => {
+                        self.remember_application_upload_signature(plan.entries.clone())?;
                         println!(
                             "netcenterd: applied application upload limits on {}",
                             result.interface
@@ -189,6 +201,7 @@ impl NetCenterManager {
                     })?;
                     return Err(zbus::fdo::Error::Failed(error));
                 }
+                self.remember_application_upload_signature(Vec::new())?;
                 println!("netcenterd: stored application {direction} rule; no active upload plan");
             }
             return Ok(true);
@@ -287,6 +300,7 @@ impl NetCenterManager {
                 })?;
                 return Err(zbus::fdo::Error::Failed(error));
             }
+            self.remember_application_upload_signature(plan.entries.clone())?;
             println!(
                 "netcenterd: removed stored application rule {}",
                 removed_rule.id

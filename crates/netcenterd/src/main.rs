@@ -27,6 +27,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = Arc::new(Mutex::new(DaemonState::load(state_path())?));
     let traffic_control = TrafficControl::from_environment();
     let application_enforcer = CgroupApplicationEnforcer;
+    let mut initial_application_upload_signature = None;
     {
         let state_guard = state.lock().await;
         reapply_persisted_rules(&state_guard, &traffic_control)?;
@@ -36,6 +37,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !application_upload_plan.entries.is_empty() {
             match traffic_control.apply_application_upload(&application_upload_plan) {
                 Ok(result) => {
+                    initial_application_upload_signature =
+                        Some(application_upload_plan.entries.clone());
                     println!(
                         "netcenterd: restored application upload limits on {}",
                         result.interface
@@ -46,16 +49,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         } else {
-            let _ = traffic_control.clear_application_upload().map_err(|error| {
-                eprintln!("netcenterd: could not clear stale application upload limits: {error}");
-            });
+            match traffic_control.clear_application_upload() {
+                Ok(_) => initial_application_upload_signature = Some(Vec::new()),
+                Err(error) => {
+                    eprintln!(
+                        "netcenterd: could not clear stale application upload limits: {error}"
+                    );
+                }
+            }
         }
     }
 
     let manager = NetCenterManager {
         state,
         application_enforcer,
-        application_upload_signature: std::sync::Mutex::new(None),
+        application_upload_signature: std::sync::Mutex::new(initial_application_upload_signature),
         telemetry: std::sync::Mutex::new(ApplicationTrafficSampler::default()),
         traffic_control,
     };

@@ -1,6 +1,7 @@
 use crate::application_enforcement::{ApplicationUploadPlan, ApplicationUploadPlanEntry};
 use crate::state::{DaemonState, validate_global_rule};
 use netcenter_core::{DiagnosticState, Direction, RuleTarget, ServiceDiagnostics};
+use std::collections::HashSet;
 use std::fs;
 use std::process::Command;
 
@@ -13,11 +14,19 @@ const APP_UPLOAD_DEFAULT_CLASS: &str = "4e43:1";
 const APP_UPLOAD_NFT_TABLE: &str = "netcenter";
 const APP_UPLOAD_NFT_CHAIN: &str = "app_upload";
 const APP_UPLOAD_MARK_BASE: u32 = 0x4e43_0000;
+const APP_UPLOAD_MIN_CLASS_MINOR: u16 = 0x100;
+const APP_UPLOAD_MAX_CLASS_MINOR: u16 = 0xfffe;
 const APP_UPLOAD_UNLIMITED_BITS_PER_SECOND: &str = "1000000000000bit";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplicationUploadApplyResult {
     pub interface: String,
+}
+
+struct ApplicationUploadClassifier<'a> {
+    entry: &'a ApplicationUploadPlanEntry,
+    mark: u32,
+    classid: String,
 }
 
 #[derive(Clone)]
@@ -187,8 +196,9 @@ impl TrafficControl {
 
         let interface = default_interface()?;
         self.ensure_application_upload_root_available(&interface)?;
-        self.apply_application_upload_nft_rules(&plan.entries)?;
-        let setup_result = self.apply_application_upload_tc_rules(&interface, &plan.entries);
+        let classifiers = application_upload_classifiers(&plan.entries)?;
+        self.apply_application_upload_nft_rules(&classifiers)?;
+        let setup_result = self.apply_application_upload_tc_rules(&interface, &classifiers);
         if let Err(error) = setup_result {
             let _ = self.clear_application_upload();
             return Err(error);
@@ -319,7 +329,7 @@ impl TrafficControl {
 
     fn apply_application_upload_nft_rules(
         &self,
-        entries: &[ApplicationUploadPlanEntry],
+        classifiers: &[ApplicationUploadClassifier<'_>],
     ) -> Result<(), String> {
         if self
             .nft_output(&["list", "table", "inet", APP_UPLOAD_NFT_TABLE])
@@ -365,8 +375,9 @@ impl TrafficControl {
 
         let mut installed_rules = 0usize;
         let mut skipped_errors = Vec::new();
-        for (index, entry) in entries.iter().enumerate() {
-            let mark = application_upload_mark(index)?;
+        for classifier in classifiers {
+            let entry = classifier.entry;
+            let mark = classifier.mark;
             for cgroup_path in &entry.cgroup_paths {
                 let candidates = cgroup_path_candidates(cgroup_path)?;
                 let mut installed_candidate = false;
@@ -416,7 +427,7 @@ impl TrafficControl {
                 }
             }
         }
-        if installed_rules == 0 && !entries.is_empty() {
+        if installed_rules == 0 && !classifiers.is_empty() {
             return Err(format!(
                 "no application upload cgroup nft rules could be installed: {}",
                 skipped_errors.join("; ")
@@ -428,7 +439,7 @@ impl TrafficControl {
     fn apply_application_upload_tc_rules(
         &self,
         interface: &str,
-        entries: &[ApplicationUploadPlanEntry],
+        classifiers: &[ApplicationUploadClassifier<'_>],
     ) -> Result<(), String> {
         let _ = self.run_tc(&["qdisc", "del", "dev", interface, "root"]);
         self.run_tc(&[
@@ -477,14 +488,15 @@ impl TrafficControl {
             APP_UPLOAD_FILTER_PREF,
         ]);
 
-        for (index, entry) in entries.iter().enumerate() {
+        for classifier in classifiers {
+            let entry = classifier.entry;
             let bits_per_second = entry
                 .bytes_per_second
                 .checked_mul(8)
                 .ok_or_else(|| "application upload limit is too large".to_string())?;
-            let mark = application_upload_mark(index)?;
-            let classid = application_upload_classid(index)?;
-            let _ = self.run_tc(&["class", "del", "dev", interface, "classid", &classid]);
+            let mark = classifier.mark;
+            let classid = classifier.classid.as_str();
+            let _ = self.run_tc(&["class", "del", "dev", interface, "classid", classid]);
             self.run_tc(&[
                 "class",
                 "add",
@@ -493,7 +505,7 @@ impl TrafficControl {
                 "parent",
                 APP_UPLOAD_QDISC_HANDLE,
                 "classid",
-                &classid,
+                classid,
                 "htb",
                 "rate",
                 &format!("{bits_per_second}bit"),
@@ -515,7 +527,7 @@ impl TrafficControl {
                 &format!("0x{mark:08x}"),
                 "fw",
                 "classid",
-                &classid,
+                classid,
             ])?;
         }
         Ok(())
@@ -604,18 +616,55 @@ impl TrafficControl {
     }
 }
 
-fn application_upload_mark(index: usize) -> Result<u32, String> {
-    let offset = u32::try_from(index + 1)
-        .map_err(|_| "too many application upload rules to mark".to_string())?;
-    APP_UPLOAD_MARK_BASE
-        .checked_add(offset)
-        .ok_or_else(|| "too many application upload rules to mark".to_string())
+fn application_upload_classifiers(
+    entries: &[ApplicationUploadPlanEntry],
+) -> Result<Vec<ApplicationUploadClassifier<'_>>, String> {
+    let mut used_minors = HashSet::new();
+    let mut sorted_entries = entries.iter().collect::<Vec<_>>();
+    sorted_entries.sort_by(|left, right| left.rule_id.cmp(&right.rule_id));
+    sorted_entries
+        .into_iter()
+        .map(|entry| {
+            let minor = application_upload_class_minor(&entry.rule_id, &mut used_minors)?;
+            Ok(ApplicationUploadClassifier {
+                entry,
+                mark: APP_UPLOAD_MARK_BASE | u32::from(minor),
+                classid: application_upload_classid(minor),
+            })
+        })
+        .collect()
 }
 
-fn application_upload_classid(index: usize) -> Result<String, String> {
-    let offset = u32::try_from(index + 0x100)
-        .map_err(|_| "too many application upload classes".to_string())?;
-    Ok(format!("{APP_UPLOAD_CLASS_MAJOR}:{offset:x}"))
+fn application_upload_class_minor(
+    rule_id: &str,
+    used_minors: &mut HashSet<u16>,
+) -> Result<u16, String> {
+    let range = u32::from(APP_UPLOAD_MAX_CLASS_MINOR) - u32::from(APP_UPLOAD_MIN_CLASS_MINOR) + 1;
+    let mut minor = APP_UPLOAD_MIN_CLASS_MINOR + (stable_rule_hash(rule_id) % range) as u16;
+    for _ in 0..range {
+        if used_minors.insert(minor) {
+            return Ok(minor);
+        }
+        minor = if minor == APP_UPLOAD_MAX_CLASS_MINOR {
+            APP_UPLOAD_MIN_CLASS_MINOR
+        } else {
+            minor + 1
+        };
+    }
+    Err("too many application upload rules to assign classes".to_string())
+}
+
+fn application_upload_classid(minor: u16) -> String {
+    format!("{APP_UPLOAD_CLASS_MAJOR}:{minor:x}")
+}
+
+fn stable_rule_hash(value: &str) -> u32 {
+    let mut hash = 0x811c_9dc5u32;
+    for byte in value.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
 }
 
 fn normalized_cgroup_path(path: &str) -> Result<String, String> {
@@ -870,7 +919,7 @@ mod tests {
     }
 
     #[test]
-    fn applies_application_upload_with_nft_mark_and_tc_fw_class() {
+    fn applies_application_upload_with_distinct_nft_marks_and_tc_fw_classes() {
         let temp_dir = std::env::temp_dir().join(format!(
             "netcenter-application-upload-test-{}",
             std::process::id()
@@ -916,19 +965,40 @@ mod tests {
             ip_binary: "ip".to_string(),
             nft_binary: nft_script.to_string_lossy().into_owned(),
         };
+        let entries = vec![
+            application_upload_entry(
+                "application-upload-desktop://org.example.App",
+                "org.example.App",
+                "Example",
+                1024,
+                "/user.slice/user-1000.slice/app.slice/app-example.scope",
+            ),
+            application_upload_entry(
+                "application-upload-desktop://org.example.Other",
+                "org.example.Other",
+                "Other",
+                2048,
+                "/user.slice/user-1000.slice/app.slice/app-other.scope",
+            ),
+        ];
+        let expected_classifiers = application_upload_classifiers(&entries)
+            .unwrap()
+            .iter()
+            .map(|classifier| {
+                (
+                    format!("0x{:08x}", classifier.mark),
+                    classifier.classid.clone(),
+                    normalized_cgroup_path(&classifier.entry.cgroup_paths[0]).unwrap(),
+                    classifier.entry.bytes_per_second * 8,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_ne!(expected_classifiers[0].0, expected_classifiers[1].0);
+        assert_ne!(expected_classifiers[0].1, expected_classifiers[1].1);
+
         let result = tc
             .apply_application_upload(&ApplicationUploadPlan {
-                entries: vec![ApplicationUploadPlanEntry {
-                    rule_id: "application-upload-desktop://org.example.App".to_string(),
-                    identity: AppIdentity::DesktopId("org.example.App".to_string()),
-                    display_name: "Example".to_string(),
-                    bytes_per_second: 1024,
-                    cgroup_paths: vec![
-                        "/user.slice/user-1000.slice/app.slice/app-example.scope".to_string(),
-                    ],
-                    skipped_broad_cgroup_paths: Vec::new(),
-                    pids: vec![42],
-                }],
+                entries,
                 skipped: Vec::new(),
             })
             .unwrap();
@@ -943,25 +1013,60 @@ mod tests {
         assert!(nft_log.contains(&format!(
             "flush chain inet {APP_UPLOAD_NFT_TABLE} {APP_UPLOAD_NFT_CHAIN}"
         )));
-        assert!(nft_log.contains(
-            "add rule inet netcenter app_upload socket cgroupv2 level 4 \"user.slice/user-1000.slice/app.slice/app-example.scope\" counter meta mark set 0x4e430001"
-        ));
         assert!(tc_log.contains(&format!("qdisc del dev {interface} root")));
         assert!(tc_log.contains(&format!(
             "qdisc add dev {interface} root handle {APP_UPLOAD_QDISC_HANDLE} htb default 1"
         )));
-        assert!(tc_log.contains(&format!("class del dev {interface} classid 4e43:100")));
-        assert!(tc_log.contains(&format!(
-            "class add dev {interface} parent {APP_UPLOAD_QDISC_HANDLE} classid 4e43:100 htb rate 8192bit ceil 8192bit"
-        )));
         assert!(tc_log.contains(&format!(
             "filter del dev {interface} parent {APP_UPLOAD_QDISC_HANDLE} pref {APP_UPLOAD_FILTER_PREF}"
         )));
-        assert!(tc_log.contains(&format!(
-            "filter add dev {interface} parent {APP_UPLOAD_QDISC_HANDLE} protocol all pref {APP_UPLOAD_FILTER_PREF} handle 0x4e430001 fw classid 4e43:100"
-        )));
+        for (mark, classid, cgroup_path, bits_per_second) in expected_classifiers {
+            assert!(nft_log.contains(&format!(
+                "add rule inet netcenter app_upload socket cgroupv2 level 4 \"{cgroup_path}\" counter meta mark set {mark}"
+            )));
+            assert!(tc_log.contains(&format!("class del dev {interface} classid {classid}")));
+            assert!(tc_log.contains(&format!(
+                "class add dev {interface} parent {APP_UPLOAD_QDISC_HANDLE} classid {classid} htb rate {bits_per_second}bit ceil {bits_per_second}bit"
+            )));
+            assert!(tc_log.contains(&format!(
+                "filter add dev {interface} parent {APP_UPLOAD_QDISC_HANDLE} protocol all pref {APP_UPLOAD_FILTER_PREF} handle {mark} fw classid {classid}"
+            )));
+        }
 
         fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn derives_application_upload_classifiers_from_rule_ids() {
+        let first = application_upload_entry(
+            "application-upload-desktop://org.example.App",
+            "org.example.App",
+            "Example",
+            1024,
+            "/user.slice/user-1000.slice/app.slice/app-example.scope",
+        );
+        let second = application_upload_entry(
+            "application-upload-desktop://org.example.Other",
+            "org.example.Other",
+            "Other",
+            2048,
+            "/user.slice/user-1000.slice/app.slice/app-other.scope",
+        );
+        let forward = classifier_ids(&[first.clone(), second.clone()]);
+        let reverse = classifier_ids(&[second, first]);
+
+        assert_eq!(
+            forward["application-upload-desktop://org.example.App"],
+            reverse["application-upload-desktop://org.example.App"]
+        );
+        assert_eq!(
+            forward["application-upload-desktop://org.example.Other"],
+            reverse["application-upload-desktop://org.example.Other"]
+        );
+        assert_ne!(
+            forward["application-upload-desktop://org.example.App"],
+            forward["application-upload-desktop://org.example.Other"]
+        );
     }
 
     #[test]
@@ -1038,5 +1143,38 @@ mod tests {
             nft_string_literal("user.slice/app-\"quoted\"\\path.scope"),
             "\"user.slice/app-\\\"quoted\\\"\\path.scope\""
         );
+    }
+
+    fn classifier_ids(
+        entries: &[ApplicationUploadPlanEntry],
+    ) -> std::collections::BTreeMap<String, (u32, String)> {
+        application_upload_classifiers(entries)
+            .unwrap()
+            .into_iter()
+            .map(|classifier| {
+                (
+                    classifier.entry.rule_id.clone(),
+                    (classifier.mark, classifier.classid),
+                )
+            })
+            .collect()
+    }
+
+    fn application_upload_entry(
+        rule_id: &str,
+        desktop_id: &str,
+        display_name: &str,
+        bytes_per_second: u64,
+        cgroup_path: &str,
+    ) -> ApplicationUploadPlanEntry {
+        ApplicationUploadPlanEntry {
+            rule_id: rule_id.to_string(),
+            identity: AppIdentity::DesktopId(desktop_id.to_string()),
+            display_name: display_name.to_string(),
+            bytes_per_second,
+            cgroup_paths: vec![cgroup_path.to_string()],
+            skipped_broad_cgroup_paths: Vec::new(),
+            pids: vec![42],
+        }
     }
 }
