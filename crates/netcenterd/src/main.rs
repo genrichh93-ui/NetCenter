@@ -56,7 +56,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         state,
         application_enforcer,
         application_upload_signature: std::sync::Mutex::new(None),
-        application_upload_broad_fallback_rule_ids: std::sync::Mutex::new(Vec::new()),
         telemetry: std::sync::Mutex::new(ApplicationTrafficSampler::default()),
         traffic_control,
     };

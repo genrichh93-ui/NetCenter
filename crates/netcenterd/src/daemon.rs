@@ -5,7 +5,7 @@ use crate::state::{
 };
 use crate::telemetry::ApplicationTrafficSampler;
 use crate::traffic_control::{TrafficControl, default_interface};
-use netcenter_core::{Direction, RuleState, RuleTarget};
+use netcenter_core::{Direction, RuleTarget};
 use std::process::Command;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -44,7 +44,6 @@ pub struct NetCenterManager {
     pub state: Arc<Mutex<DaemonState>>,
     pub application_enforcer: CgroupApplicationEnforcer,
     pub application_upload_signature: std::sync::Mutex<Option<Vec<ApplicationUploadPlanEntry>>>,
-    pub application_upload_broad_fallback_rule_ids: std::sync::Mutex<Vec<String>>,
     pub telemetry: std::sync::Mutex<ApplicationTrafficSampler>,
     pub traffic_control: TrafficControl,
 }
@@ -54,66 +53,27 @@ impl NetCenterManager {
         &self,
         applications: &[netcenter_core::ApplicationSnapshot],
         rules: &[netcenter_core::Rule],
-    ) -> Result<Vec<String>, zbus::fdo::Error> {
+    ) -> Result<(), zbus::fdo::Error> {
         let plan = self.application_enforcer.upload_plan(applications, rules);
         let signature = plan.entries.clone();
         let mut cached_signature = self.application_upload_signature.lock().map_err(|_| {
             zbus::fdo::Error::Failed("application upload signature lock poisoned".to_string())
         })?;
         if cached_signature.as_ref() == Some(&signature) {
-            return self
-                .application_upload_broad_fallback_rule_ids
-                .lock()
-                .map(|rule_ids| rule_ids.clone())
-                .map_err(|_| {
-                    zbus::fdo::Error::Failed(
-                        "application upload fallback lock poisoned".to_string(),
-                    )
-                });
+            return Ok(());
         }
 
-        let broad_fallback_rule_ids = if plan.entries.is_empty() {
+        if plan.entries.is_empty() {
             self.traffic_control
                 .clear_application_upload()
                 .map_err(zbus::fdo::Error::Failed)?;
-            Vec::new()
         } else {
             self.traffic_control
                 .apply_application_upload(&plan)
-                .map_err(zbus::fdo::Error::Failed)?
-                .broad_fallback_rule_ids
-        };
-        *cached_signature = Some(signature);
-        *self
-            .application_upload_broad_fallback_rule_ids
-            .lock()
-            .map_err(|_| {
-                zbus::fdo::Error::Failed("application upload fallback lock poisoned".to_string())
-            })? = broad_fallback_rule_ids.clone();
-        Ok(broad_fallback_rule_ids)
-    }
-}
-
-fn mark_broad_application_upload_fallback(
-    applications: &mut [netcenter_core::ApplicationSnapshot],
-    broad_fallback_rule_ids: &[String],
-) {
-    if broad_fallback_rule_ids.is_empty() {
-        return;
-    }
-
-    for application in applications {
-        if application
-            .matched_rule_ids
-            .iter()
-            .any(|rule_id| broad_fallback_rule_ids.contains(rule_id))
-        {
-            application.state = RuleState::Degraded;
-            application.error_message = Some(
-                "Application upload limit is active using a broad cgroup fallback; it may affect other user apps."
-                    .to_string(),
-            );
+                .map_err(zbus::fdo::Error::Failed)?;
         }
+        *cached_signature = Some(signature);
+        Ok(())
     }
 }
 
@@ -144,8 +104,7 @@ impl NetCenterManager {
         drop(state);
         let mut applications = collect_applications(&rules, &self.application_enforcer)
             .map_err(zbus::fdo::Error::Failed)?;
-        let broad_fallback_rule_ids = self.reconcile_application_upload(&applications, &rules)?;
-        mark_broad_application_upload_fallback(&mut applications, &broad_fallback_rule_ids);
+        self.reconcile_application_upload(&applications, &rules)?;
         self.telemetry
             .lock()
             .map_err(|_| zbus::fdo::Error::Failed("telemetry sampler lock poisoned".to_string()))?
