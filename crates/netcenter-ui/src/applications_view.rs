@@ -237,16 +237,11 @@ fn update_rule_controls(
             .map(|limit| editable_bandwidth(limit, widgets.upload_dropdown.selected()))
             .unwrap_or_default(),
     );
-    widgets
-        .rule_note
-        .set_label(application.error_message.as_deref().unwrap_or_else(|| {
-            application_rule_note(
-                application.state,
-                download_limit.is_some(),
-                upload_limit.is_some(),
-                &application.matched_rule_ids,
-            )
-        }));
+    widgets.rule_note.set_label(application_popover_note(
+        application,
+        download_limit.is_some(),
+        upload_limit.is_some(),
+    ));
     if !has_rule {
         widgets
             .rule_button
@@ -306,6 +301,33 @@ fn application_rule_note(
             }
         }
         RuleState::Degraded => "Application rule is partially supported.",
+    }
+}
+
+fn application_popover_note(
+    application: &ApplicationSnapshot,
+    has_download: bool,
+    has_upload: bool,
+) -> &str {
+    match application.state {
+        RuleState::Failed | RuleState::Stale | RuleState::Unsupported => {
+            application.error_message.as_deref().unwrap_or_else(|| {
+                application_rule_note(
+                    application.state,
+                    has_download,
+                    has_upload,
+                    &application.matched_rule_ids,
+                )
+            })
+        }
+        RuleState::Active | RuleState::Pending | RuleState::Degraded | RuleState::Inactive => {
+            application_rule_note(
+                application.state,
+                has_download,
+                has_upload,
+                &application.matched_rule_ids,
+            )
+        }
     }
 }
 
@@ -881,5 +903,32 @@ mod tests {
         let note =
             application_rule_note(RuleState::Active, false, true, &["some-rule".to_string()]);
         assert_eq!(note, "Application rule is active.");
+    }
+
+    #[test]
+    fn popover_note_hides_active_enforcement_details() {
+        let mut application = application_snapshot(1000, "/user.slice/user-1000.slice/app.slice");
+        application.state = RuleState::Active;
+        application.matched_rule_ids = vec!["application-upload-proc:example".to_string()];
+        application.error_message = Some(
+            "Application upload limit is active for 2 process(es) across 2 cgroup(s) at 250000 B/s. Download limit is active for 11 socket flow(s) at 250000 B/s."
+                .to_string(),
+        );
+
+        let note = application_popover_note(&application, true, true);
+
+        assert_eq!(note, "Application rule is active.");
+    }
+
+    #[test]
+    fn popover_note_keeps_actionable_error_details() {
+        let mut application = application_snapshot(1000, "/user.slice/user-1000.slice/app.slice");
+        application.state = RuleState::Failed;
+        application.matched_rule_ids = vec!["application-upload-proc:example".to_string()];
+        application.error_message = Some("tc failed: permission denied".to_string());
+
+        let note = application_popover_note(&application, false, true);
+
+        assert_eq!(note, "tc failed: permission denied");
     }
 }
