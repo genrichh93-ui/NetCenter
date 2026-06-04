@@ -352,13 +352,128 @@ pub fn app_upload_broad_cgroup_fallbacks(output: &str) -> Vec<String> {
         .collect()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppUploadNftRule {
+    pub cgroup_path: String,
+    pub packets: u64,
+    pub bytes: u64,
+    pub mark: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppUploadClassStat {
+    pub classid: String,
+    pub rate: Option<String>,
+    pub packets: u64,
+    pub bytes: u64,
+    pub overlimits: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppUploadFilterMapping {
+    pub mark: String,
+    pub classid: String,
+}
+
+pub fn app_upload_nft_rules(output: &str, mark_prefix: &str) -> Vec<AppUploadNftRule> {
+    output
+        .lines()
+        .filter(|line| {
+            line.contains("socket cgroupv2")
+                && line.contains("meta mark set")
+                && line.contains(mark_prefix)
+        })
+        .filter_map(|line| {
+            Some(AppUploadNftRule {
+                cgroup_path: extract_first_quoted_string(line)?,
+                packets: parse_number_after(line, "packets").unwrap_or_default(),
+                bytes: parse_number_after(line, "bytes").unwrap_or_default(),
+                mark: parse_token_after(line, "set")?.to_string(),
+            })
+        })
+        .collect()
+}
+
+pub fn app_upload_class_stats(output: &str, class_major: &str) -> Vec<AppUploadClassStat> {
+    let mut stats = Vec::new();
+    let mut current = None;
+    let class_prefix = format!("{class_major}:");
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("class htb ") {
+            if let Some(stat) = current.take() {
+                stats.push(stat);
+            }
+
+            let Some(classid) = trimmed.split_whitespace().nth(2) else {
+                continue;
+            };
+            if !classid.starts_with(&class_prefix) {
+                continue;
+            }
+
+            current = Some(AppUploadClassStat {
+                classid: classid.to_string(),
+                rate: parse_token_after(trimmed, "rate").map(ToOwned::to_owned),
+                packets: 0,
+                bytes: 0,
+                overlimits: 0,
+            });
+        } else if trimmed.starts_with("Sent ")
+            && let Some(stat) = current.as_mut()
+        {
+            stat.bytes = parse_token_after(trimmed, "Sent")
+                .and_then(|value| value.parse().ok())
+                .unwrap_or_default();
+            stat.packets = parse_number_after(trimmed, "bytes").unwrap_or_default();
+            stat.overlimits = parse_number_after(trimmed, "overlimits").unwrap_or_default();
+        }
+    }
+
+    if let Some(stat) = current {
+        stats.push(stat);
+    }
+
+    stats
+}
+
+pub fn app_upload_filter_mappings(
+    output: &str,
+    filter_pref: &str,
+    mark_prefix: &str,
+    class_major: &str,
+) -> Vec<AppUploadFilterMapping> {
+    output
+        .lines()
+        .filter(|line| {
+            line.contains(filter_pref)
+                && line.contains("handle")
+                && line.contains(mark_prefix)
+                && line.contains("classid")
+                && line.contains(class_major)
+        })
+        .filter_map(|line| {
+            Some(AppUploadFilterMapping {
+                mark: parse_token_after(line, "handle")?.to_string(),
+                classid: parse_token_after(line, "classid")?.to_string(),
+            })
+        })
+        .collect()
+}
+
 fn extract_first_quoted_string(line: &str) -> Option<String> {
     let start = line.find('"')?;
     let mut escaped = false;
     let mut value = String::new();
     for character in line[start + 1..].chars() {
         if escaped {
-            value.push(character);
+            if character == '"' || character == '\\' {
+                value.push(character);
+            } else {
+                value.push('\\');
+                value.push(character);
+            }
             escaped = false;
             continue;
         }
@@ -369,6 +484,20 @@ fn extract_first_quoted_string(line: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn parse_token_after<'a>(line: &'a str, token: &str) -> Option<&'a str> {
+    let mut fields = line.split_whitespace();
+    while let Some(field) = fields.next() {
+        if field == token {
+            return fields.next();
+        }
+    }
+    None
+}
+
+fn parse_number_after(line: &str, token: &str) -> Option<u64> {
+    parse_token_after(line, token).and_then(|value| value.trim_end_matches(',').parse().ok())
 }
 
 /// Complete configuration for a limit rule.
@@ -764,6 +893,71 @@ mod tests {
                  socket cgroupv2 level 4 \"user.slice/user-1000.slice/user@1000.service/app.slice\" counter meta mark set 0x4e430001",
             ),
             vec!["user.slice/user-1000.slice/user@1000.service/app.slice".to_string()]
+        );
+    }
+
+    #[test]
+    fn parses_application_upload_nft_rule_counters() {
+        assert_eq!(
+            app_upload_nft_rules(
+                "socket cgroupv2 level 5 \"user.slice/user-1000.slice/user@1000.service/app.slice/app-google\\x2dchrome@abc.service\" counter packets 6002 bytes 883248 meta mark set 0x4e430001 # handle 25",
+                "0x4e43",
+            ),
+            vec![AppUploadNftRule {
+                cgroup_path:
+                    "user.slice/user-1000.slice/user@1000.service/app.slice/app-google\\x2dchrome@abc.service"
+                        .to_string(),
+                packets: 6002,
+                bytes: 883248,
+                mark: "0x4e430001".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn parses_application_upload_class_stats() {
+        assert_eq!(
+            app_upload_class_stats(
+                "class htb 4e43:100 root prio 0 rate 250Kbit ceil 250Kbit burst 1600b cburst 1600b\n\
+                  Sent 978922 bytes 6179 pkt (dropped 0, overlimits 5817 requeues 0)\n\
+                  backlog 0b 0p requeues 0\n\
+                 class htb 4e43:1 root prio 0 rate 1Tbit ceil 1Tbit burst 8000b cburst 8000b\n\
+                  Sent 134697 bytes 417 pkt (dropped 0, overlimits 3 requeues 0)",
+                "4e43",
+            ),
+            vec![
+                AppUploadClassStat {
+                    classid: "4e43:100".to_string(),
+                    rate: Some("250Kbit".to_string()),
+                    packets: 6179,
+                    bytes: 978922,
+                    overlimits: 5817,
+                },
+                AppUploadClassStat {
+                    classid: "4e43:1".to_string(),
+                    rate: Some("1Tbit".to_string()),
+                    packets: 417,
+                    bytes: 134697,
+                    overlimits: 3,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_application_upload_filter_mappings() {
+        assert_eq!(
+            app_upload_filter_mappings(
+                "filter protocol all pref 49160 fw chain 0\n\
+                 filter protocol all pref 49160 fw chain 0 handle 0x4e430001 classid 4e43:100",
+                "49160",
+                "0x4e43",
+                "4e43",
+            ),
+            vec![AppUploadFilterMapping {
+                mark: "0x4e430001".to_string(),
+                classid: "4e43:100".to_string(),
+            }]
         );
     }
 }

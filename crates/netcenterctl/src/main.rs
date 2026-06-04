@@ -2,6 +2,7 @@ use clap::{Parser, Subcommand};
 use netcenter_core::{
     ApplicationSnapshot, DiagnosticState, Direction, LimitMode, Rule, RuleTarget,
 };
+use std::collections::BTreeMap;
 use std::fs;
 use std::process::Command;
 use zbus::proxy;
@@ -252,7 +253,7 @@ async fn run_doctor() {
 fn print_application_upload_shaping(interface: &str) {
     println!("Application upload shaping");
 
-    match command_output(
+    let nft_output = command_output(
         "nft",
         &[
             "-a",
@@ -262,51 +263,10 @@ fn print_application_upload_shaping(interface: &str) {
             APP_UPLOAD_NFT_TABLE,
             APP_UPLOAD_NFT_CHAIN,
         ],
-    ) {
-        Ok(output) => {
-            print_diagnostic_state(
-                "nft cgroup mark rules present",
-                "nft app_upload rules not present",
-                &netcenter_core::app_upload_nft_rule_state(&output, APP_UPLOAD_MARK_PREFIX),
-            );
-            for fallback in netcenter_core::app_upload_broad_cgroup_fallbacks(&output) {
-                println!(
-                    "WARN broad cgroup fallback active: {fallback}; it may affect other user apps"
-                );
-            }
-            print_output_block(&output);
-        }
-        Err(error) if is_missing_probe_error(&error) => {
-            println!("INFO nft app_upload chain not present: {error}");
-        }
-        Err(error) => println!("WARN could not inspect nft app_upload chain: {error}"),
-    }
-
-    match command_output("tc", &["qdisc", "show", "dev", interface]) {
-        Ok(output) => {
-            print_diagnostic_state(
-                &format!("root HTB qdisc present on {interface}"),
-                &format!("root HTB qdisc not present on {interface}"),
-                &netcenter_core::app_upload_htb_qdisc_state(&output, APP_UPLOAD_QDISC_HANDLE),
-            );
-            print_output_block(&output);
-        }
-        Err(error) => println!("WARN could not inspect application upload qdisc: {error}"),
-    }
-
-    match command_output("tc", &["-s", "class", "show", "dev", interface]) {
-        Ok(output) => {
-            print_diagnostic_state(
-                "application upload HTB classes present",
-                "application upload HTB classes not present",
-                &netcenter_core::app_upload_class_state(&output, APP_UPLOAD_CLASS_MAJOR),
-            );
-            print_output_block(&output);
-        }
-        Err(error) => println!("WARN could not inspect application upload classes: {error}"),
-    }
-
-    match command_output(
+    );
+    let qdisc_output = command_output("tc", &["qdisc", "show", "dev", interface]);
+    let class_output = command_output("tc", &["-s", "class", "show", "dev", interface]);
+    let filter_output = command_output(
         "tc",
         &[
             "filter",
@@ -316,21 +276,219 @@ fn print_application_upload_shaping(interface: &str) {
             "parent",
             APP_UPLOAD_QDISC_HANDLE,
         ],
-    ) {
+    );
+
+    match &nft_output {
+        Ok(output) => {
+            print_diagnostic_state(
+                "nft cgroup mark rules present",
+                "nft app_upload rules not present",
+                &netcenter_core::app_upload_nft_rule_state(output, APP_UPLOAD_MARK_PREFIX),
+            );
+            for fallback in netcenter_core::app_upload_broad_cgroup_fallbacks(output) {
+                println!(
+                    "WARN broad cgroup fallback active: {fallback}; it may affect other user apps"
+                );
+            }
+        }
+        Err(error) if is_missing_probe_error(error) => {
+            println!("INFO nft app_upload chain not present: {error}");
+        }
+        Err(error) => println!("WARN could not inspect nft app_upload chain: {error}"),
+    }
+
+    match &qdisc_output {
+        Ok(output) => {
+            print_diagnostic_state(
+                &format!("root HTB qdisc present on {interface}"),
+                &format!("root HTB qdisc not present on {interface}"),
+                &netcenter_core::app_upload_htb_qdisc_state(output, APP_UPLOAD_QDISC_HANDLE),
+            );
+        }
+        Err(error) => println!("WARN could not inspect application upload qdisc: {error}"),
+    }
+
+    match &class_output {
+        Ok(output) => {
+            print_diagnostic_state(
+                "application upload HTB classes present",
+                "application upload HTB classes not present",
+                &netcenter_core::app_upload_class_state(output, APP_UPLOAD_CLASS_MAJOR),
+            );
+        }
+        Err(error) => println!("WARN could not inspect application upload classes: {error}"),
+    }
+
+    match &filter_output {
         Ok(output) => {
             print_diagnostic_state(
                 "application upload fw filter present",
                 "application upload fw filter not present",
                 &netcenter_core::app_upload_fw_filter_state(
-                    &output,
+                    output,
                     APP_UPLOAD_FILTER_PREF,
                     APP_UPLOAD_MARK_PREFIX,
                     APP_UPLOAD_CLASS_MAJOR,
                 ),
             );
-            print_output_block(&output);
         }
         Err(error) => println!("WARN could not inspect application upload filters: {error}"),
+    }
+
+    print_application_upload_summary(
+        nft_output.as_deref().ok(),
+        class_output.as_deref().ok(),
+        filter_output.as_deref().ok(),
+    );
+
+    print_optional_output_block("nft app_upload", &nft_output);
+    print_optional_output_block("root qdisc", &qdisc_output);
+    print_optional_output_block("HTB classes", &class_output);
+    print_optional_output_block("fw filters", &filter_output);
+}
+
+fn print_application_upload_summary(
+    nft_output: Option<&str>,
+    class_output: Option<&str>,
+    filter_output: Option<&str>,
+) {
+    let Some(nft_output) = nft_output else {
+        return;
+    };
+    let rules = netcenter_core::app_upload_nft_rules(nft_output, APP_UPLOAD_MARK_PREFIX);
+    if rules.is_empty() {
+        return;
+    }
+
+    println!("Application upload summary");
+
+    let class_stats = class_output
+        .map(|output| netcenter_core::app_upload_class_stats(output, APP_UPLOAD_CLASS_MAJOR))
+        .unwrap_or_default();
+    let filter_mappings = filter_output
+        .map(|output| {
+            netcenter_core::app_upload_filter_mappings(
+                output,
+                APP_UPLOAD_FILTER_PREF,
+                APP_UPLOAD_MARK_PREFIX,
+                APP_UPLOAD_CLASS_MAJOR,
+            )
+        })
+        .unwrap_or_default();
+
+    let mut rules_by_mark = BTreeMap::<String, Vec<_>>::new();
+    for rule in rules {
+        rules_by_mark
+            .entry(rule.mark.clone())
+            .or_default()
+            .push(rule);
+    }
+
+    for (mark, rules) in rules_by_mark {
+        let cgroup_count = rules.len();
+        let marked_packets = rules
+            .iter()
+            .map(|rule| rule.packets)
+            .fold(0u64, u64::saturating_add);
+        let marked_bytes = rules
+            .iter()
+            .map(|rule| rule.bytes)
+            .fold(0u64, u64::saturating_add);
+
+        let mapping = filter_mappings.iter().find(|mapping| mapping.mark == mark);
+        let class = mapping.and_then(|mapping| {
+            class_stats
+                .iter()
+                .find(|class| class.classid == mapping.classid)
+        });
+
+        match (mapping, class) {
+            (Some(mapping), Some(class)) if class.overlimits > 0 => {
+                println!(
+                    "OK   {mark} -> {}: {} cgroup(s), {} / {} pkt marked; throttling active (overlimits {})",
+                    mapping.classid,
+                    cgroup_count,
+                    format_bytes(marked_bytes),
+                    marked_packets,
+                    class.overlimits
+                );
+                print_application_upload_class_summary(class);
+            }
+            (Some(mapping), Some(class)) if class.packets > 0 => {
+                println!(
+                    "INFO {mark} -> {}: {} cgroup(s), {} / {} pkt marked; traffic classified, no throttling pressure yet",
+                    mapping.classid,
+                    cgroup_count,
+                    format_bytes(marked_bytes),
+                    marked_packets
+                );
+                print_application_upload_class_summary(class);
+            }
+            (Some(mapping), Some(class)) => {
+                println!(
+                    "INFO {mark} -> {}: {} cgroup(s) installed; no classified traffic yet",
+                    mapping.classid, cgroup_count
+                );
+                print_application_upload_class_summary(class);
+            }
+            (Some(mapping), None) => {
+                println!(
+                    "WARN {mark} -> {}: {} cgroup(s), {} / {} pkt marked; class stats missing",
+                    mapping.classid,
+                    cgroup_count,
+                    format_bytes(marked_bytes),
+                    marked_packets
+                );
+            }
+            (None, _) => {
+                println!(
+                    "WARN {mark}: {} cgroup(s), {} / {} pkt marked; no tc fw mapping found",
+                    cgroup_count,
+                    format_bytes(marked_bytes),
+                    marked_packets
+                );
+            }
+        }
+
+        for rule in rules {
+            println!(
+                "     {} / {} pkt  {}",
+                format_bytes(rule.bytes),
+                rule.packets,
+                rule.cgroup_path
+            );
+        }
+    }
+}
+
+fn print_application_upload_class_summary(class: &netcenter_core::AppUploadClassStat) {
+    let rate = class.rate.as_deref().unwrap_or("unknown rate");
+    println!(
+        "     class {}: rate {}, sent {} / {} pkt",
+        class.classid,
+        rate,
+        format_bytes(class.bytes),
+        class.packets
+    );
+}
+
+fn print_optional_output_block(label: &str, result: &Result<String, String>) {
+    if let Ok(output) = result {
+        println!("{label}");
+        print_output_block(output);
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    let value = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KiB", value / 1024.0)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.1} MiB", value / 1024.0 / 1024.0)
+    } else {
+        format!("{:.1} GiB", value / 1024.0 / 1024.0 / 1024.0)
     }
 }
 
