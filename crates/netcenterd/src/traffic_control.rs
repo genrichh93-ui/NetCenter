@@ -720,7 +720,6 @@ fn nft_string_literal(value: &str) -> String {
     escaped.push('"');
     for character in value.chars() {
         match character {
-            '\\' => escaped.push_str("\\\\"),
             '"' => escaped.push_str("\\\""),
             _ => escaped.push(character),
         }
@@ -1037,7 +1036,7 @@ mod tests {
     fn quotes_nft_string_literals() {
         assert_eq!(
             nft_string_literal("user.slice/app-\"quoted\"\\path.scope"),
-            "\"user.slice/app-\\\"quoted\\\"\\\\path.scope\""
+            "\"user.slice/app-\\\"quoted\\\"\\path.scope\""
         );
     }
 }

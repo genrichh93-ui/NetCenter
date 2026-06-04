@@ -251,7 +251,6 @@ fn application_upload_plan(
         let mut raw_cgroup_paths = application
             .processes
             .iter()
-            .filter(|process| process.network_active)
             .map(|process| process.cgroup_path.trim())
             .filter(|path| !path.is_empty())
             .map(ToOwned::to_owned)
@@ -574,7 +573,7 @@ mod tests {
     }
 
     #[test]
-    fn plans_all_network_process_cgroups_for_application_upload_rule() {
+    fn plans_all_child_process_cgroups_for_application_upload_rule() {
         let identity = AppIdentity::DesktopId("org.example.App".to_string());
         let mut application = application_snapshot(identity.clone());
         application.processes = vec![
@@ -608,6 +607,7 @@ mod tests {
             vec![
                 "/user.slice/user-1000.slice/app.slice/app-example-a.scope".to_string(),
                 "/user.slice/user-1000.slice/app.slice/app-example-b.scope".to_string(),
+                "/user.slice/user-1000.slice/app.slice/app-example-idle.scope".to_string(),
                 "/user.slice/user-1000.slice/app.slice/app-example.scope".to_string(),
             ]
         );
