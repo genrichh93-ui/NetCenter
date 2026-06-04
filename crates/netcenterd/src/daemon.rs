@@ -10,6 +10,7 @@ use crate::traffic_control::{TrafficControl, default_interface};
 use netcenter_core::{Direction, RuleTarget};
 use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Mutex;
 use zbus::interface;
 use zbus::message::Header;
@@ -45,8 +46,10 @@ fn authorize_rule_change(header: &Header<'_>) -> Result<(), zbus::fdo::Error> {
 pub struct NetCenterManager {
     pub state: Arc<Mutex<DaemonState>>,
     pub application_enforcer: CgroupApplicationEnforcer,
-    pub application_upload_signature: std::sync::Mutex<Option<Vec<ApplicationUploadPlanEntry>>>,
-    pub application_download_signature: std::sync::Mutex<Option<Vec<ApplicationDownloadPlanEntry>>>,
+    pub application_upload_signature:
+        Arc<std::sync::Mutex<Option<Vec<ApplicationUploadPlanEntry>>>>,
+    pub application_download_signature:
+        Arc<std::sync::Mutex<Option<Vec<ApplicationDownloadPlanEntry>>>>,
     pub telemetry: std::sync::Mutex<ApplicationTrafficSampler>,
     pub traffic_control: TrafficControl,
 }
@@ -86,6 +89,94 @@ pub(crate) fn application_download_signature(
 fn has_active_global_rule(rules: &[netcenter_core::Rule], direction: Direction) -> bool {
     rules.iter().any(|rule| {
         rule.enabled && matches!(rule.target, RuleTarget::Global) && rule.direction == direction
+    })
+}
+
+fn has_enabled_application_download_rule(rules: &[netcenter_core::Rule]) -> bool {
+    rules.iter().any(|rule| {
+        rule.enabled
+            && rule.direction == Direction::Download
+            && matches!(rule.target, RuleTarget::Application(_))
+    })
+}
+
+pub(crate) fn spawn_application_download_reconciler(
+    state: Arc<Mutex<DaemonState>>,
+    traffic_control: TrafficControl,
+    application_download_signature_cache: Arc<
+        std::sync::Mutex<Option<Vec<ApplicationDownloadPlanEntry>>>,
+    >,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(500));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let enforcer = CgroupApplicationEnforcer;
+
+        loop {
+            interval.tick().await;
+            let rules = {
+                let state = state.lock().await;
+                state.rules.clone()
+            };
+
+            if !has_enabled_application_download_rule(&rules)
+                || has_active_global_rule(&rules, Direction::Download)
+            {
+                continue;
+            }
+
+            let collected = match collect_application_state(&rules, &enforcer) {
+                Ok(collected) => collected,
+                Err(error) => {
+                    eprintln!("netcenterd: could not refresh application download flows: {error}");
+                    continue;
+                }
+            };
+            let plan =
+                enforcer.download_plan(&collected.applications, &collected.download_flows, &rules);
+            let signature = application_download_signature(&plan.entries);
+            {
+                let Ok(cached_signature) = application_download_signature_cache.lock() else {
+                    eprintln!(
+                        "netcenterd: could not refresh application download flows: signature lock poisoned"
+                    );
+                    continue;
+                };
+                if cached_signature.as_ref() == Some(&signature) {
+                    continue;
+                }
+            }
+
+            let refresh_result = if plan.entries.is_empty() {
+                traffic_control.clear_application_download().map(|_| ())
+            } else {
+                traffic_control
+                    .refresh_application_download(&plan)
+                    .map(|_| ())
+            };
+            match refresh_result {
+                Ok(()) => {
+                    match application_download_signature_cache.lock() {
+                        Ok(mut cached_signature) => *cached_signature = Some(signature),
+                        Err(_) => {
+                            eprintln!(
+                                "netcenterd: could not refresh application download flows: signature lock poisoned"
+                            );
+                            continue;
+                        }
+                    }
+                    if !plan.entries.is_empty() {
+                        eprintln!(
+                            "netcenterd: refreshed application download flow filters for {} rule(s)",
+                            plan.entries.len()
+                        );
+                    }
+                }
+                Err(error) => {
+                    eprintln!("netcenterd: could not refresh application download flows: {error}");
+                }
+            }
+        }
     })
 }
 
@@ -166,7 +257,7 @@ impl NetCenterManager {
                 .map_err(zbus::fdo::Error::Failed)?;
         } else {
             self.traffic_control
-                .apply_application_download(&plan)
+                .refresh_application_download(&plan)
                 .map_err(zbus::fdo::Error::Failed)?;
         }
         *cached_signature = Some(signature);

@@ -7,7 +7,9 @@ use netcenter_core::{DiagnosticState, Direction, RuleTarget, ServiceDiagnostics}
 use std::collections::HashSet;
 use std::fs;
 use std::net::IpAddr;
-use std::process::Command;
+use std::process::{Command, Output};
+use std::thread;
+use std::time::Duration;
 
 pub const DOWNLOAD_IFB: &str = "ifb-netcenter";
 pub const DOWNLOAD_FILTER_PREF: &str = "49152";
@@ -256,6 +258,29 @@ impl TrafficControl {
         Ok(ApplicationDownloadApplyResult { interface })
     }
 
+    pub fn refresh_application_download(
+        &self,
+        plan: &ApplicationDownloadPlan,
+    ) -> Result<ApplicationDownloadApplyResult, String> {
+        if plan.entries.is_empty() {
+            return self.clear_application_download().map(|interface| {
+                ApplicationDownloadApplyResult {
+                    interface: interface.unwrap_or_default(),
+                }
+            });
+        }
+
+        let interface = default_interface()?;
+        self.ensure_download_redirect_available(&interface)?;
+        let classifiers = application_download_classifiers(&plan.entries)?;
+        if self.has_application_download_qdisc()? {
+            self.refresh_application_download_tc_rules(&classifiers)?;
+        } else {
+            self.apply_application_download_tc_rules(&classifiers)?;
+        }
+        Ok(ApplicationDownloadApplyResult { interface })
+    }
+
     pub fn clear_application_download(&self) -> Result<Option<String>, String> {
         let interface = default_interface()?;
         if !self.ifb_exists()? {
@@ -346,10 +371,8 @@ impl TrafficControl {
     }
 
     fn has_root_cake_qdisc(&self, interface: &str) -> Result<bool, String> {
-        let output = Command::new(&self.tc_binary)
-            .args(["qdisc", "show", "dev", interface])
-            .output()
-            .map_err(|e| format!("failed to run {}: {e}", self.tc_binary))?;
+        let output =
+            command_output_with_retry(&self.tc_binary, &["qdisc", "show", "dev", interface])?;
         if !output.status.success() {
             return Err(command_error(
                 &self.tc_binary,
@@ -389,6 +412,11 @@ impl TrafficControl {
     fn has_application_upload_qdisc(&self, interface: &str) -> Result<bool, String> {
         let output = self.tc_output(&["qdisc", "show", "dev", interface])?;
         Ok(output.contains(&format!("qdisc htb {APP_UPLOAD_QDISC_HANDLE} root")))
+    }
+
+    fn has_application_download_qdisc(&self) -> Result<bool, String> {
+        let output = self.tc_output(&["qdisc", "show", "dev", DOWNLOAD_IFB])?;
+        Ok(output.contains(&format!("qdisc htb {APP_DOWNLOAD_QDISC_HANDLE} root")))
     }
 
     fn ensure_download_redirect_available(&self, interface: &str) -> Result<(), String> {
@@ -744,6 +772,71 @@ impl TrafficControl {
         Ok(())
     }
 
+    fn refresh_application_download_tc_rules(
+        &self,
+        classifiers: &[ApplicationDownloadClassifier<'_>],
+    ) -> Result<(), String> {
+        self.run_tc(&[
+            "class",
+            "replace",
+            "dev",
+            DOWNLOAD_IFB,
+            "parent",
+            APP_DOWNLOAD_QDISC_HANDLE,
+            "classid",
+            APP_DOWNLOAD_DEFAULT_CLASS,
+            "htb",
+            "rate",
+            APP_DOWNLOAD_UNLIMITED_BITS_PER_SECOND,
+            "ceil",
+            APP_DOWNLOAD_UNLIMITED_BITS_PER_SECOND,
+        ])?;
+        let _ = self.run_tc(&[
+            "filter",
+            "del",
+            "dev",
+            DOWNLOAD_IFB,
+            "parent",
+            APP_DOWNLOAD_QDISC_HANDLE,
+            "pref",
+            APP_DOWNLOAD_FILTER_PREF,
+        ]);
+
+        for classifier in classifiers {
+            self.replace_application_download_class(classifier)?;
+            for flow in &classifier.entry.flows {
+                self.add_application_download_filter(flow, &classifier.classid)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn replace_application_download_class(
+        &self,
+        classifier: &ApplicationDownloadClassifier<'_>,
+    ) -> Result<(), String> {
+        let bits_per_second = classifier
+            .entry
+            .bytes_per_second
+            .checked_mul(8)
+            .ok_or_else(|| "application download limit is too large".to_string())?;
+        self.run_tc(&[
+            "class",
+            "replace",
+            "dev",
+            DOWNLOAD_IFB,
+            "parent",
+            APP_DOWNLOAD_QDISC_HANDLE,
+            "classid",
+            &classifier.classid,
+            "htb",
+            "rate",
+            &format!("{bits_per_second}bit"),
+            "ceil",
+            &format!("{bits_per_second}bit"),
+        ])
+    }
+
     fn add_application_download_filter(
         &self,
         flow: &ApplicationSocketFlow,
@@ -805,10 +898,8 @@ impl TrafficControl {
     }
 
     fn ifb_exists(&self) -> Result<bool, String> {
-        let output = Command::new(&self.ip_binary)
-            .args(["link", "show", "dev", DOWNLOAD_IFB])
-            .output()
-            .map_err(|e| format!("failed to run {}: {e}", self.ip_binary))?;
+        let output =
+            command_output_with_retry(&self.ip_binary, &["link", "show", "dev", DOWNLOAD_IFB])?;
         Ok(output.status.success())
     }
 
@@ -836,10 +927,7 @@ impl TrafficControl {
     }
 
     fn tc_output(&self, args: &[&str]) -> Result<String, String> {
-        let output = Command::new(&self.tc_binary)
-            .args(args)
-            .output()
-            .map_err(|e| format!("failed to run {}: {e}", self.tc_binary))?;
+        let output = command_output_with_retry(&self.tc_binary, args)?;
         if output.status.success() {
             Ok(String::from_utf8_lossy(&output.stdout).into_owned())
         } else {
@@ -852,10 +940,7 @@ impl TrafficControl {
     }
 
     fn run_ip(&self, args: &[&str]) -> Result<(), String> {
-        let output = Command::new(&self.ip_binary)
-            .args(args)
-            .output()
-            .map_err(|e| format!("failed to run {}: {e}", self.ip_binary))?;
+        let output = command_output_with_retry(&self.ip_binary, args)?;
         if output.status.success() {
             Ok(())
         } else {
@@ -864,10 +949,7 @@ impl TrafficControl {
     }
 
     fn nft_output(&self, args: &[&str]) -> Result<String, String> {
-        let output = Command::new(&self.nft_binary)
-            .args(args)
-            .output()
-            .map_err(|e| format!("failed to run {}: {e}", self.nft_binary))?;
+        let output = command_output_with_retry(&self.nft_binary, args)?;
         if output.status.success() {
             Ok(String::from_utf8_lossy(&output.stdout).into_owned())
         } else {
@@ -1084,6 +1166,25 @@ fn command_error(binary: &str, args: &[&str], output: &std::process::Output) -> 
     format!("{command} failed: {}", stderr.trim())
 }
 
+fn command_output_with_retry(binary: &str, args: &[&str]) -> Result<Output, String> {
+    let mut last_error = None;
+    for _ in 0..5 {
+        match Command::new(binary).args(args).output() {
+            Ok(output) => return Ok(output),
+            Err(error) if error.raw_os_error() == Some(libc::ETXTBSY) => {
+                last_error = Some(error);
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(format!("failed to run {binary}: {error}")),
+        }
+    }
+
+    let error = last_error
+        .map(|error| error.to_string())
+        .unwrap_or_else(|| "Text file busy".to_string());
+    Err(format!("failed to run {binary}: {error}"))
+}
+
 pub fn default_interface() -> Result<String, String> {
     let routes = fs::read_to_string("/proc/net/route")
         .map_err(|e| format!("failed to read /proc/net/route: {e}"))?;
@@ -1137,14 +1238,16 @@ mod tests {
     }
 
     fn write_executable_script(path: &std::path::Path, contents: String) {
-        let mut file = fs::File::create(path).unwrap();
+        let temp_path = path.with_extension("tmp");
+        let mut file = fs::File::create(&temp_path).unwrap();
         file.write_all(contents.as_bytes()).unwrap();
         file.sync_all().unwrap();
         drop(file);
 
-        let mut permissions = fs::metadata(path).unwrap().permissions();
+        let mut permissions = fs::metadata(&temp_path).unwrap().permissions();
         permissions.set_mode(0o755);
-        fs::set_permissions(path, permissions).unwrap();
+        fs::set_permissions(&temp_path, permissions).unwrap();
+        fs::rename(temp_path, path).unwrap();
     }
 
     #[test]
@@ -1441,6 +1544,83 @@ mod tests {
         )));
         assert!(tc_log.contains(&format!(
             "filter add dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_QDISC_HANDLE} protocol ipv6 pref {APP_DOWNLOAD_FILTER_PREF} flower ip_proto tcp dst_ip 2001:db8::2 dst_port 40001 src_ip 2001:db8::1 src_port 443 classid {expected_classid}"
+        )));
+
+        fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn refreshes_application_download_without_replacing_root_qdisc() {
+        let temp_dir = temp_dir("application-download-refresh-test");
+        fs::create_dir_all(&temp_dir).unwrap();
+        let tc_script = temp_dir.join("fake-tc");
+        let ip_script = temp_dir.join("fake-ip");
+        let tc_args = temp_dir.join("tc-args");
+        let ip_args = temp_dir.join("ip-args");
+
+        write_executable_script(
+            &tc_script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
+                 if [ \"$1 $2 $3 $4\" = \"qdisc show dev {}\" ]; then echo 'qdisc htb {} root refcnt 2 r2q 10 default 0x1'; fi\n\
+                 if [ \"$1 $2 $3\" = \"qdisc show dev\" ]; then echo 'qdisc ingress ffff: parent ffff:fff1 ----------------'; fi\n\
+                 if [ \"$1 $2 $3\" = \"filter show dev\" ]; then echo 'filter protocol all pref {} u32 chain 0 action order 1: mirred (Egress Redirect to device {})'; fi\n\
+                 exit 0\n",
+                tc_args.display(),
+                DOWNLOAD_IFB,
+                APP_DOWNLOAD_QDISC_HANDLE,
+                DOWNLOAD_FILTER_PREF,
+                DOWNLOAD_IFB
+            ),
+        );
+        write_executable_script(
+            &ip_script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+                ip_args.display()
+            ),
+        );
+
+        let tc = TrafficControl {
+            tc_binary: tc_script.to_string_lossy().into_owned(),
+            ip_binary: ip_script.to_string_lossy().into_owned(),
+            nft_binary: "nft".to_string(),
+        };
+        let entries = vec![application_download_entry(
+            "application-download-proc:steam",
+            "steam",
+            "Steam",
+            2048,
+            vec![socket_flow(40_000, 443)],
+        )];
+        let expected_classid = application_download_classifiers(&entries).unwrap()[0]
+            .classid
+            .clone();
+
+        tc.refresh_application_download(&ApplicationDownloadPlan {
+            entries,
+            skipped: Vec::new(),
+        })
+        .unwrap();
+        let tc_log = fs::read_to_string(tc_args).unwrap();
+        let ip_log = fs::read_to_string(ip_args).unwrap();
+
+        assert!(!ip_log.contains(&format!("link add {DOWNLOAD_IFB} type ifb")));
+        assert!(!tc_log.contains(&format!("qdisc del dev {DOWNLOAD_IFB} root")));
+        assert!(!tc_log.contains(&format!(
+            "qdisc add dev {DOWNLOAD_IFB} root handle {APP_DOWNLOAD_QDISC_HANDLE}"
+        )));
+        assert!(tc_log.contains(&format!(
+            "class replace dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_QDISC_HANDLE} classid {APP_DOWNLOAD_DEFAULT_CLASS}"
+        )));
+        assert!(tc_log.contains(&format!(
+            "class replace dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_QDISC_HANDLE} classid {expected_classid} htb rate 16384bit ceil 16384bit"
+        )));
+        assert!(tc_log.contains(&format!(
+            "filter del dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_QDISC_HANDLE} pref {APP_DOWNLOAD_FILTER_PREF}"
+        )));
+        assert!(tc_log.contains(&format!(
+            "filter add dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_QDISC_HANDLE} protocol ip pref {APP_DOWNLOAD_FILTER_PREF} flower ip_proto tcp dst_ip 192.168.1.2 dst_port 40000 src_ip 203.0.113.1 src_port 443 classid {expected_classid}"
         )));
 
         fs::remove_dir_all(temp_dir).unwrap();

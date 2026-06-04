@@ -593,7 +593,12 @@ fn parse_proc_net_socket_flow(
 
     let (local_addr, local_port) = parse_proc_net_endpoint(local)?;
     let (remote_addr, remote_port) = parse_proc_net_endpoint(remote)?;
-    if local_addr.is_unspecified() || remote_addr.is_unspecified() || remote_port == 0 {
+    if local_addr.is_unspecified()
+        || remote_addr.is_unspecified()
+        || local_addr.is_loopback()
+        || remote_addr.is_loopback()
+        || remote_port == 0
+    {
         return None;
     }
 
@@ -799,7 +804,7 @@ mod tests {
     fn parses_ipv6_tcp_socket_flow() {
         let content = "\
   sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
-   0: 00000000000000000000000001000000:9C40 0000000000000000FFFF0000010071CB:01BB 01 00000000:00000000 00:00000000 00000000 1000 0 98765 1 0000000000000000 20 4 30 10 -1\n";
+   0: B80D0120000000000000000002000000:9C40 B80D0120000000000000000001000000:01BB 01 00000000:00000000 00:00000000 00000000 1000 0 98765 1 0000000000000000 20 4 30 10 -1\n";
 
         let flows = parse_proc_net_socket_flows(content, TransportProtocol::Tcp);
 
@@ -808,9 +813,9 @@ mod tests {
             flows[0].flow,
             ApplicationSocketFlow {
                 protocol: TransportProtocol::Tcp,
-                local_addr: "::1".parse().unwrap(),
+                local_addr: "2001:db8::2".parse().unwrap(),
                 local_port: 40000,
-                remote_addr: "::ffff:203.113.0.1".parse().unwrap(),
+                remote_addr: "2001:db8::1".parse().unwrap(),
                 remote_port: 443,
             }
         );
@@ -821,6 +826,15 @@ mod tests {
         let content = "\
   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
    0: 0201A8C0:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 98765 1 0000000000000000 20 4 30 10 -1\n";
+
+        assert!(parse_proc_net_socket_flows(content, TransportProtocol::Tcp).is_empty());
+    }
+
+    #[test]
+    fn ignores_loopback_socket_flow() {
+        let content = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: 0100007F:87D6 0100007F:DFFF 01 00000000:00000000 00:00000000 00000000 1000 0 98765 1 0000000000000000 20 4 30 10 -1\n";
 
         assert!(parse_proc_net_socket_flows(content, TransportProtocol::Tcp).is_empty());
     }

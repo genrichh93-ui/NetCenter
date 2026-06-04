@@ -9,6 +9,7 @@ use crate::application_enforcement::CgroupApplicationEnforcer;
 use crate::applications::collect_application_state;
 use crate::daemon::{
     NetCenterManager, application_download_signature, application_upload_signature,
+    spawn_application_download_reconciler,
 };
 use crate::state::{DaemonState, state_path};
 use crate::telemetry::ApplicationTrafficSampler;
@@ -106,13 +107,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let application_upload_signature =
+        Arc::new(std::sync::Mutex::new(initial_application_upload_signature));
+    let application_download_signature = Arc::new(std::sync::Mutex::new(
+        initial_application_download_signature,
+    ));
+    let _application_download_reconciler = spawn_application_download_reconciler(
+        state.clone(),
+        traffic_control.clone(),
+        application_download_signature.clone(),
+    );
+
     let manager = NetCenterManager {
         state,
         application_enforcer,
-        application_upload_signature: std::sync::Mutex::new(initial_application_upload_signature),
-        application_download_signature: std::sync::Mutex::new(
-            initial_application_download_signature,
-        ),
+        application_upload_signature,
+        application_download_signature,
         telemetry: std::sync::Mutex::new(ApplicationTrafficSampler::default()),
         traffic_control,
     };
