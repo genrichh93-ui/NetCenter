@@ -155,23 +155,15 @@ pub(crate) fn spawn_application_download_reconciler(
                     .map(|_| ())
             };
             match refresh_result {
-                Ok(()) => {
-                    match application_download_signature_cache.lock() {
-                        Ok(mut cached_signature) => *cached_signature = Some(signature),
-                        Err(_) => {
-                            eprintln!(
-                                "netcenterd: could not refresh application download flows: signature lock poisoned"
-                            );
-                            continue;
-                        }
-                    }
-                    if !plan.entries.is_empty() {
+                Ok(()) => match application_download_signature_cache.lock() {
+                    Ok(mut cached_signature) => *cached_signature = Some(signature),
+                    Err(_) => {
                         eprintln!(
-                            "netcenterd: refreshed application download flow filters for {} rule(s)",
-                            plan.entries.len()
+                            "netcenterd: could not refresh application download flows: signature lock poisoned"
                         );
+                        continue;
                     }
-                }
+                },
                 Err(error) => {
                     eprintln!("netcenterd: could not refresh application download flows: {error}");
                 }
@@ -293,8 +285,14 @@ impl NetCenterManager {
         let collected = collect_application_state(&rules, &self.application_enforcer)
             .map_err(zbus::fdo::Error::Failed)?;
         let mut applications = collected.applications;
-        self.reconcile_application_upload(&applications, &rules)?;
-        self.reconcile_application_download(&applications, &collected.download_flows, &rules)?;
+        if let Err(error) = self.reconcile_application_upload(&applications, &rules) {
+            eprintln!("netcenterd: could not reconcile application upload limits: {error}");
+        }
+        if let Err(error) =
+            self.reconcile_application_download(&applications, &collected.download_flows, &rules)
+        {
+            eprintln!("netcenterd: could not reconcile application download limits: {error}");
+        }
         self.telemetry
             .lock()
             .map_err(|_| zbus::fdo::Error::Failed("telemetry sampler lock poisoned".to_string()))?

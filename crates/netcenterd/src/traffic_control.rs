@@ -805,7 +805,7 @@ impl TrafficControl {
         for classifier in classifiers {
             self.replace_application_download_class(classifier)?;
             for flow in &classifier.entry.flows {
-                self.add_application_download_filter(flow, &classifier.classid)?;
+                self.replace_application_download_filter(flow, &classifier.classid)?;
             }
         }
         Ok(())
@@ -842,6 +842,23 @@ impl TrafficControl {
         flow: &ApplicationSocketFlow,
         classid: &str,
     ) -> Result<(), String> {
+        self.application_download_filter("add", flow, classid)
+    }
+
+    fn replace_application_download_filter(
+        &self,
+        flow: &ApplicationSocketFlow,
+        classid: &str,
+    ) -> Result<(), String> {
+        self.application_download_filter("replace", flow, classid)
+    }
+
+    fn application_download_filter(
+        &self,
+        operation: &str,
+        flow: &ApplicationSocketFlow,
+        classid: &str,
+    ) -> Result<(), String> {
         let protocol = match flow.protocol {
             TransportProtocol::Tcp => "tcp",
             TransportProtocol::Udp => "udp",
@@ -857,7 +874,7 @@ impl TrafficControl {
         };
         self.run_tc(&[
             "filter",
-            "add",
+            operation,
             "dev",
             DOWNLOAD_IFB,
             "parent",
@@ -1620,7 +1637,7 @@ mod tests {
             "filter del dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_QDISC_HANDLE} pref {APP_DOWNLOAD_FILTER_PREF}"
         )));
         assert!(tc_log.contains(&format!(
-            "filter add dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_QDISC_HANDLE} protocol ip pref {APP_DOWNLOAD_FILTER_PREF} flower ip_proto tcp dst_ip 192.168.1.2 dst_port 40000 src_ip 203.0.113.1 src_port 443 classid {expected_classid}"
+            "filter replace dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_QDISC_HANDLE} protocol ip pref {APP_DOWNLOAD_FILTER_PREF} flower ip_proto tcp dst_ip 192.168.1.2 dst_port 40000 src_ip 203.0.113.1 src_port 443 classid {expected_classid}"
         )));
 
         fs::remove_dir_all(temp_dir).unwrap();
