@@ -1,16 +1,24 @@
-use crate::application_enforcement::ApplicationEnforcer;
+use crate::application_enforcement::{
+    ApplicationEnforcer, ApplicationFlowSnapshot, ApplicationSocketFlow, TransportProtocol,
+};
 use netcenter_core::{AppIdentity, ApplicationSnapshot, ProcessSnapshot, Rule};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::net::{IpAddr, Ipv4Addr};
 use std::num::NonZeroU32;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub fn collect_applications(
+pub struct CollectedApplications {
+    pub applications: Vec<ApplicationSnapshot>,
+    pub download_flows: Vec<ApplicationFlowSnapshot>,
+}
+
+pub fn collect_application_state(
     rules: &[Rule],
     enforcer: &impl ApplicationEnforcer,
-) -> Result<Vec<ApplicationSnapshot>, String> {
+) -> Result<CollectedApplications, String> {
     collect_applications_from_proc(Path::new("/proc"), rules, enforcer)
 }
 
@@ -18,8 +26,9 @@ fn collect_applications_from_proc(
     proc_root: &Path,
     rules: &[Rule],
     enforcer: &impl ApplicationEnforcer,
-) -> Result<Vec<ApplicationSnapshot>, String> {
+) -> Result<CollectedApplications, String> {
     let network_inodes = network_socket_inodes(proc_root);
+    let socket_flows = socket_flows(proc_root);
     let socket_traffic = tcp_socket_traffic();
     let mut processes = Vec::new();
 
@@ -50,6 +59,10 @@ fn collect_applications_from_proc(
             .iter()
             .filter_map(|inode| socket_traffic.get(inode).map(|traffic| (*inode, *traffic)))
             .collect();
+        let download_flows = sockets
+            .iter()
+            .filter_map(|inode| socket_flows.get(inode).map(|flow| (*inode, flow.clone())))
+            .collect();
 
         let Ok(metadata) = fs::metadata(&process_path) else {
             continue;
@@ -79,6 +92,7 @@ fn collect_applications_from_proc(
             cgroup_path: read_cgroup_path(&process_path).unwrap_or_default(),
             traffic,
             socket_traffic,
+            download_flows,
         });
     }
 
@@ -146,6 +160,8 @@ fn collect_applications_from_proc(
                     processes: Vec::new(),
                     traffic: TrafficTotals::default(),
                     accounted_socket_inodes: HashSet::new(),
+                    download_flows: Vec::new(),
+                    accounted_download_flow_inodes: HashSet::new(),
                 });
             for process in matched_processes {
                 accumulator.add_process_detail(process);
@@ -192,42 +208,52 @@ fn collect_applications_from_proc(
                 processes: Vec::new(),
                 traffic: TrafficTotals::default(),
                 accounted_socket_inodes: HashSet::new(),
+                download_flows: Vec::new(),
+                accounted_download_flow_inodes: HashSet::new(),
             })
             .add_network_process(process);
     }
 
-    let mut snapshots: Vec<_> = applications
-        .into_values()
-        .map(|mut app| {
-            app.pids.sort_unstable();
-            let rule_evaluation = enforcer.evaluate(&app.identity, rules);
-            ApplicationSnapshot {
-                identity: app.identity,
-                display_name: app.display_name,
-                icon_name: app.icon_name,
-                primary_exe_path: app.primary_exe_path,
-                uid: app.uid,
-                cgroup_path: app.cgroup_path,
-                pids: app.pids,
-                upload_bytes_total: app.traffic.upload_bytes,
-                download_bytes_total: app.traffic.download_bytes,
-                upload_rate_bps: 0,
-                download_rate_bps: 0,
-                matched_rule_ids: rule_evaluation.matched_rule_ids,
-                state: rule_evaluation.state,
-                error_message: rule_evaluation.error_message,
-                processes: app.processes,
-            }
-        })
-        .collect();
-    enforcer.enrich(&mut snapshots, rules);
+    let mut snapshots = Vec::new();
+    let mut download_flows = Vec::new();
+    for mut app in applications.into_values() {
+        app.pids.sort_unstable();
+        for flow in &app.download_flows {
+            download_flows.push(ApplicationFlowSnapshot {
+                identity: app.identity.clone(),
+                flow: flow.clone(),
+            });
+        }
+        let rule_evaluation = enforcer.evaluate(&app.identity, rules);
+        snapshots.push(ApplicationSnapshot {
+            identity: app.identity,
+            display_name: app.display_name,
+            icon_name: app.icon_name,
+            primary_exe_path: app.primary_exe_path,
+            uid: app.uid,
+            cgroup_path: app.cgroup_path,
+            pids: app.pids,
+            upload_bytes_total: app.traffic.upload_bytes,
+            download_bytes_total: app.traffic.download_bytes,
+            upload_rate_bps: 0,
+            download_rate_bps: 0,
+            matched_rule_ids: rule_evaluation.matched_rule_ids,
+            state: rule_evaluation.state,
+            error_message: rule_evaluation.error_message,
+            processes: app.processes,
+        });
+    }
+    enforcer.enrich(&mut snapshots, &download_flows, rules);
     snapshots.sort_by(|left, right| {
         left.display_name
             .to_lowercase()
             .cmp(&right.display_name.to_lowercase())
             .then_with(|| left.primary_exe_path.cmp(&right.primary_exe_path))
     });
-    Ok(snapshots)
+    Ok(CollectedApplications {
+        applications: snapshots,
+        download_flows,
+    })
 }
 
 struct NetworkProcess {
@@ -242,6 +268,7 @@ struct NetworkProcess {
     cgroup_path: String,
     traffic: TrafficTotals,
     socket_traffic: Vec<(u64, TrafficTotals)>,
+    download_flows: Vec<(u64, ApplicationSocketFlow)>,
 }
 
 impl NetworkProcess {
@@ -290,6 +317,8 @@ struct ApplicationAccumulator {
     processes: Vec<ProcessSnapshot>,
     traffic: TrafficTotals,
     accounted_socket_inodes: HashSet<u64>,
+    download_flows: Vec<ApplicationSocketFlow>,
+    accounted_download_flow_inodes: HashSet<u64>,
 }
 
 impl ApplicationAccumulator {
@@ -310,6 +339,11 @@ impl ApplicationAccumulator {
                     .traffic
                     .download_bytes
                     .saturating_add(traffic.download_bytes);
+            }
+        }
+        for (inode, flow) in &process.download_flows {
+            if self.accounted_download_flow_inodes.insert(*inode) {
+                self.download_flows.push(flow.clone());
             }
         }
     }
@@ -374,6 +408,8 @@ fn group_processes_by_app_ancestor(
                 processes: Vec::new(),
                 traffic: TrafficTotals::default(),
                 accounted_socket_inodes: HashSet::new(),
+                download_flows: Vec::new(),
+                accounted_download_flow_inodes: HashSet::new(),
             });
         for chain_process in process_chain_to_ancestor(
             process.pid.get(),
@@ -465,6 +501,8 @@ fn group_launcher_processes(
                 processes: Vec::new(),
                 traffic: TrafficTotals::default(),
                 accounted_socket_inodes: HashSet::new(),
+                download_flows: Vec::new(),
+                accounted_download_flow_inodes: HashSet::new(),
             })
             .add_network_process(process);
         claimed_pids.insert(process.pid.get());
@@ -503,6 +541,80 @@ fn network_socket_inodes(proc_root: &Path) -> HashSet<u64> {
         .filter_map(|name| fs::read_to_string(proc_root.join("net").join(name)).ok())
         .flat_map(|content| parse_proc_net_socket_inodes(&content))
         .collect()
+}
+
+fn socket_flows(proc_root: &Path) -> HashMap<u64, ApplicationSocketFlow> {
+    [
+        ("tcp", TransportProtocol::Tcp),
+        ("udp", TransportProtocol::Udp),
+    ]
+    .into_iter()
+    .filter_map(|(name, protocol)| {
+        fs::read_to_string(proc_root.join("net").join(name))
+            .ok()
+            .map(|content| (content, protocol))
+    })
+    .flat_map(|(content, protocol)| parse_proc_net_ipv4_socket_flows(&content, protocol))
+    .map(|flow| (flow.inode, flow.flow))
+    .collect()
+}
+
+struct SocketFlowWithInode {
+    inode: u64,
+    flow: ApplicationSocketFlow,
+}
+
+fn parse_proc_net_ipv4_socket_flows(
+    content: &str,
+    protocol: TransportProtocol,
+) -> Vec<SocketFlowWithInode> {
+    content
+        .lines()
+        .skip(1)
+        .filter_map(|line| parse_proc_net_ipv4_socket_flow(line, protocol))
+        .collect()
+}
+
+fn parse_proc_net_ipv4_socket_flow(
+    line: &str,
+    protocol: TransportProtocol,
+) -> Option<SocketFlowWithInode> {
+    let fields = line.split_whitespace().collect::<Vec<_>>();
+    let local = fields.get(1)?;
+    let remote = fields.get(2)?;
+    let state = fields.get(3).copied().unwrap_or_default();
+    let inode = fields.get(9)?.parse().ok()?;
+
+    if protocol == TransportProtocol::Tcp && state != "01" {
+        return None;
+    }
+
+    let (local_addr, local_port) = parse_proc_net_ipv4_endpoint(local)?;
+    let (remote_addr, remote_port) = parse_proc_net_ipv4_endpoint(remote)?;
+    if local_addr.is_unspecified() || remote_addr.is_unspecified() || remote_port == 0 {
+        return None;
+    }
+
+    Some(SocketFlowWithInode {
+        inode,
+        flow: ApplicationSocketFlow {
+            protocol,
+            local_addr: IpAddr::V4(local_addr),
+            local_port,
+            remote_addr: IpAddr::V4(remote_addr),
+            remote_port,
+        },
+    })
+}
+
+fn parse_proc_net_ipv4_endpoint(value: &str) -> Option<(Ipv4Addr, u16)> {
+    let (addr_hex, port_hex) = value.split_once(':')?;
+    if addr_hex.len() != 8 {
+        return None;
+    }
+    let raw_addr = u32::from_str_radix(addr_hex, 16).ok()?;
+    let port = u16::from_str_radix(port_hex, 16).ok()?;
+    Some((Ipv4Addr::from(raw_addr.to_le_bytes()), port))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -644,6 +756,58 @@ mod tests {
     }
 
     #[test]
+    fn parses_ipv4_tcp_socket_flow() {
+        let content = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: 0201A8C0:9C40 710071CB:01BB 01 00000000:00000000 00:00000000 00000000 1000 0 98765 1 0000000000000000 20 4 30 10 -1\n";
+
+        let flows = parse_proc_net_ipv4_socket_flows(content, TransportProtocol::Tcp);
+
+        assert_eq!(flows.len(), 1);
+        assert_eq!(flows[0].inode, 98765);
+        assert_eq!(
+            flows[0].flow,
+            ApplicationSocketFlow {
+                protocol: TransportProtocol::Tcp,
+                local_addr: "192.168.1.2".parse().unwrap(),
+                local_port: 40000,
+                remote_addr: "203.113.0.113".parse().unwrap(),
+                remote_port: 443,
+            }
+        );
+    }
+
+    #[test]
+    fn ignores_listening_tcp_socket_flow() {
+        let content = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: 0201A8C0:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 98765 1 0000000000000000 20 4 30 10 -1\n";
+
+        assert!(parse_proc_net_ipv4_socket_flows(content, TransportProtocol::Tcp).is_empty());
+    }
+
+    #[test]
+    fn parses_connected_udp_socket_flow() {
+        let content = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n\
+   0: 0201A8C0:C350 0100A8C0:01BB 07 00000000:00000000 00:00000000 00000000 1000 0 12345 2 0000000000000000 0\n";
+
+        let flows = parse_proc_net_ipv4_socket_flows(content, TransportProtocol::Udp);
+
+        assert_eq!(flows.len(), 1);
+        assert_eq!(
+            flows[0].flow,
+            ApplicationSocketFlow {
+                protocol: TransportProtocol::Udp,
+                local_addr: "192.168.1.2".parse().unwrap(),
+                local_port: 50000,
+                remote_addr: "192.168.0.1".parse().unwrap(),
+                remote_port: 443,
+            }
+        );
+    }
+
+    #[test]
     fn parses_socket_symlink_target() {
         assert_eq!(parse_socket_symlink("socket:[98765]"), Some(98765));
         assert_eq!(parse_socket_symlink("anon_inode:[eventfd]"), None);
@@ -693,6 +857,8 @@ ESTAB 0 0 127.0.0.1:12345 127.0.0.1:54321 uid:1000 ino:98765 sk:1 <->
             processes: Vec::new(),
             traffic: TrafficTotals::default(),
             accounted_socket_inodes: HashSet::new(),
+            download_flows: Vec::new(),
+            accounted_download_flow_inodes: HashSet::new(),
         };
 
         application.add_network_pid(&first);
@@ -749,6 +915,7 @@ ESTAB 0 0 127.0.0.1:12345 127.0.0.1:54321 uid:1000 ino:98765 sk:1 <->
             cgroup_path: "/user.slice/user-1000.slice/app.slice".to_string(),
             traffic: TrafficTotals::default(),
             socket_traffic: Vec::new(),
+            download_flows: Vec::new(),
         }
     }
 

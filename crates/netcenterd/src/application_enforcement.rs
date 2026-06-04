@@ -1,6 +1,7 @@
 use netcenter_core::{
     AppIdentity, ApplicationSnapshot, Direction, LimitMode, Rule, RuleState, RuleTarget,
 };
+use std::net::IpAddr;
 
 pub struct ApplicationRuleEvaluation {
     pub matched_rule_ids: Vec<String>,
@@ -15,6 +16,12 @@ pub struct ApplicationUploadPlan {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplicationDownloadPlan {
+    pub entries: Vec<ApplicationDownloadPlanEntry>,
+    pub skipped: Vec<ApplicationDownloadPlanSkip>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplicationUploadPlanEntry {
     pub rule_id: String,
     pub identity: AppIdentity,
@@ -26,10 +33,41 @@ pub struct ApplicationUploadPlanEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplicationDownloadPlanEntry {
+    pub rule_id: String,
+    pub identity: AppIdentity,
+    pub display_name: String,
+    pub bytes_per_second: u64,
+    pub flows: Vec<ApplicationSocketFlow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplicationUploadPlanSkip {
     pub rule_id: String,
     pub identity: AppIdentity,
     pub reason: ApplicationUploadPlanSkipReason,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplicationDownloadPlanSkip {
+    pub rule_id: String,
+    pub identity: AppIdentity,
+    pub reason: ApplicationDownloadPlanSkipReason,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ApplicationSocketFlow {
+    pub protocol: TransportProtocol,
+    pub local_addr: IpAddr,
+    pub local_port: u16,
+    pub remote_addr: IpAddr,
+    pub remote_port: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TransportProtocol {
+    Tcp,
+    Udp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,10 +81,25 @@ pub enum ApplicationUploadPlanSkipReason {
     NoPreciseCgroupPath,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplicationDownloadPlanSkipReason {
+    Disabled,
+    Unlimited,
+    UnsupportedIdentity,
+    ApplicationNotRunning,
+    NoMatchingFlows,
+}
+
 pub trait ApplicationEnforcer {
     fn evaluate(&self, identity: &AppIdentity, rules: &[Rule]) -> ApplicationRuleEvaluation;
 
-    fn enrich(&self, _applications: &mut [ApplicationSnapshot], _rules: &[Rule]) {}
+    fn enrich(
+        &self,
+        _applications: &mut [ApplicationSnapshot],
+        _flows: &[ApplicationFlowSnapshot],
+        _rules: &[Rule],
+    ) {
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +119,21 @@ impl CgroupApplicationEnforcer {
     ) -> ApplicationUploadPlan {
         application_upload_plan(applications, rules)
     }
+
+    pub fn download_plan(
+        &self,
+        applications: &[ApplicationSnapshot],
+        flows: &[ApplicationFlowSnapshot],
+        rules: &[Rule],
+    ) -> ApplicationDownloadPlan {
+        application_download_plan(applications, flows, rules)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplicationFlowSnapshot {
+    pub identity: AppIdentity,
+    pub flow: ApplicationSocketFlow,
 }
 
 impl ApplicationEnforcer for CgroupApplicationEnforcer {
@@ -94,11 +162,12 @@ impl ApplicationEnforcer for CgroupApplicationEnforcer {
 
         let upload_candidate =
             has_enabled_upload_rule && matches!(support, ApplicationEnforcementSupport::Candidate);
-        let unsupported = has_enabled_download_rule
-            || (has_enabled_upload_rule
-                && matches!(support, ApplicationEnforcementSupport::Unsupported));
+        let download_candidate = has_enabled_download_rule
+            && matches!(support, ApplicationEnforcementSupport::Candidate);
+        let unsupported = (has_enabled_upload_rule || has_enabled_download_rule)
+            && matches!(support, ApplicationEnforcementSupport::Unsupported);
 
-        let state = match (upload_candidate, unsupported) {
+        let state = match (upload_candidate || download_candidate, unsupported) {
             (true, true) => RuleState::Degraded,
             (true, false) => RuleState::Pending,
             (false, true) => RuleState::Unsupported,
@@ -117,9 +186,15 @@ impl ApplicationEnforcer for CgroupApplicationEnforcer {
         }
     }
 
-    fn enrich(&self, applications: &mut [ApplicationSnapshot], rules: &[Rule]) {
-        let plan = self.upload_plan(applications, rules);
-        for entry in plan.entries {
+    fn enrich(
+        &self,
+        applications: &mut [ApplicationSnapshot],
+        flows: &[ApplicationFlowSnapshot],
+        rules: &[Rule],
+    ) {
+        let upload_plan = self.upload_plan(applications, rules);
+        let download_plan = self.download_plan(applications, flows, rules);
+        for entry in upload_plan.entries {
             let Some(application) = applications
                 .iter_mut()
                 .find(|application| application.identity == entry.identity)
@@ -147,7 +222,7 @@ impl ApplicationEnforcer for CgroupApplicationEnforcer {
                         skipped_broad_cgroups
                     ));
                 }
-                RuleState::Degraded => {
+                RuleState::Active | RuleState::Degraded => {
                     let broad_note = if skipped_broad_cgroups == 0 {
                         String::new()
                     } else {
@@ -156,7 +231,7 @@ impl ApplicationEnforcer for CgroupApplicationEnforcer {
                         )
                     };
                     application.error_message = Some(format!(
-                        "Application upload limit is active for {} process(es) across {} precise cgroup(s) at {} B/s; download enforcement is unsupported{}.",
+                        "Application upload limit is active for {} process(es) across {} precise cgroup(s) at {} B/s{}.",
                         entry.pids.len(),
                         entry.cgroup_paths.len(),
                         entry.bytes_per_second,
@@ -167,7 +242,43 @@ impl ApplicationEnforcer for CgroupApplicationEnforcer {
             }
         }
 
-        for skipped in plan.skipped {
+        for entry in download_plan.entries {
+            let Some(application) = applications
+                .iter_mut()
+                .find(|application| application.identity == entry.identity)
+            else {
+                continue;
+            };
+            match application.state {
+                RuleState::Pending => {
+                    application.state = RuleState::Active;
+                    application.error_message = Some(format!(
+                        "Application download limit is active for {} socket flow(s) at {} B/s.",
+                        entry.flows.len(),
+                        entry.bytes_per_second
+                    ));
+                }
+                RuleState::Active | RuleState::Degraded => {
+                    let existing = application.error_message.take().unwrap_or_default();
+                    application.error_message = Some(if existing.is_empty() {
+                        format!(
+                            "Application download limit is active for {} socket flow(s) at {} B/s.",
+                            entry.flows.len(),
+                            entry.bytes_per_second
+                        )
+                    } else {
+                        format!(
+                            "{existing} Download limit is active for {} socket flow(s) at {} B/s.",
+                            entry.flows.len(),
+                            entry.bytes_per_second
+                        )
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        for skipped in upload_plan.skipped {
             let Some(application) = applications
                 .iter_mut()
                 .find(|application| application.identity == skipped.identity)
@@ -199,6 +310,28 @@ impl ApplicationEnforcer for CgroupApplicationEnforcer {
                 | ApplicationUploadPlanSkipReason::Unlimited
                 | ApplicationUploadPlanSkipReason::UnsupportedIdentity
                 | ApplicationUploadPlanSkipReason::ApplicationNotRunning => {}
+            }
+        }
+
+        for skipped in download_plan.skipped {
+            let Some(application) = applications
+                .iter_mut()
+                .find(|application| application.identity == skipped.identity)
+            else {
+                continue;
+            };
+            match skipped.reason {
+                ApplicationDownloadPlanSkipReason::NoMatchingFlows => {
+                    application.state = RuleState::Stale;
+                    application.error_message = Some(
+                        "Application download rule has no active socket flows to classify."
+                            .to_string(),
+                    );
+                }
+                ApplicationDownloadPlanSkipReason::Disabled
+                | ApplicationDownloadPlanSkipReason::Unlimited
+                | ApplicationDownloadPlanSkipReason::UnsupportedIdentity
+                | ApplicationDownloadPlanSkipReason::ApplicationNotRunning => {}
             }
         }
     }
@@ -311,6 +444,83 @@ fn application_upload_plan(
     ApplicationUploadPlan { entries, skipped }
 }
 
+fn application_download_plan(
+    applications: &[ApplicationSnapshot],
+    flows: &[ApplicationFlowSnapshot],
+    rules: &[Rule],
+) -> ApplicationDownloadPlan {
+    let mut entries = Vec::new();
+    let mut skipped = Vec::new();
+
+    for rule in rules
+        .iter()
+        .filter(|rule| rule.direction == Direction::Download)
+    {
+        let RuleTarget::Application(identity) = &rule.target else {
+            continue;
+        };
+
+        let skip = |reason| ApplicationDownloadPlanSkip {
+            rule_id: rule.id.clone(),
+            identity: identity.clone(),
+            reason,
+        };
+
+        if !rule.enabled {
+            skipped.push(skip(ApplicationDownloadPlanSkipReason::Disabled));
+            continue;
+        }
+
+        let LimitMode::Rate {
+            bytes_per_second, ..
+        } = rule.limit
+        else {
+            skipped.push(skip(ApplicationDownloadPlanSkipReason::Unlimited));
+            continue;
+        };
+
+        if matches!(
+            application_enforcement_support(identity),
+            ApplicationEnforcementSupport::Unsupported
+        ) {
+            skipped.push(skip(ApplicationDownloadPlanSkipReason::UnsupportedIdentity));
+            continue;
+        }
+
+        let Some(application) = applications.iter().find(|app| &app.identity == identity) else {
+            skipped.push(skip(
+                ApplicationDownloadPlanSkipReason::ApplicationNotRunning,
+            ));
+            continue;
+        };
+
+        let mut rule_flows = flows
+            .iter()
+            .filter(|flow| &flow.identity == identity)
+            .map(|flow| flow.flow.clone())
+            .collect::<Vec<_>>();
+        rule_flows.sort();
+        rule_flows.dedup();
+        if rule_flows.is_empty() {
+            skipped.push(skip(ApplicationDownloadPlanSkipReason::NoMatchingFlows));
+            continue;
+        }
+
+        entries.push(ApplicationDownloadPlanEntry {
+            rule_id: rule.id.clone(),
+            identity: identity.clone(),
+            display_name: application.display_name.clone(),
+            bytes_per_second,
+            flows: rule_flows,
+        });
+    }
+
+    entries.sort_by(|left, right| left.rule_id.cmp(&right.rule_id));
+    skipped.sort_by(|left, right| left.rule_id.cmp(&right.rule_id));
+
+    ApplicationDownloadPlan { entries, skipped }
+}
+
 fn application_rule_error(
     state: RuleState,
     support: ApplicationEnforcementSupport,
@@ -318,19 +528,21 @@ fn application_rule_error(
     has_download_rule: bool,
 ) -> Option<String> {
     match state {
+        RuleState::Pending if has_upload_rule && has_download_rule => {
+            Some("Application upload and download rules saved; enforcement is pending.".to_string())
+        }
+        RuleState::Pending if has_download_rule => {
+            Some("Application download rule saved; socket-flow enforcement is pending.".to_string())
+        }
         RuleState::Pending => {
             Some("Application upload rule saved; cgroup enforcement is not active yet.".to_string())
         }
-        RuleState::Unsupported if has_download_rule && !has_upload_rule => {
-            Some("Application download enforcement is not supported yet.".to_string())
-        }
         RuleState::Unsupported if matches!(support, ApplicationEnforcementSupport::Unsupported) => {
-            Some("Application identity is not stable enough for cgroup enforcement.".to_string())
+            Some("Application identity is not stable enough for kernel enforcement.".to_string())
         }
-        RuleState::Degraded => Some(
-            "Application upload enforcement is pending; download enforcement is unsupported."
-                .to_string(),
-        ),
+        RuleState::Degraded => {
+            Some("Application rule is partially enforceable for this identity.".to_string())
+        }
         _ => None,
     }
 }
@@ -442,7 +654,7 @@ mod tests {
     }
 
     #[test]
-    fn evaluates_cgroup_candidate_download_rules_as_unsupported() {
+    fn evaluates_cgroup_candidate_download_rules_as_pending() {
         let identity = AppIdentity::DesktopId("org.example.App".to_string());
         let rules = vec![Rule {
             id: "application-download-desktop://org.example.App".to_string(),
@@ -458,15 +670,17 @@ mod tests {
 
         let evaluation = CgroupApplicationEnforcer.evaluate(&identity, &rules);
 
-        assert_eq!(evaluation.state, RuleState::Unsupported);
+        assert_eq!(evaluation.state, RuleState::Pending);
         assert_eq!(
             evaluation.error_message,
-            Some("Application download enforcement is not supported yet.".to_string())
+            Some(
+                "Application download rule saved; socket-flow enforcement is pending.".to_string()
+            )
         );
     }
 
     #[test]
-    fn evaluates_mixed_upload_and_download_rules_as_degraded() {
+    fn evaluates_mixed_upload_and_download_rules_as_pending() {
         let identity = AppIdentity::DesktopId("org.example.App".to_string());
         let rules = vec![
             Rule {
@@ -495,12 +709,11 @@ mod tests {
 
         let evaluation = CgroupApplicationEnforcer.evaluate(&identity, &rules);
 
-        assert_eq!(evaluation.state, RuleState::Degraded);
+        assert_eq!(evaluation.state, RuleState::Pending);
         assert_eq!(
             evaluation.error_message,
             Some(
-                "Application upload enforcement is pending; download enforcement is unsupported."
-                    .to_string()
+                "Application upload and download rules saved; enforcement is pending.".to_string()
             )
         );
     }
@@ -525,7 +738,7 @@ mod tests {
         assert_eq!(evaluation.state, RuleState::Unsupported);
         assert_eq!(
             evaluation.error_message,
-            Some("Application identity is not stable enough for cgroup enforcement.".to_string())
+            Some("Application identity is not stable enough for kernel enforcement.".to_string())
         );
     }
 
@@ -743,6 +956,57 @@ mod tests {
     }
 
     #[test]
+    fn plans_supported_application_download_rule_from_socket_flows() {
+        let identity = AppIdentity::DesktopId("org.example.App".to_string());
+        let applications = vec![application_snapshot(identity.clone())];
+        let flows = vec![application_flow(identity.clone(), 40_000, 443)];
+        let rules = vec![application_rule(
+            "application-download-desktop://org.example.App",
+            identity.clone(),
+            Direction::Download,
+            2048,
+        )];
+
+        let plan = CgroupApplicationEnforcer.download_plan(&applications, &flows, &rules);
+
+        assert_eq!(plan.skipped, Vec::new());
+        assert_eq!(
+            plan.entries,
+            vec![ApplicationDownloadPlanEntry {
+                rule_id: "application-download-desktop://org.example.App".to_string(),
+                identity,
+                display_name: "Example".to_string(),
+                bytes_per_second: 2048,
+                flows: vec![socket_flow(40_000, 443)],
+            }]
+        );
+    }
+
+    #[test]
+    fn skips_application_download_rule_without_socket_flows() {
+        let identity = AppIdentity::DesktopId("org.example.App".to_string());
+        let applications = vec![application_snapshot(identity.clone())];
+        let rules = vec![application_rule(
+            "application-download-desktop://org.example.App",
+            identity.clone(),
+            Direction::Download,
+            2048,
+        )];
+
+        let plan = CgroupApplicationEnforcer.download_plan(&applications, &[], &rules);
+
+        assert_eq!(plan.entries, Vec::new());
+        assert_eq!(
+            plan.skipped,
+            vec![ApplicationDownloadPlanSkip {
+                rule_id: "application-download-desktop://org.example.App".to_string(),
+                identity,
+                reason: ApplicationDownloadPlanSkipReason::NoMatchingFlows,
+            }]
+        );
+    }
+
+    #[test]
     fn plans_upload_side_of_mixed_application_rules() {
         let identity = AppIdentity::DesktopId("org.example.App".to_string());
         let applications = vec![application_snapshot(identity.clone())];
@@ -764,7 +1028,7 @@ mod tests {
         let evaluation = CgroupApplicationEnforcer.evaluate(&identity, &rules);
         let plan = CgroupApplicationEnforcer.upload_plan(&applications, &rules);
 
-        assert_eq!(evaluation.state, RuleState::Degraded);
+        assert_eq!(evaluation.state, RuleState::Pending);
         assert_eq!(plan.entries.len(), 1);
         assert_eq!(plan.entries[0].bytes_per_second, 1024);
         assert_eq!(plan.skipped, Vec::new());
@@ -898,7 +1162,7 @@ mod tests {
             1024,
         )];
 
-        CgroupApplicationEnforcer.enrich(&mut applications, &rules);
+        CgroupApplicationEnforcer.enrich(&mut applications, &[], &rules);
 
         assert_eq!(applications[0].state, RuleState::Active);
         assert!(
@@ -937,7 +1201,7 @@ mod tests {
             1024,
         )];
 
-        CgroupApplicationEnforcer.enrich(&mut applications, &rules);
+        CgroupApplicationEnforcer.enrich(&mut applications, &[], &rules);
 
         assert_eq!(applications[0].state, RuleState::Degraded);
         assert!(
@@ -963,7 +1227,7 @@ mod tests {
             1024,
         )];
 
-        CgroupApplicationEnforcer.enrich(&mut applications, &rules);
+        CgroupApplicationEnforcer.enrich(&mut applications, &[], &rules);
 
         assert_eq!(applications[0].state, RuleState::Stale);
         assert_eq!(
@@ -972,6 +1236,67 @@ mod tests {
                 "Application upload rule cannot be planned because no cgroup path is available."
                     .to_string()
             )
+        );
+    }
+
+    #[test]
+    fn enrich_marks_planned_download_rule_as_active() {
+        let identity = AppIdentity::DesktopId("org.example.App".to_string());
+        let mut applications = vec![application_snapshot(identity.clone())];
+        applications[0].state = RuleState::Pending;
+        let flows = vec![application_flow(identity.clone(), 40_000, 443)];
+        let rules = vec![application_rule(
+            "application-download-desktop://org.example.App",
+            identity,
+            Direction::Download,
+            2048,
+        )];
+
+        CgroupApplicationEnforcer.enrich(&mut applications, &flows, &rules);
+
+        assert_eq!(applications[0].state, RuleState::Active);
+        assert!(
+            applications[0]
+                .error_message
+                .as_deref()
+                .is_some_and(|message| message.contains("download limit is active")),
+            "expected active download details, got: {:?}",
+            applications[0].error_message
+        );
+    }
+
+    #[test]
+    fn enrich_marks_combined_upload_and_download_rules_as_active() {
+        let identity = AppIdentity::DesktopId("org.example.App".to_string());
+        let mut applications = vec![application_snapshot(identity.clone())];
+        applications[0].state = RuleState::Pending;
+        let flows = vec![application_flow(identity.clone(), 40_000, 443)];
+        let rules = vec![
+            application_rule(
+                "application-upload-desktop://org.example.App",
+                identity.clone(),
+                Direction::Upload,
+                1024,
+            ),
+            application_rule(
+                "application-download-desktop://org.example.App",
+                identity,
+                Direction::Download,
+                2048,
+            ),
+        ];
+
+        CgroupApplicationEnforcer.enrich(&mut applications, &flows, &rules);
+
+        assert_eq!(applications[0].state, RuleState::Active);
+        let message = applications[0].error_message.as_deref().unwrap_or_default();
+        assert!(
+            message.contains("Application upload limit is active"),
+            "expected upload detail, got: {message}"
+        );
+        assert!(
+            message.contains("Download limit is active"),
+            "expected download detail, got: {message}"
         );
     }
 
@@ -991,6 +1316,27 @@ mod tests {
             },
             priority: 100,
             enabled: true,
+        }
+    }
+
+    fn application_flow(
+        identity: AppIdentity,
+        local_port: u16,
+        remote_port: u16,
+    ) -> ApplicationFlowSnapshot {
+        ApplicationFlowSnapshot {
+            identity,
+            flow: socket_flow(local_port, remote_port),
+        }
+    }
+
+    fn socket_flow(local_port: u16, remote_port: u16) -> ApplicationSocketFlow {
+        ApplicationSocketFlow {
+            protocol: TransportProtocol::Tcp,
+            local_addr: "192.168.1.2".parse().unwrap(),
+            local_port,
+            remote_addr: "203.0.113.1".parse().unwrap(),
+            remote_port,
         }
     }
 

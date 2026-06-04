@@ -106,7 +106,7 @@ pub(crate) fn create_application_rows(
             upload_dropdown.set_selected(3);
             rule_box.append(&limit_controls(&upload_entry, &upload_dropdown));
             let note = gtk::Label::builder()
-                .label("Application limits are saved here. Upload enforcement is available for supported cgroup identities; download enforcement is not supported yet.")
+                .label("Application limits are saved here. Upload uses supported cgroup identities; download uses active socket-flow matching.")
                 .wrap(true)
                 .xalign(0.0)
                 .css_classes(["dim-label"])
@@ -289,18 +289,18 @@ fn application_rule_note(
     matched_rule_ids: &[String],
 ) -> &'static str {
     if matched_rule_ids.is_empty() {
-        return "Application limits are saved here. Upload enforcement is available for supported cgroup identities; download enforcement is not supported yet.";
+        return "Application limits are saved here. Upload uses supported cgroup identities; download uses active socket-flow matching.";
     }
 
     match state {
         RuleState::Active => "Application rule is active.",
-        RuleState::Pending => "Upload rule saved. Enforcement is pending.",
+        RuleState::Pending => "Application rule saved. Enforcement is pending.",
         RuleState::Failed => "Application rule failed.",
         RuleState::Stale => "Application rule is stale.",
         RuleState::Inactive => "Application rule is inactive.",
         RuleState::Unsupported => {
             if has_download && !has_upload {
-                "Application download limits are not supported yet."
+                "This application identity is not stable enough for download enforcement."
             } else {
                 "This application identity is not stable enough for upload enforcement."
             }
@@ -833,8 +833,12 @@ mod tests {
     fn rule_note_for_no_rule_describes_supported_upload_enforcement() {
         let note = application_rule_note(RuleState::Active, false, false, &[]);
         assert!(
-            note.contains("Upload enforcement is available"),
-            "expected supported upload enforcement description, got: {note}"
+            note.contains("Upload uses supported cgroup identities"),
+            "expected supported enforcement description, got: {note}"
+        );
+        assert!(
+            note.contains("download uses active socket-flow matching"),
+            "expected best-effort download description, got: {note}"
         );
     }
 
@@ -849,7 +853,7 @@ mod tests {
     }
 
     #[test]
-    fn rule_note_for_unsupported_download_only() {
+    fn rule_note_for_unsupported_download_identity() {
         let note = application_rule_note(
             RuleState::Unsupported,
             true,
@@ -857,8 +861,8 @@ mod tests {
             &["some-rule".to_string()],
         );
         assert!(
-            note.contains("download limits are not supported"),
-            "expected download unsupported, got: {note}"
+            note.contains("not stable enough for download enforcement"),
+            "expected download identity unsupported, got: {note}"
         );
     }
 

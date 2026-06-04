@@ -6,11 +6,14 @@ mod telemetry;
 mod traffic_control;
 
 use crate::application_enforcement::CgroupApplicationEnforcer;
-use crate::applications::collect_applications;
-use crate::daemon::{NetCenterManager, application_upload_signature};
+use crate::applications::collect_application_state;
+use crate::daemon::{
+    NetCenterManager, application_download_signature, application_upload_signature,
+};
 use crate::state::{DaemonState, state_path};
 use crate::telemetry::ApplicationTrafficSampler;
 use crate::traffic_control::{TrafficControl, reapply_persisted_rules};
+use netcenter_core::{Direction, RuleTarget};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -28,12 +31,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let traffic_control = TrafficControl::from_environment();
     let application_enforcer = CgroupApplicationEnforcer;
     let mut initial_application_upload_signature = None;
+    let mut initial_application_download_signature = None;
     {
         let state_guard = state.lock().await;
         reapply_persisted_rules(&state_guard, &traffic_control)?;
-        let applications = collect_applications(&state_guard.rules, &application_enforcer)?;
+        let collected = collect_application_state(&state_guard.rules, &application_enforcer)?;
         let application_upload_plan =
-            application_enforcer.upload_plan(&applications, &state_guard.rules);
+            application_enforcer.upload_plan(&collected.applications, &state_guard.rules);
         if !application_upload_plan.entries.is_empty() {
             match traffic_control.apply_application_upload(&application_upload_plan) {
                 Ok(result) => {
@@ -59,12 +63,56 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+
+        let application_download_plan = application_enforcer.download_plan(
+            &collected.applications,
+            &collected.download_flows,
+            &state_guard.rules,
+        );
+        let global_download_active = state_guard.rules.iter().any(|rule| {
+            rule.enabled
+                && matches!(rule.target, RuleTarget::Global)
+                && rule.direction == Direction::Download
+        });
+        if global_download_active && !application_download_plan.entries.is_empty() {
+            eprintln!(
+                "netcenterd: skipped application download restore because a global download limit is active"
+            );
+            initial_application_download_signature = Some(Vec::new());
+        } else if !application_download_plan.entries.is_empty() {
+            match traffic_control.apply_application_download(&application_download_plan) {
+                Ok(result) => {
+                    initial_application_download_signature = Some(application_download_signature(
+                        &application_download_plan.entries,
+                    ));
+                    println!(
+                        "netcenterd: restored application download limits on {}",
+                        result.interface
+                    );
+                }
+                Err(error) => {
+                    eprintln!("netcenterd: could not restore application download limits: {error}");
+                }
+            }
+        } else if !global_download_active {
+            match traffic_control.clear_application_download() {
+                Ok(_) => initial_application_download_signature = Some(Vec::new()),
+                Err(error) => {
+                    eprintln!(
+                        "netcenterd: could not clear stale application download limits: {error}"
+                    );
+                }
+            }
+        }
     }
 
     let manager = NetCenterManager {
         state,
         application_enforcer,
         application_upload_signature: std::sync::Mutex::new(initial_application_upload_signature),
+        application_download_signature: std::sync::Mutex::new(
+            initial_application_download_signature,
+        ),
         telemetry: std::sync::Mutex::new(ApplicationTrafficSampler::default()),
         traffic_control,
     };

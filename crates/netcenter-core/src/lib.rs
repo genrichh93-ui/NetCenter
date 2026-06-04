@@ -237,6 +237,24 @@ pub fn netcenter_redirect_filter_state(
 /// Parses `tc qdisc show dev <iface>` output to determine whether the
 /// NetCenter application-upload HTB root qdisc is present.
 pub fn app_upload_htb_qdisc_state(output: &str, qdisc_handle: &str) -> DiagnosticState {
+    htb_qdisc_state(
+        output,
+        qdisc_handle,
+        "unmanaged root qdisc present; application upload shaping is not active",
+    )
+}
+
+/// Parses `tc qdisc show dev <iface>` output to determine whether the
+/// NetCenter application-download HTB root qdisc is present.
+pub fn app_download_htb_qdisc_state(output: &str, qdisc_handle: &str) -> DiagnosticState {
+    htb_qdisc_state(
+        output,
+        qdisc_handle,
+        "unmanaged root qdisc present; application download shaping is not active",
+    )
+}
+
+fn htb_qdisc_state(output: &str, qdisc_handle: &str, unmanaged_message: &str) -> DiagnosticState {
     if output.lines().any(|line| {
         line.contains("qdisc htb") && line.contains(qdisc_handle) && line.contains(" root")
     }) {
@@ -247,9 +265,7 @@ pub fn app_upload_htb_qdisc_state(output: &str, qdisc_handle: &str) -> Diagnosti
         .lines()
         .any(|line| line.contains(" root ") && !line.contains(" noqueue "))
     {
-        DiagnosticState::Warning(
-            "unmanaged root qdisc present; application upload shaping is not active".to_string(),
-        )
+        DiagnosticState::Warning(unmanaged_message.to_string())
     } else {
         DiagnosticState::Missing
     }
@@ -288,9 +304,58 @@ pub fn app_upload_fw_filter_state(
     DiagnosticState::Ok
 }
 
+/// Parses `tc filter show dev <ifb> parent <app-download-qdisc>` output to
+/// determine whether NetCenter application-download flower filters are present.
+pub fn app_download_flower_filter_state(
+    output: &str,
+    filter_pref: &str,
+    class_major: &str,
+) -> DiagnosticState {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return DiagnosticState::Missing;
+    }
+
+    let matching_filter_count = trimmed
+        .lines()
+        .filter(|line| {
+            line.contains(filter_pref)
+                && line.contains("flower")
+                && line.contains("classid")
+                && line.contains(class_major)
+        })
+        .count();
+
+    if matching_filter_count == 0 {
+        return DiagnosticState::Warning(
+            "unmanaged application download filters present".to_string(),
+        );
+    }
+
+    DiagnosticState::Ok
+}
+
 /// Parses `tc class show dev <iface>` output to determine whether the
 /// NetCenter application-upload HTB classes are present.
 pub fn app_upload_class_state(output: &str, class_major: &str) -> DiagnosticState {
+    htb_class_state(
+        output,
+        class_major,
+        "partial NetCenter application upload classes present",
+    )
+}
+
+/// Parses `tc class show dev <ifb>` output to determine whether the
+/// NetCenter application-download HTB classes are present.
+pub fn app_download_class_state(output: &str, class_major: &str) -> DiagnosticState {
+    htb_class_state(
+        output,
+        class_major,
+        "partial NetCenter application download classes present",
+    )
+}
+
+fn htb_class_state(output: &str, class_major: &str, partial_message: &str) -> DiagnosticState {
     let trimmed = output.trim();
     if trimmed.is_empty() {
         return DiagnosticState::Missing;
@@ -306,9 +371,7 @@ pub fn app_upload_class_state(output: &str, class_major: &str) -> DiagnosticStat
     match (has_default_class, has_shaped_class) {
         (true, true) => DiagnosticState::Ok,
         (false, false) => DiagnosticState::Missing,
-        _ => DiagnosticState::Warning(
-            "partial NetCenter application upload classes present".to_string(),
-        ),
+        _ => DiagnosticState::Warning(partial_message.to_string()),
     }
 }
 
@@ -808,6 +871,27 @@ mod tests {
     }
 
     #[test]
+    fn classifies_application_download_htb_qdisc() {
+        assert_eq!(
+            app_download_htb_qdisc_state(
+                "qdisc htb 4e44: root refcnt 2 r2q 10 default 0x1 direct_packets_stat 0",
+                "4e44:"
+            ),
+            DiagnosticState::Ok
+        );
+        assert_eq!(
+            app_download_htb_qdisc_state(
+                "qdisc cake 8005: root refcnt 2 bandwidth 25Mbit",
+                "4e44:"
+            ),
+            DiagnosticState::Warning(
+                "unmanaged root qdisc present; application download shaping is not active"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
     fn classifies_application_upload_fw_filter() {
         assert_eq!(
             app_upload_fw_filter_state("", "49160", "0x4e43", "4e43"),
@@ -846,6 +930,31 @@ mod tests {
     }
 
     #[test]
+    fn classifies_application_download_flower_filter() {
+        assert_eq!(
+            app_download_flower_filter_state("", "49170", "4e44"),
+            DiagnosticState::Missing
+        );
+        assert_eq!(
+            app_download_flower_filter_state(
+                "filter protocol ip pref 49170 flower chain 0\n\
+                 filter protocol ip pref 49170 flower chain 0 handle 0x1 classid 4e44:100",
+                "49170",
+                "4e44"
+            ),
+            DiagnosticState::Ok
+        );
+        assert_eq!(
+            app_download_flower_filter_state(
+                "filter protocol ip pref 1 bpf chain 0",
+                "49170",
+                "4e44"
+            ),
+            DiagnosticState::Warning("unmanaged application download filters present".to_string())
+        );
+    }
+
+    #[test]
     fn classifies_application_upload_classes() {
         assert_eq!(
             app_upload_class_state(
@@ -863,6 +972,31 @@ mod tests {
             ),
             DiagnosticState::Warning(
                 "partial NetCenter application upload classes present".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn classifies_application_download_classes() {
+        assert_eq!(
+            app_download_class_state(
+                "class htb 4e44:100 root prio 0 rate 250Kbit ceil 250Kbit\n\
+                 class htb 4e44:1 root prio 0 rate 1Tbit ceil 1Tbit",
+                "4e44"
+            ),
+            DiagnosticState::Ok
+        );
+        assert_eq!(
+            app_download_class_state("", "4e44"),
+            DiagnosticState::Missing
+        );
+        assert_eq!(
+            app_download_class_state(
+                "class htb 4e44:100 root prio 0 rate 250Kbit ceil 250Kbit",
+                "4e44"
+            ),
+            DiagnosticState::Warning(
+                "partial NetCenter application download classes present".to_string()
             )
         );
     }

@@ -17,6 +17,10 @@ const APP_UPLOAD_CLASS_MAJOR: &str = "4e43";
 const APP_UPLOAD_NFT_TABLE: &str = "netcenter";
 const APP_UPLOAD_NFT_CHAIN: &str = "app_upload";
 const APP_UPLOAD_MARK_PREFIX: &str = "0x4e43";
+const APP_DOWNLOAD_FILTER_PREF: &str = "49170";
+const APP_DOWNLOAD_QDISC_HANDLE: &str = "4e44:";
+const APP_DOWNLOAD_CLASS_MAJOR: &str = "4e44";
+const APP_DOWNLOAD_DEFAULT_CLASS: &str = "4e44:1";
 
 #[derive(Parser)]
 #[command(name = "netcenterctl")]
@@ -248,6 +252,9 @@ async fn run_doctor() {
         }
         Err(error) => println!("INFO could not inspect {DOWNLOAD_IFB} qdisc: {error}"),
     }
+    println!();
+
+    print_application_download_shaping();
 }
 
 fn print_application_upload_shaping(interface: &str) {
@@ -345,6 +352,99 @@ fn print_application_upload_shaping(interface: &str) {
     print_optional_output_block("root qdisc", &qdisc_output);
     print_optional_output_block("HTB classes", &class_output);
     print_optional_output_block("fw filters", &filter_output);
+}
+
+fn print_application_download_shaping() {
+    println!("Application download shaping");
+
+    let qdisc_output = command_output("tc", &["qdisc", "show", "dev", DOWNLOAD_IFB]);
+    let class_output = command_output("tc", &["-s", "class", "show", "dev", DOWNLOAD_IFB]);
+    let filter_output = command_output(
+        "tc",
+        &[
+            "filter",
+            "show",
+            "dev",
+            DOWNLOAD_IFB,
+            "parent",
+            APP_DOWNLOAD_QDISC_HANDLE,
+        ],
+    );
+
+    match &qdisc_output {
+        Ok(output) => {
+            print_diagnostic_state(
+                &format!("root HTB qdisc present on {DOWNLOAD_IFB}"),
+                &format!("root HTB qdisc not present on {DOWNLOAD_IFB}"),
+                &netcenter_core::app_download_htb_qdisc_state(output, APP_DOWNLOAD_QDISC_HANDLE),
+            );
+        }
+        Err(error) => println!("INFO could not inspect application download qdisc: {error}"),
+    }
+
+    match &class_output {
+        Ok(output) => {
+            print_diagnostic_state(
+                "application download HTB classes present",
+                "application download HTB classes not present",
+                &netcenter_core::app_download_class_state(output, APP_DOWNLOAD_CLASS_MAJOR),
+            );
+        }
+        Err(error) => println!("INFO could not inspect application download classes: {error}"),
+    }
+
+    match &filter_output {
+        Ok(output) => {
+            print_diagnostic_state(
+                "application download flower filters present",
+                "application download flower filters not present",
+                &netcenter_core::app_download_flower_filter_state(
+                    output,
+                    APP_DOWNLOAD_FILTER_PREF,
+                    APP_DOWNLOAD_CLASS_MAJOR,
+                ),
+            );
+        }
+        Err(error) => println!("INFO could not inspect application download filters: {error}"),
+    }
+
+    print_application_download_summary(class_output.as_deref().ok());
+    print_optional_output_block("download root qdisc", &qdisc_output);
+    print_optional_output_block("download HTB classes", &class_output);
+    print_optional_output_block("download flower filters", &filter_output);
+}
+
+fn print_application_download_summary(class_output: Option<&str>) {
+    let Some(class_output) = class_output else {
+        return;
+    };
+    let class_stats =
+        netcenter_core::app_upload_class_stats(class_output, APP_DOWNLOAD_CLASS_MAJOR);
+    let shaped_classes = class_stats
+        .iter()
+        .filter(|class| class.classid != APP_DOWNLOAD_DEFAULT_CLASS)
+        .collect::<Vec<_>>();
+    if shaped_classes.is_empty() {
+        return;
+    }
+
+    println!("Application download summary");
+    for class in shaped_classes {
+        if class.overlimits > 0 {
+            println!(
+                "OK   {}: throttling active (overlimits {})",
+                class.classid, class.overlimits
+            );
+        } else if class.packets > 0 {
+            println!(
+                "INFO {}: traffic classified, no throttling pressure yet",
+                class.classid
+            );
+        } else {
+            println!("INFO {}: no classified traffic yet", class.classid);
+        }
+        print_application_upload_class_summary(class);
+    }
 }
 
 fn print_application_upload_summary(
@@ -556,6 +656,7 @@ fn run_capabilities() {
     print_tc_qdisc_capability("cake");
     print_tc_qdisc_capability("htb");
     print_tc_filter_capability("fw");
+    print_tc_filter_capability("flower");
     println!();
 
     println!("Application upload enforcement");

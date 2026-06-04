@@ -1,4 +1,7 @@
-use crate::application_enforcement::{ApplicationUploadPlan, ApplicationUploadPlanEntry};
+use crate::application_enforcement::{
+    ApplicationDownloadPlan, ApplicationDownloadPlanEntry, ApplicationSocketFlow,
+    ApplicationUploadPlan, ApplicationUploadPlanEntry, TransportProtocol,
+};
 use crate::state::{DaemonState, validate_global_rule};
 use netcenter_core::{DiagnosticState, Direction, RuleTarget, ServiceDiagnostics};
 use std::collections::HashSet;
@@ -8,24 +11,41 @@ use std::process::Command;
 pub const DOWNLOAD_IFB: &str = "ifb-netcenter";
 pub const DOWNLOAD_FILTER_PREF: &str = "49152";
 pub const APP_UPLOAD_FILTER_PREF: &str = "49160";
+pub const APP_DOWNLOAD_FILTER_PREF: &str = "49170";
 const APP_UPLOAD_QDISC_HANDLE: &str = "4e43:";
 const APP_UPLOAD_CLASS_MAJOR: &str = "4e43";
 const APP_UPLOAD_DEFAULT_CLASS: &str = "4e43:1";
+const APP_DOWNLOAD_QDISC_HANDLE: &str = "4e44:";
+const APP_DOWNLOAD_CLASS_MAJOR: &str = "4e44";
+const APP_DOWNLOAD_DEFAULT_CLASS: &str = "4e44:1";
 const APP_UPLOAD_NFT_TABLE: &str = "netcenter";
 const APP_UPLOAD_NFT_CHAIN: &str = "app_upload";
 const APP_UPLOAD_MARK_BASE: u32 = 0x4e43_0000;
 const APP_UPLOAD_MIN_CLASS_MINOR: u16 = 0x100;
 const APP_UPLOAD_MAX_CLASS_MINOR: u16 = 0xfffe;
 const APP_UPLOAD_UNLIMITED_BITS_PER_SECOND: &str = "1000000000000bit";
+const APP_DOWNLOAD_MIN_CLASS_MINOR: u16 = 0x100;
+const APP_DOWNLOAD_MAX_CLASS_MINOR: u16 = 0xfffe;
+const APP_DOWNLOAD_UNLIMITED_BITS_PER_SECOND: &str = "1000000000000bit";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplicationUploadApplyResult {
     pub interface: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplicationDownloadApplyResult {
+    pub interface: String,
+}
+
 struct ApplicationUploadClassifier<'a> {
     entry: &'a ApplicationUploadPlanEntry,
     mark: u32,
+    classid: String,
+}
+
+struct ApplicationDownloadClassifier<'a> {
+    entry: &'a ApplicationDownloadPlanEntry,
     classid: String,
 }
 
@@ -216,6 +236,49 @@ impl TrafficControl {
         Ok(Some(interface))
     }
 
+    pub fn apply_application_download(
+        &self,
+        plan: &ApplicationDownloadPlan,
+    ) -> Result<ApplicationDownloadApplyResult, String> {
+        if plan.entries.is_empty() {
+            return self.clear_application_download().map(|interface| {
+                ApplicationDownloadApplyResult {
+                    interface: interface.unwrap_or_default(),
+                }
+            });
+        }
+
+        let interface = default_interface()?;
+        self.ensure_download_redirect_available(&interface)?;
+        let classifiers = application_download_classifiers(&plan.entries)?;
+        self.apply_application_download_tc_rules(&classifiers)?;
+        Ok(ApplicationDownloadApplyResult { interface })
+    }
+
+    pub fn clear_application_download(&self) -> Result<Option<String>, String> {
+        let interface = default_interface()?;
+        if !self.ifb_exists()? {
+            return Ok(None);
+        }
+
+        self.run_tc(&[
+            "filter",
+            "del",
+            "dev",
+            &interface,
+            "parent",
+            "ffff:",
+            "pref",
+            DOWNLOAD_FILTER_PREF,
+        ])?;
+        if !self.has_ingress_filters(&interface)? {
+            self.run_tc(&["qdisc", "del", "dev", &interface, "ingress"])?;
+        }
+        self.run_tc(&["qdisc", "del", "dev", DOWNLOAD_IFB, "root"])?;
+        self.run_ip(&["link", "del", DOWNLOAD_IFB])?;
+        Ok(Some(interface))
+    }
+
     pub fn diagnostics(&self) -> ServiceDiagnostics {
         let interface = match default_interface() {
             Ok(interface) => interface,
@@ -325,6 +388,80 @@ impl TrafficControl {
     fn has_application_upload_qdisc(&self, interface: &str) -> Result<bool, String> {
         let output = self.tc_output(&["qdisc", "show", "dev", interface])?;
         Ok(output.contains(&format!("qdisc htb {APP_UPLOAD_QDISC_HANDLE} root")))
+    }
+
+    fn ensure_download_redirect_available(&self, interface: &str) -> Result<(), String> {
+        let created_ifb = if !self.ifb_exists()? {
+            if self.has_ingress_qdisc(interface)?
+                && !self.has_netcenter_redirect_filter(interface)?
+            {
+                return Err(format!(
+                    "{interface} already has unmanaged ingress traffic-control configuration; refusing to overwrite it"
+                ));
+            }
+            self.run_ip(&["link", "add", DOWNLOAD_IFB, "type", "ifb"])?;
+            true
+        } else {
+            false
+        };
+
+        let setup_result = (|| {
+            self.run_ip(&["link", "set", "dev", DOWNLOAD_IFB, "up"])?;
+            if !self.has_ingress_qdisc(interface)? {
+                self.run_tc(&[
+                    "qdisc", "add", "dev", interface, "handle", "ffff:", "ingress",
+                ])?;
+            } else if !self.has_netcenter_redirect_filter(interface)?
+                && self.has_ingress_filters(interface)?
+            {
+                return Err(format!(
+                    "{interface} already has unmanaged ingress filters; refusing to overwrite them"
+                ));
+            }
+
+            let _ = self.run_tc(&[
+                "filter",
+                "del",
+                "dev",
+                interface,
+                "parent",
+                "ffff:",
+                "pref",
+                DOWNLOAD_FILTER_PREF,
+            ]);
+            self.run_tc(&[
+                "filter",
+                "add",
+                "dev",
+                interface,
+                "parent",
+                "ffff:",
+                "protocol",
+                "all",
+                "pref",
+                DOWNLOAD_FILTER_PREF,
+                "u32",
+                "match",
+                "u32",
+                "0",
+                "0",
+                "action",
+                "mirred",
+                "egress",
+                "redirect",
+                "dev",
+                DOWNLOAD_IFB,
+            ])
+        })();
+
+        if let Err(error) = setup_result {
+            if created_ifb {
+                self.cleanup_partial_download_setup(interface);
+            }
+            return Err(error);
+        }
+
+        Ok(())
     }
 
     fn apply_application_upload_nft_rules(
@@ -533,6 +670,115 @@ impl TrafficControl {
         Ok(())
     }
 
+    fn apply_application_download_tc_rules(
+        &self,
+        classifiers: &[ApplicationDownloadClassifier<'_>],
+    ) -> Result<(), String> {
+        let _ = self.run_tc(&["qdisc", "del", "dev", DOWNLOAD_IFB, "root"]);
+        self.run_tc(&[
+            "qdisc",
+            "add",
+            "dev",
+            DOWNLOAD_IFB,
+            "root",
+            "handle",
+            APP_DOWNLOAD_QDISC_HANDLE,
+            "htb",
+            "default",
+            "1",
+        ])?;
+        self.run_tc(&[
+            "class",
+            "add",
+            "dev",
+            DOWNLOAD_IFB,
+            "parent",
+            APP_DOWNLOAD_QDISC_HANDLE,
+            "classid",
+            APP_DOWNLOAD_DEFAULT_CLASS,
+            "htb",
+            "rate",
+            APP_DOWNLOAD_UNLIMITED_BITS_PER_SECOND,
+            "ceil",
+            APP_DOWNLOAD_UNLIMITED_BITS_PER_SECOND,
+        ])?;
+        let _ = self.run_tc(&[
+            "filter",
+            "del",
+            "dev",
+            DOWNLOAD_IFB,
+            "parent",
+            APP_DOWNLOAD_QDISC_HANDLE,
+            "pref",
+            APP_DOWNLOAD_FILTER_PREF,
+        ]);
+
+        for classifier in classifiers {
+            let entry = classifier.entry;
+            let bits_per_second = entry
+                .bytes_per_second
+                .checked_mul(8)
+                .ok_or_else(|| "application download limit is too large".to_string())?;
+            let classid = classifier.classid.as_str();
+            let _ = self.run_tc(&["class", "del", "dev", DOWNLOAD_IFB, "classid", classid]);
+            self.run_tc(&[
+                "class",
+                "add",
+                "dev",
+                DOWNLOAD_IFB,
+                "parent",
+                APP_DOWNLOAD_QDISC_HANDLE,
+                "classid",
+                classid,
+                "htb",
+                "rate",
+                &format!("{bits_per_second}bit"),
+                "ceil",
+                &format!("{bits_per_second}bit"),
+            ])?;
+            for flow in &entry.flows {
+                self.add_application_download_filter(flow, classid)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn add_application_download_filter(
+        &self,
+        flow: &ApplicationSocketFlow,
+        classid: &str,
+    ) -> Result<(), String> {
+        let protocol = match flow.protocol {
+            TransportProtocol::Tcp => "tcp",
+            TransportProtocol::Udp => "udp",
+        };
+        self.run_tc(&[
+            "filter",
+            "add",
+            "dev",
+            DOWNLOAD_IFB,
+            "parent",
+            APP_DOWNLOAD_QDISC_HANDLE,
+            "protocol",
+            "ip",
+            "pref",
+            APP_DOWNLOAD_FILTER_PREF,
+            "flower",
+            "ip_proto",
+            protocol,
+            "dst_ip",
+            &flow.local_addr.to_string(),
+            "dst_port",
+            &flow.local_port.to_string(),
+            "src_ip",
+            &flow.remote_addr.to_string(),
+            "src_port",
+            &flow.remote_port.to_string(),
+            "classid",
+            classid,
+        ])
+    }
+
     fn cleanup_partial_download_setup(&self, interface: &str) {
         let _ = self.run_tc(&[
             "filter",
@@ -569,6 +815,14 @@ impl TrafficControl {
             .tc_output(&["filter", "show", "dev", interface, "parent", "ffff:"])?
             .trim()
             .is_empty())
+    }
+
+    fn has_netcenter_redirect_filter(&self, interface: &str) -> Result<bool, String> {
+        let output = self.tc_output(&["filter", "show", "dev", interface, "parent", "ffff:"])?;
+        Ok(output
+            .lines()
+            .any(|line| line.contains(DOWNLOAD_FILTER_PREF))
+            && output.contains(DOWNLOAD_IFB))
     }
 
     fn tc_output(&self, args: &[&str]) -> Result<String, String> {
@@ -625,7 +879,12 @@ fn application_upload_classifiers(
     sorted_entries
         .into_iter()
         .map(|entry| {
-            let minor = application_upload_class_minor(&entry.rule_id, &mut used_minors)?;
+            let minor = application_rule_class_minor(
+                &entry.rule_id,
+                APP_UPLOAD_MIN_CLASS_MINOR,
+                APP_UPLOAD_MAX_CLASS_MINOR,
+                &mut used_minors,
+            )?;
             Ok(ApplicationUploadClassifier {
                 entry,
                 mark: APP_UPLOAD_MARK_BASE | u32::from(minor),
@@ -635,18 +894,43 @@ fn application_upload_classifiers(
         .collect()
 }
 
-fn application_upload_class_minor(
+fn application_download_classifiers(
+    entries: &[ApplicationDownloadPlanEntry],
+) -> Result<Vec<ApplicationDownloadClassifier<'_>>, String> {
+    let mut used_minors = HashSet::new();
+    let mut sorted_entries = entries.iter().collect::<Vec<_>>();
+    sorted_entries.sort_by(|left, right| left.rule_id.cmp(&right.rule_id));
+    sorted_entries
+        .into_iter()
+        .map(|entry| {
+            let minor = application_rule_class_minor(
+                &entry.rule_id,
+                APP_DOWNLOAD_MIN_CLASS_MINOR,
+                APP_DOWNLOAD_MAX_CLASS_MINOR,
+                &mut used_minors,
+            )?;
+            Ok(ApplicationDownloadClassifier {
+                entry,
+                classid: application_download_classid(minor),
+            })
+        })
+        .collect()
+}
+
+fn application_rule_class_minor(
     rule_id: &str,
+    min_minor: u16,
+    max_minor: u16,
     used_minors: &mut HashSet<u16>,
 ) -> Result<u16, String> {
-    let range = u32::from(APP_UPLOAD_MAX_CLASS_MINOR) - u32::from(APP_UPLOAD_MIN_CLASS_MINOR) + 1;
-    let mut minor = APP_UPLOAD_MIN_CLASS_MINOR + (stable_rule_hash(rule_id) % range) as u16;
+    let range = u32::from(max_minor) - u32::from(min_minor) + 1;
+    let mut minor = min_minor + (stable_rule_hash(rule_id) % range) as u16;
     for _ in 0..range {
         if used_minors.insert(minor) {
             return Ok(minor);
         }
-        minor = if minor == APP_UPLOAD_MAX_CLASS_MINOR {
-            APP_UPLOAD_MIN_CLASS_MINOR
+        minor = if minor == max_minor {
+            min_minor
         } else {
             minor + 1
         };
@@ -656,6 +940,10 @@ fn application_upload_class_minor(
 
 fn application_upload_classid(minor: u16) -> String {
     format!("{APP_UPLOAD_CLASS_MAJOR}:{minor:x}")
+}
+
+fn application_download_classid(minor: u16) -> String {
+    format!("{APP_DOWNLOAD_CLASS_MAJOR}:{minor:x}")
 }
 
 fn stable_rule_hash(value: &str) -> u32 {
@@ -823,25 +1111,45 @@ pub fn reapply_persisted_rules(state: &DaemonState, tc: &TrafficControl) -> Resu
 mod tests {
     use super::*;
     use netcenter_core::AppIdentity;
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEST_DIR_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "netcenter-{name}-{}-{}",
+            std::process::id(),
+            NEXT_TEST_DIR_ID.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    fn write_executable_script(path: &std::path::Path, contents: String) {
+        let mut file = fs::File::create(path).unwrap();
+        file.write_all(contents.as_bytes()).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+
+        let mut permissions = fs::metadata(path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(path, permissions).unwrap();
+    }
 
     #[test]
     fn invokes_tc_for_global_upload() {
-        let temp_dir = std::env::temp_dir().join(format!("netcenter-test-{}", std::process::id()));
+        let temp_dir = temp_dir("global-upload-test");
         fs::create_dir_all(&temp_dir).unwrap();
         let script_path = temp_dir.join("fake-tc");
         let args_path = temp_dir.join("args");
-        fs::write(
+        write_executable_script(
             &script_path,
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\n",
                 args_path.display()
             ),
-        )
-        .unwrap();
-        let mut permissions = fs::metadata(&script_path).unwrap().permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&script_path, permissions).unwrap();
+        );
 
         let tc = TrafficControl {
             tc_binary: script_path.to_string_lossy().into_owned(),
@@ -860,23 +1168,21 @@ mod tests {
 
     #[test]
     fn invokes_ifb_setup_for_global_download() {
-        let temp_dir =
-            std::env::temp_dir().join(format!("netcenter-download-test-{}", std::process::id()));
+        let temp_dir = temp_dir("global-download-test");
         fs::create_dir_all(&temp_dir).unwrap();
         let tc_script = temp_dir.join("fake-tc");
         let ip_script = temp_dir.join("fake-ip");
         let tc_args = temp_dir.join("tc-args");
         let ip_args = temp_dir.join("ip-args");
 
-        fs::write(
+        write_executable_script(
             &tc_script,
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
                 tc_args.display()
             ),
-        )
-        .unwrap();
-        fs::write(
+        );
+        write_executable_script(
             &ip_script,
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
@@ -885,13 +1191,7 @@ mod tests {
                 ip_args.display(),
                 DOWNLOAD_IFB
             ),
-        )
-        .unwrap();
-        for path in [&tc_script, &ip_script] {
-            let mut permissions = fs::metadata(path).unwrap().permissions();
-            permissions.set_mode(0o755);
-            fs::set_permissions(path, permissions).unwrap();
-        }
+        );
 
         let tc = TrafficControl {
             tc_binary: tc_script.to_string_lossy().into_owned(),
@@ -920,17 +1220,14 @@ mod tests {
 
     #[test]
     fn applies_application_upload_with_distinct_nft_marks_and_tc_fw_classes() {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "netcenter-application-upload-test-{}",
-            std::process::id()
-        ));
+        let temp_dir = temp_dir("application-upload-test");
         fs::create_dir_all(&temp_dir).unwrap();
         let tc_script = temp_dir.join("fake-tc");
         let nft_script = temp_dir.join("fake-nft");
         let tc_args = temp_dir.join("tc-args");
         let nft_args = temp_dir.join("nft-args");
 
-        fs::write(
+        write_executable_script(
             &tc_script,
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
@@ -938,9 +1235,8 @@ mod tests {
                  exit 0\n",
                 tc_args.display()
             ),
-        )
-        .unwrap();
-        fs::write(
+        );
+        write_executable_script(
             &nft_script,
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
@@ -952,13 +1248,7 @@ mod tests {
                 APP_UPLOAD_NFT_TABLE,
                 APP_UPLOAD_NFT_CHAIN,
             ),
-        )
-        .unwrap();
-        for path in [&tc_script, &nft_script] {
-            let mut permissions = fs::metadata(path).unwrap().permissions();
-            permissions.set_mode(0o755);
-            fs::set_permissions(path, permissions).unwrap();
-        }
+        );
 
         let tc = TrafficControl {
             tc_binary: tc_script.to_string_lossy().into_owned(),
@@ -1070,6 +1360,80 @@ mod tests {
     }
 
     #[test]
+    fn applies_application_download_with_ifb_htb_and_flower_filters() {
+        let temp_dir = temp_dir("application-download-test");
+        fs::create_dir_all(&temp_dir).unwrap();
+        let tc_script = temp_dir.join("fake-tc");
+        let ip_script = temp_dir.join("fake-ip");
+        let tc_args = temp_dir.join("tc-args");
+        let ip_args = temp_dir.join("ip-args");
+
+        write_executable_script(
+            &tc_script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
+                 if [ \"$1 $2 $3\" = \"qdisc show dev\" ]; then echo 'qdisc noqueue 0: root refcnt 2'; fi\n\
+                 exit 0\n",
+                tc_args.display()
+            ),
+        );
+        write_executable_script(
+            &ip_script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
+                 [ \"$1 $2 $3 $4\" = \"link show dev {}\" ] && exit 1\n\
+                 exit 0\n",
+                ip_args.display(),
+                DOWNLOAD_IFB
+            ),
+        );
+
+        let tc = TrafficControl {
+            tc_binary: tc_script.to_string_lossy().into_owned(),
+            ip_binary: ip_script.to_string_lossy().into_owned(),
+            nft_binary: "nft".to_string(),
+        };
+        let entries = vec![application_download_entry(
+            "application-download-desktop://org.example.App",
+            "org.example.App",
+            "Example",
+            2048,
+            vec![socket_flow(40_000, 443)],
+        )];
+        let expected_classid = application_download_classifiers(&entries).unwrap()[0]
+            .classid
+            .clone();
+
+        let result = tc
+            .apply_application_download(&ApplicationDownloadPlan {
+                entries,
+                skipped: Vec::new(),
+            })
+            .unwrap();
+        let interface = result.interface;
+        let tc_log = fs::read_to_string(tc_args).unwrap();
+        let ip_log = fs::read_to_string(ip_args).unwrap();
+
+        assert!(ip_log.contains(&format!("link add {DOWNLOAD_IFB} type ifb")));
+        assert!(ip_log.contains(&format!("link set dev {DOWNLOAD_IFB} up")));
+        assert!(tc_log.contains(&format!("qdisc add dev {interface} handle ffff: ingress")));
+        assert!(tc_log.contains(&format!(
+            "filter add dev {interface} parent ffff: protocol all pref {DOWNLOAD_FILTER_PREF} u32 match u32 0 0 action mirred egress redirect dev {DOWNLOAD_IFB}"
+        )));
+        assert!(tc_log.contains(&format!(
+            "qdisc add dev {DOWNLOAD_IFB} root handle {APP_DOWNLOAD_QDISC_HANDLE} htb default 1"
+        )));
+        assert!(tc_log.contains(&format!(
+            "class add dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_QDISC_HANDLE} classid {expected_classid} htb rate 16384bit ceil 16384bit"
+        )));
+        assert!(tc_log.contains(&format!(
+            "filter add dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_QDISC_HANDLE} protocol ip pref {APP_DOWNLOAD_FILTER_PREF} flower ip_proto tcp dst_ip 192.168.1.2 dst_port 40000 src_ip 203.0.113.1 src_port 443 classid {expected_classid}"
+        )));
+
+        fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
     fn does_not_include_broad_application_upload_fallback() {
         let candidates = cgroup_path_candidates(
             "/user.slice/user-1000.slice/user@1000.service/app.slice/app-browser.scope/session.scope",
@@ -1175,6 +1539,32 @@ mod tests {
             cgroup_paths: vec![cgroup_path.to_string()],
             skipped_broad_cgroup_paths: Vec::new(),
             pids: vec![42],
+        }
+    }
+
+    fn application_download_entry(
+        rule_id: &str,
+        desktop_id: &str,
+        display_name: &str,
+        bytes_per_second: u64,
+        flows: Vec<ApplicationSocketFlow>,
+    ) -> ApplicationDownloadPlanEntry {
+        ApplicationDownloadPlanEntry {
+            rule_id: rule_id.to_string(),
+            identity: AppIdentity::DesktopId(desktop_id.to_string()),
+            display_name: display_name.to_string(),
+            bytes_per_second,
+            flows,
+        }
+    }
+
+    fn socket_flow(local_port: u16, remote_port: u16) -> ApplicationSocketFlow {
+        ApplicationSocketFlow {
+            protocol: TransportProtocol::Tcp,
+            local_addr: "192.168.1.2".parse().unwrap(),
+            local_port,
+            remote_addr: "203.0.113.1".parse().unwrap(),
+            remote_port,
         }
     }
 }
