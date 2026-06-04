@@ -6,6 +6,7 @@ use netcenter_core::{
     AppIdentity, ApplicationSnapshot, Direction, LimitMode, ProcessSnapshot, Rule, RuleState,
     RuleTarget,
 };
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::mpsc;
@@ -24,6 +25,8 @@ pub(crate) struct ApplicationRow {
     pub identity_key: RefCell<Option<String>>,
     identity: Rc<RefCell<Option<AppIdentity>>>,
     rule_button: gtk::MenuButton,
+    rule_enabled: gtk::CheckButton,
+    rule_enabled_guard: Rc<Cell<bool>>,
     rule_note: gtk::Label,
     download_entry: gtk::Entry,
     download_dropdown: gtk::DropDown,
@@ -76,6 +79,12 @@ pub(crate) fn create_application_rows(
                 .margin_bottom(12)
                 .width_request(320)
                 .build();
+            let rule_enabled = gtk::CheckButton::builder()
+                .label("Enabled")
+                .tooltip_text("Enable or disable the saved application rule")
+                .sensitive(false)
+                .build();
+            rule_box.append(&rule_enabled);
             rule_box.append(&rule_heading("Download", "go-down-symbolic"));
             let download_entry = gtk::Entry::builder()
                 .placeholder_text("25")
@@ -97,7 +106,7 @@ pub(crate) fn create_application_rows(
             upload_dropdown.set_selected(3);
             rule_box.append(&limit_controls(&upload_entry, &upload_dropdown));
             let note = gtk::Label::builder()
-                .label("Saved only. Per-application kernel enforcement is not implemented yet.")
+                .label("Application limits are saved here. Upload enforcement is available for supported cgroup identities; download enforcement is not supported yet.")
                 .wrap(true)
                 .xalign(0.0)
                 .css_classes(["dim-label"])
@@ -153,6 +162,24 @@ pub(crate) fn create_application_rows(
                 remove_popover.popdown();
             });
 
+            let enabled_sender = sender.clone();
+            let enabled_identity = identity.clone();
+            let enabled_guard = Rc::new(Cell::new(false));
+            let enabled_guard_for_toggle = enabled_guard.clone();
+            rule_enabled.connect_toggled(move |button| {
+                if enabled_guard_for_toggle.get() {
+                    return;
+                }
+                let Some(identity) = enabled_identity.borrow().clone() else {
+                    return;
+                };
+                crate::dbus::set_application_limits_enabled(
+                    enabled_sender.clone(),
+                    identity,
+                    button.is_active(),
+                );
+            });
+
             row.set_visible(false);
             list_box.append(&row);
             ApplicationRow {
@@ -162,6 +189,8 @@ pub(crate) fn create_application_rows(
                 identity_key: RefCell::new(None),
                 identity,
                 rule_button,
+                rule_enabled,
+                rule_enabled_guard: enabled_guard,
                 rule_note: note,
                 download_entry,
                 download_dropdown,
@@ -187,6 +216,12 @@ fn update_rule_controls(
 
     let download_limit = application_rule_limit(&application.identity, Direction::Download, rules);
     let upload_limit = application_rule_limit(&application.identity, Direction::Upload, rules);
+    let has_rule = application_has_rule(&application.identity, rules);
+    let has_enabled_rule = application_has_enabled_rule(&application.identity, rules);
+    widgets.rule_enabled_guard.set(true);
+    widgets.rule_enabled.set_sensitive(has_rule);
+    widgets.rule_enabled.set_active(has_enabled_rule);
+    widgets.rule_enabled_guard.set(false);
     widgets.download_entry.set_text(
         &download_limit
             .map(|limit| editable_bandwidth(limit, widgets.download_dropdown.selected()))
@@ -207,14 +242,14 @@ fn update_rule_controls(
                 &application.matched_rule_ids,
             )
         }));
-    if application.matched_rule_ids.is_empty() {
+    if !has_rule {
         widgets
             .rule_button
             .set_tooltip_text(Some("Edit application traffic rule"));
     } else {
-        widgets.rule_button.set_tooltip_text(Some(
-            "Application rule saved. Enforcement is not implemented yet.",
-        ));
+        widgets
+            .rule_button
+            .set_tooltip_text(Some("Application rule saved."));
     }
 }
 
@@ -249,7 +284,7 @@ fn application_rule_note(
     matched_rule_ids: &[String],
 ) -> &'static str {
     if matched_rule_ids.is_empty() {
-        return "Application limits are saved here. Upload enforcement is planned; download enforcement is not supported yet.";
+        return "Application limits are saved here. Upload enforcement is available for supported cgroup identities; download enforcement is not supported yet.";
     }
 
     match state {
@@ -321,6 +356,19 @@ fn application_rule_limit(
             } => Some(bytes_per_second),
             LimitMode::Unlimited => None,
         }
+    })
+}
+
+fn application_has_rule(identity: &AppIdentity, rules: &[Rule]) -> bool {
+    rules.iter().any(|rule| {
+        matches!(&rule.target, RuleTarget::Application(rule_identity) if rule_identity == identity)
+    })
+}
+
+fn application_has_enabled_rule(identity: &AppIdentity, rules: &[Rule]) -> bool {
+    rules.iter().any(|rule| {
+        rule.enabled
+            && matches!(&rule.target, RuleTarget::Application(rule_identity) if rule_identity == identity)
     })
 }
 
@@ -629,6 +677,46 @@ mod tests {
     }
 
     #[test]
+    fn detects_saved_application_rule_even_when_disabled() {
+        let identity = AppIdentity::ProcessName("example".to_string());
+        let rules = vec![Rule {
+            id: "application-upload-proc:example".to_string(),
+            target: RuleTarget::Application(identity.clone()),
+            direction: Direction::Upload,
+            limit: LimitMode::Rate {
+                bytes_per_second: 1024,
+                burst_bytes: None,
+            },
+            priority: 100,
+            enabled: false,
+        }];
+
+        assert!(application_has_rule(&identity, &rules));
+        assert!(!application_has_enabled_rule(&identity, &rules));
+    }
+
+    #[test]
+    fn detects_enabled_application_rule_by_identity() {
+        let identity = AppIdentity::ProcessName("example".to_string());
+        let other_identity = AppIdentity::ProcessName("other".to_string());
+        let rules = vec![Rule {
+            id: "application-upload-proc:example".to_string(),
+            target: RuleTarget::Application(identity.clone()),
+            direction: Direction::Upload,
+            limit: LimitMode::Rate {
+                bytes_per_second: 1024,
+                burst_bytes: None,
+            },
+            priority: 100,
+            enabled: true,
+        }];
+
+        assert!(application_has_enabled_rule(&identity, &rules));
+        assert!(!application_has_rule(&other_identity, &rules));
+        assert!(!application_has_enabled_rule(&other_identity, &rules));
+    }
+
+    #[test]
     fn formats_application_rule_summary_without_unlimited_entries() {
         let identity = AppIdentity::ProcessName("example".to_string());
         let rules = vec![Rule {
@@ -722,11 +810,11 @@ mod tests {
     }
 
     #[test]
-    fn rule_note_for_no_rule_describes_plan() {
+    fn rule_note_for_no_rule_describes_supported_upload_enforcement() {
         let note = application_rule_note(RuleState::Active, false, false, &[]);
         assert!(
-            note.contains("Upload enforcement is planned"),
-            "expected plan description, got: {note}"
+            note.contains("Upload enforcement is available"),
+            "expected supported upload enforcement description, got: {note}"
         );
     }
 

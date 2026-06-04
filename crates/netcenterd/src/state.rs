@@ -89,9 +89,6 @@ pub fn validate_application_rule(rule: &Rule) -> Result<u64, String> {
     if !rule.id.starts_with("application-") {
         return Err("application rule id must start with 'application-'".to_string());
     }
-    if !rule.enabled {
-        return Err("disabled rules are not supported; remove the rule instead".to_string());
-    }
     match rule.limit {
         LimitMode::Rate {
             bytes_per_second, ..
@@ -173,6 +170,26 @@ mod tests {
             },
             priority: 100,
             enabled: true,
+        };
+
+        assert_eq!(validate_application_rule(&rule).unwrap(), 1024);
+        assert_eq!(validate_supported_rule(&rule).unwrap(), None);
+    }
+
+    #[test]
+    fn accepts_disabled_application_rule_for_persistence() {
+        let rule = Rule {
+            id: "application-upload-proc:example".to_string(),
+            target: RuleTarget::Application(netcenter_core::AppIdentity::ProcessName(
+                "example".to_string(),
+            )),
+            direction: Direction::Upload,
+            limit: LimitMode::Rate {
+                bytes_per_second: 1024,
+                burst_bytes: None,
+            },
+            priority: 100,
+            enabled: false,
         };
 
         assert_eq!(validate_application_rule(&rule).unwrap(), 1024);

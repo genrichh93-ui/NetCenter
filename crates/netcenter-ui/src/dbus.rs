@@ -80,6 +80,16 @@ pub(crate) fn remove_application_limits(sender: mpsc::Sender<UiMessage>, identit
     });
 }
 
+pub(crate) fn set_application_limits_enabled(
+    sender: mpsc::Sender<UiMessage>,
+    identity: AppIdentity,
+    enabled: bool,
+) {
+    run_async(sender, move |runtime| {
+        UiMessage::Mutation(runtime.block_on(toggle_application_limits(identity, enabled)))
+    });
+}
+
 fn run_async(
     sender: mpsc::Sender<UiMessage>,
     operation: impl FnOnce(&tokio::runtime::Runtime) -> UiMessage + Send + 'static,
@@ -274,6 +284,36 @@ async fn clear_application_limits(identity: AppIdentity) -> Result<String, Strin
     clear_application_limit(identity.clone(), Direction::Download).await?;
     clear_application_limit(identity, Direction::Upload).await?;
     Ok("Removed application traffic rule.".to_string())
+}
+
+async fn toggle_application_limits(identity: AppIdentity, enabled: bool) -> Result<String, String> {
+    let proxy = manager_proxy().await?;
+    let rules_json = proxy.get_rules().await.map_err(|error| error.to_string())?;
+    let rules: Vec<Rule> = serde_json::from_str(&rules_json).map_err(|error| error.to_string())?;
+    let mut matched_rules = rules
+        .into_iter()
+        .filter(|rule| {
+            matches!(&rule.target, RuleTarget::Application(rule_identity) if rule_identity == &identity)
+        })
+        .collect::<Vec<_>>();
+
+    if matched_rules.is_empty() {
+        return Err("No application traffic rule was stored.".to_string());
+    }
+
+    for rule in &mut matched_rules {
+        rule.enabled = enabled;
+        proxy
+            .set_rule(&serde_json::to_string(rule).map_err(|error| error.to_string())?)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+
+    Ok(if enabled {
+        "Enabled application traffic rule.".to_string()
+    } else {
+        "Disabled application traffic rule.".to_string()
+    })
 }
 
 async fn clear_application_limit(

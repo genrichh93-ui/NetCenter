@@ -80,12 +80,23 @@ impl ApplicationEnforcer for CgroupApplicationEnforcer {
         }
 
         let support = application_enforcement_support(identity);
-        let has_upload_rule = has_application_rule(identity, Direction::Upload, rules);
-        let has_download_rule = has_application_rule(identity, Direction::Download, rules);
+        let has_enabled_upload_rule =
+            has_enabled_application_rule(identity, Direction::Upload, rules);
+        let has_enabled_download_rule =
+            has_enabled_application_rule(identity, Direction::Download, rules);
+        if !has_enabled_upload_rule && !has_enabled_download_rule {
+            return ApplicationRuleEvaluation {
+                matched_rule_ids,
+                state: RuleState::Inactive,
+                error_message: None,
+            };
+        }
+
         let upload_candidate =
-            has_upload_rule && matches!(support, ApplicationEnforcementSupport::Candidate);
-        let unsupported = has_download_rule
-            || (has_upload_rule && matches!(support, ApplicationEnforcementSupport::Unsupported));
+            has_enabled_upload_rule && matches!(support, ApplicationEnforcementSupport::Candidate);
+        let unsupported = has_enabled_download_rule
+            || (has_enabled_upload_rule
+                && matches!(support, ApplicationEnforcementSupport::Unsupported));
 
         let state = match (upload_candidate, unsupported) {
             (true, true) => RuleState::Degraded,
@@ -100,8 +111,8 @@ impl ApplicationEnforcer for CgroupApplicationEnforcer {
             error_message: application_rule_error(
                 state,
                 support,
-                has_upload_rule,
-                has_download_rule,
+                has_enabled_upload_rule,
+                has_enabled_download_rule,
             ),
         }
     }
@@ -332,9 +343,14 @@ fn application_enforcement_support(identity: &AppIdentity) -> ApplicationEnforce
     }
 }
 
-fn has_application_rule(identity: &AppIdentity, direction: Direction, rules: &[Rule]) -> bool {
+fn has_enabled_application_rule(
+    identity: &AppIdentity,
+    direction: Direction,
+    rules: &[Rule],
+) -> bool {
     rules.iter().any(|rule| {
-        rule.direction == direction
+        rule.enabled
+            && rule.direction == direction
             && matches!(&rule.target, RuleTarget::Application(rule_identity) if rule_identity == identity)
     })
 }
@@ -399,6 +415,27 @@ mod tests {
                 "Application upload rule saved; cgroup enforcement is not active yet.".to_string()
             )
         );
+    }
+
+    #[test]
+    fn evaluates_disabled_application_rules_as_inactive() {
+        let identity = AppIdentity::DesktopId("org.example.App".to_string());
+        let mut rules = vec![application_rule(
+            "application-upload-desktop://org.example.App",
+            identity.clone(),
+            Direction::Upload,
+            1024,
+        )];
+        rules[0].enabled = false;
+
+        let evaluation = CgroupApplicationEnforcer.evaluate(&identity, &rules);
+
+        assert_eq!(
+            evaluation.matched_rule_ids,
+            vec!["application-upload-desktop://org.example.App"]
+        );
+        assert_eq!(evaluation.state, RuleState::Inactive);
+        assert_eq!(evaluation.error_message, None);
     }
 
     #[test]
