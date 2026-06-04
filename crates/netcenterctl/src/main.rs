@@ -20,7 +20,8 @@ const APP_UPLOAD_MARK_PREFIX: &str = "0x4e43";
 const APP_DOWNLOAD_FILTER_PREF: &str = "49170";
 const APP_DOWNLOAD_QDISC_HANDLE: &str = "4e44:";
 const APP_DOWNLOAD_CLASS_MAJOR: &str = "4e44";
-const APP_DOWNLOAD_DEFAULT_CLASS: &str = "4e44:1";
+const APP_DOWNLOAD_PARENT_CLASS: &str = "4e44:1";
+const APP_DOWNLOAD_DEFAULT_CLASS: &str = "4e44:2";
 
 #[derive(Parser)]
 #[command(name = "netcenterctl")]
@@ -437,7 +438,10 @@ fn print_application_download_summary(class_output: Option<&str>) {
         netcenter_core::app_upload_class_stats(class_output, APP_DOWNLOAD_CLASS_MAJOR);
     let shaped_classes = class_stats
         .iter()
-        .filter(|class| class.classid != APP_DOWNLOAD_DEFAULT_CLASS)
+        .filter(|class| {
+            class.classid != APP_DOWNLOAD_DEFAULT_CLASS
+                && class.classid != APP_DOWNLOAD_PARENT_CLASS
+        })
         .collect::<Vec<_>>();
     if shaped_classes.is_empty() {
         return;
@@ -508,6 +512,8 @@ fn application_download_traffic_summary(
         if class.classid == APP_DOWNLOAD_DEFAULT_CLASS {
             summary.default_bytes = summary.default_bytes.saturating_add(class.bytes);
             summary.default_packets = summary.default_packets.saturating_add(class.packets);
+        } else if class.classid == APP_DOWNLOAD_PARENT_CLASS {
+            continue;
         } else {
             summary.shaped_bytes = summary.shaped_bytes.saturating_add(class.bytes);
             summary.shaped_packets = summary.shaped_packets.saturating_add(class.packets);
@@ -1133,6 +1139,7 @@ mod tests {
     #[test]
     fn summarizes_application_download_default_and_shaped_traffic() {
         let class_stats = vec![
+            class_stat(APP_DOWNLOAD_PARENT_CLASS, 100_000, 500),
             class_stat(APP_DOWNLOAD_DEFAULT_CLASS, 79_272, 53),
             class_stat("4e44:1368", 8_646, 6),
             class_stat("4e44:44bc", 1_024, 2),

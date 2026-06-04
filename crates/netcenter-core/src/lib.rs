@@ -341,6 +341,7 @@ pub fn app_upload_class_state(output: &str, class_major: &str) -> DiagnosticStat
     htb_class_state(
         output,
         class_major,
+        "1",
         "partial NetCenter application upload classes present",
     )
 }
@@ -351,17 +352,23 @@ pub fn app_download_class_state(output: &str, class_major: &str) -> DiagnosticSt
     htb_class_state(
         output,
         class_major,
+        "2",
         "partial NetCenter application download classes present",
     )
 }
 
-fn htb_class_state(output: &str, class_major: &str, partial_message: &str) -> DiagnosticState {
+fn htb_class_state(
+    output: &str,
+    class_major: &str,
+    default_minor: &str,
+    partial_message: &str,
+) -> DiagnosticState {
     let trimmed = output.trim();
     if trimmed.is_empty() {
         return DiagnosticState::Missing;
     }
 
-    let default_class = format!("class htb {class_major}:1 ");
+    let default_class = format!("class htb {class_major}:{default_minor} ");
     let shaped_class_prefix = format!("class htb {class_major}:");
     let has_default_class = trimmed.lines().any(|line| line.contains(&default_class));
     let has_shaped_class = trimmed
@@ -981,7 +988,7 @@ mod tests {
         assert_eq!(
             app_download_class_state(
                 "class htb 4e44:100 root prio 0 rate 250Kbit ceil 250Kbit\n\
-                 class htb 4e44:1 root prio 0 rate 1Tbit ceil 1Tbit",
+                 class htb 4e44:2 root prio 0 rate 1Tbit ceil 1Tbit",
                 "4e44"
             ),
             DiagnosticState::Ok

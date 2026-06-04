@@ -20,7 +20,9 @@ const APP_UPLOAD_CLASS_MAJOR: &str = "4e43";
 const APP_UPLOAD_DEFAULT_CLASS: &str = "4e43:1";
 const APP_DOWNLOAD_QDISC_HANDLE: &str = "4e44:";
 const APP_DOWNLOAD_CLASS_MAJOR: &str = "4e44";
-const APP_DOWNLOAD_DEFAULT_CLASS: &str = "4e44:1";
+const APP_DOWNLOAD_PARENT_CLASS: &str = "4e44:1";
+const APP_DOWNLOAD_DEFAULT_CLASS: &str = "4e44:2";
+const APP_DOWNLOAD_DEFAULT_MINOR: &str = "2";
 const APP_UPLOAD_NFT_TABLE: &str = "netcenter";
 const APP_UPLOAD_NFT_CHAIN: &str = "app_upload";
 const APP_UPLOAD_MARK_BASE: u32 = 0x4e43_0000;
@@ -102,82 +104,9 @@ impl TrafficControl {
         if bytes_per_second == 0 {
             return Err("download limit must be greater than zero".to_string());
         }
-        let bits_per_second = bytes_per_second
-            .checked_mul(8)
-            .ok_or_else(|| "download limit is too large".to_string())?;
         let interface = default_interface()?;
-
-        let created_ifb = if !self.ifb_exists()? {
-            if self.has_ingress_qdisc(&interface)? {
-                return Err(format!(
-                    "{interface} already has ingress traffic-control configuration; refusing to overwrite it"
-                ));
-            }
-            self.run_ip(&["link", "add", DOWNLOAD_IFB, "type", "ifb"])?;
-            true
-        } else {
-            false
-        };
-
-        let setup_result = (|| {
-            if created_ifb {
-                self.run_ip(&["link", "set", "dev", DOWNLOAD_IFB, "up"])?;
-                self.run_tc(&[
-                    "qdisc", "add", "dev", &interface, "handle", "ffff:", "ingress",
-                ])?;
-            }
-
-            let _ = self.run_tc(&[
-                "filter",
-                "del",
-                "dev",
-                &interface,
-                "parent",
-                "ffff:",
-                "pref",
-                DOWNLOAD_FILTER_PREF,
-            ]);
-            self.run_tc(&[
-                "filter",
-                "add",
-                "dev",
-                &interface,
-                "parent",
-                "ffff:",
-                "protocol",
-                "all",
-                "pref",
-                DOWNLOAD_FILTER_PREF,
-                "u32",
-                "match",
-                "u32",
-                "0",
-                "0",
-                "action",
-                "mirred",
-                "egress",
-                "redirect",
-                "dev",
-                DOWNLOAD_IFB,
-            ])?;
-            self.run_tc(&[
-                "qdisc",
-                "replace",
-                "dev",
-                DOWNLOAD_IFB,
-                "root",
-                "cake",
-                "bandwidth",
-                &format!("{bits_per_second}bit"),
-            ])
-        })();
-
-        if let Err(error) = setup_result {
-            if created_ifb {
-                self.cleanup_partial_download_setup(&interface);
-            }
-            return Err(error);
-        }
+        self.ensure_download_redirect_available(&interface)?;
+        self.apply_download_htb_tc_rules(Some(bytes_per_second), &[])?;
         Ok(interface)
     }
 
@@ -242,8 +171,14 @@ impl TrafficControl {
     pub fn apply_application_download(
         &self,
         plan: &ApplicationDownloadPlan,
+        global_limit: Option<u64>,
     ) -> Result<ApplicationDownloadApplyResult, String> {
         if plan.entries.is_empty() {
+            if let Some(global_limit) = global_limit {
+                return self
+                    .apply_global_download(global_limit)
+                    .map(|interface| ApplicationDownloadApplyResult { interface });
+            }
             return self.clear_application_download().map(|interface| {
                 ApplicationDownloadApplyResult {
                     interface: interface.unwrap_or_default(),
@@ -254,15 +189,21 @@ impl TrafficControl {
         let interface = default_interface()?;
         self.ensure_download_redirect_available(&interface)?;
         let classifiers = application_download_classifiers(&plan.entries)?;
-        self.apply_application_download_tc_rules(&classifiers)?;
+        self.apply_download_htb_tc_rules(global_limit, &classifiers)?;
         Ok(ApplicationDownloadApplyResult { interface })
     }
 
     pub fn refresh_application_download(
         &self,
         plan: &ApplicationDownloadPlan,
+        global_limit: Option<u64>,
     ) -> Result<ApplicationDownloadApplyResult, String> {
         if plan.entries.is_empty() {
+            if let Some(global_limit) = global_limit {
+                return self
+                    .apply_global_download(global_limit)
+                    .map(|interface| ApplicationDownloadApplyResult { interface });
+            }
             return self.clear_application_download().map(|interface| {
                 ApplicationDownloadApplyResult {
                     interface: interface.unwrap_or_default(),
@@ -274,9 +215,9 @@ impl TrafficControl {
         self.ensure_download_redirect_available(&interface)?;
         let classifiers = application_download_classifiers(&plan.entries)?;
         if self.has_application_download_qdisc()? {
-            self.refresh_application_download_tc_rules(&classifiers)?;
+            self.refresh_download_htb_tc_rules(global_limit, &classifiers)?;
         } else {
-            self.apply_application_download_tc_rules(&classifiers)?;
+            self.apply_download_htb_tc_rules(global_limit, &classifiers)?;
         }
         Ok(ApplicationDownloadApplyResult { interface })
     }
@@ -365,7 +306,14 @@ impl TrafficControl {
 
     fn diagnose_ifb_cake_qdisc(&self) -> DiagnosticState {
         match self.tc_output(&["qdisc", "show", "dev", DOWNLOAD_IFB]) {
-            Ok(output) => netcenter_core::root_cake_qdisc_state(&output),
+            Ok(output) => {
+                let cake_state = netcenter_core::root_cake_qdisc_state(&output);
+                if matches!(cake_state, DiagnosticState::Ok) {
+                    cake_state
+                } else {
+                    netcenter_core::app_download_htb_qdisc_state(&output, APP_DOWNLOAD_QDISC_HANDLE)
+                }
+            }
             Err(error) => DiagnosticState::Error(error),
         }
     }
@@ -699,10 +647,12 @@ impl TrafficControl {
         Ok(())
     }
 
-    fn apply_application_download_tc_rules(
+    fn apply_download_htb_tc_rules(
         &self,
+        global_limit: Option<u64>,
         classifiers: &[ApplicationDownloadClassifier<'_>],
     ) -> Result<(), String> {
+        let parent_bits_per_second = download_parent_bits_per_second(global_limit)?;
         let _ = self.run_tc(&["qdisc", "del", "dev", DOWNLOAD_IFB, "root"]);
         self.run_tc(&[
             "qdisc",
@@ -714,7 +664,7 @@ impl TrafficControl {
             APP_DOWNLOAD_QDISC_HANDLE,
             "htb",
             "default",
-            "1",
+            APP_DOWNLOAD_DEFAULT_MINOR,
         ])?;
         self.run_tc(&[
             "class",
@@ -724,12 +674,27 @@ impl TrafficControl {
             "parent",
             APP_DOWNLOAD_QDISC_HANDLE,
             "classid",
+            APP_DOWNLOAD_PARENT_CLASS,
+            "htb",
+            "rate",
+            &parent_bits_per_second,
+            "ceil",
+            &parent_bits_per_second,
+        ])?;
+        self.run_tc(&[
+            "class",
+            "add",
+            "dev",
+            DOWNLOAD_IFB,
+            "parent",
+            APP_DOWNLOAD_PARENT_CLASS,
+            "classid",
             APP_DOWNLOAD_DEFAULT_CLASS,
             "htb",
             "rate",
-            APP_DOWNLOAD_UNLIMITED_BITS_PER_SECOND,
+            &parent_bits_per_second,
             "ceil",
-            APP_DOWNLOAD_UNLIMITED_BITS_PER_SECOND,
+            &parent_bits_per_second,
         ])?;
         let _ = self.run_tc(&[
             "filter",
@@ -756,7 +721,7 @@ impl TrafficControl {
                 "dev",
                 DOWNLOAD_IFB,
                 "parent",
-                APP_DOWNLOAD_QDISC_HANDLE,
+                APP_DOWNLOAD_PARENT_CLASS,
                 "classid",
                 classid,
                 "htb",
@@ -772,10 +737,12 @@ impl TrafficControl {
         Ok(())
     }
 
-    fn refresh_application_download_tc_rules(
+    fn refresh_download_htb_tc_rules(
         &self,
+        global_limit: Option<u64>,
         classifiers: &[ApplicationDownloadClassifier<'_>],
     ) -> Result<(), String> {
+        let parent_bits_per_second = download_parent_bits_per_second(global_limit)?;
         self.run_tc(&[
             "class",
             "replace",
@@ -784,12 +751,27 @@ impl TrafficControl {
             "parent",
             APP_DOWNLOAD_QDISC_HANDLE,
             "classid",
+            APP_DOWNLOAD_PARENT_CLASS,
+            "htb",
+            "rate",
+            &parent_bits_per_second,
+            "ceil",
+            &parent_bits_per_second,
+        ])?;
+        self.run_tc(&[
+            "class",
+            "replace",
+            "dev",
+            DOWNLOAD_IFB,
+            "parent",
+            APP_DOWNLOAD_PARENT_CLASS,
+            "classid",
             APP_DOWNLOAD_DEFAULT_CLASS,
             "htb",
             "rate",
-            APP_DOWNLOAD_UNLIMITED_BITS_PER_SECOND,
+            &parent_bits_per_second,
             "ceil",
-            APP_DOWNLOAD_UNLIMITED_BITS_PER_SECOND,
+            &parent_bits_per_second,
         ])?;
         let _ = self.run_tc(&[
             "filter",
@@ -826,7 +808,7 @@ impl TrafficControl {
             "dev",
             DOWNLOAD_IFB,
             "parent",
-            APP_DOWNLOAD_QDISC_HANDLE,
+            APP_DOWNLOAD_PARENT_CLASS,
             "classid",
             &classifier.classid,
             "htb",
@@ -1161,6 +1143,17 @@ fn cgroup_level(path: &str) -> Result<usize, String> {
     }
 }
 
+fn download_parent_bits_per_second(global_limit: Option<u64>) -> Result<String, String> {
+    global_limit
+        .map(|bytes_per_second| {
+            bytes_per_second
+                .checked_mul(8)
+                .map(|bits_per_second| format!("{bits_per_second}bit"))
+                .ok_or_else(|| "download limit is too large".to_string())
+        })
+        .unwrap_or_else(|| Ok(APP_DOWNLOAD_UNLIMITED_BITS_PER_SECOND.to_string()))
+}
+
 fn nft_string_literal(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len() + 2);
     escaped.push('"');
@@ -1342,7 +1335,13 @@ mod tests {
             "filter add dev {interface} parent ffff: protocol all pref {DOWNLOAD_FILTER_PREF} u32 match u32 0 0 action mirred egress redirect dev {DOWNLOAD_IFB}"
         )));
         assert!(tc_log.contains(&format!(
-            "qdisc replace dev {DOWNLOAD_IFB} root cake bandwidth 8192bit"
+            "qdisc add dev {DOWNLOAD_IFB} root handle {APP_DOWNLOAD_QDISC_HANDLE} htb default {APP_DOWNLOAD_DEFAULT_MINOR}"
+        )));
+        assert!(tc_log.contains(&format!(
+            "class add dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_QDISC_HANDLE} classid {APP_DOWNLOAD_PARENT_CLASS} htb rate 8192bit ceil 8192bit"
+        )));
+        assert!(tc_log.contains(&format!(
+            "class add dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_PARENT_CLASS} classid {APP_DOWNLOAD_DEFAULT_CLASS} htb rate 8192bit ceil 8192bit"
         )));
 
         fs::remove_dir_all(temp_dir).unwrap();
@@ -1535,10 +1534,13 @@ mod tests {
             .clone();
 
         let result = tc
-            .apply_application_download(&ApplicationDownloadPlan {
-                entries,
-                skipped: Vec::new(),
-            })
+            .apply_application_download(
+                &ApplicationDownloadPlan {
+                    entries,
+                    skipped: Vec::new(),
+                },
+                None,
+            )
             .unwrap();
         let interface = result.interface;
         let tc_log = fs::read_to_string(tc_args).unwrap();
@@ -1551,16 +1553,90 @@ mod tests {
             "filter add dev {interface} parent ffff: protocol all pref {DOWNLOAD_FILTER_PREF} u32 match u32 0 0 action mirred egress redirect dev {DOWNLOAD_IFB}"
         )));
         assert!(tc_log.contains(&format!(
-            "qdisc add dev {DOWNLOAD_IFB} root handle {APP_DOWNLOAD_QDISC_HANDLE} htb default 1"
+            "qdisc add dev {DOWNLOAD_IFB} root handle {APP_DOWNLOAD_QDISC_HANDLE} htb default {APP_DOWNLOAD_DEFAULT_MINOR}"
         )));
         assert!(tc_log.contains(&format!(
-            "class add dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_QDISC_HANDLE} classid {expected_classid} htb rate 16384bit ceil 16384bit"
+            "class add dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_QDISC_HANDLE} classid {APP_DOWNLOAD_PARENT_CLASS} htb rate {APP_DOWNLOAD_UNLIMITED_BITS_PER_SECOND} ceil {APP_DOWNLOAD_UNLIMITED_BITS_PER_SECOND}"
+        )));
+        assert!(tc_log.contains(&format!(
+            "class add dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_PARENT_CLASS} classid {APP_DOWNLOAD_DEFAULT_CLASS} htb rate {APP_DOWNLOAD_UNLIMITED_BITS_PER_SECOND} ceil {APP_DOWNLOAD_UNLIMITED_BITS_PER_SECOND}"
+        )));
+        assert!(tc_log.contains(&format!(
+            "class add dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_PARENT_CLASS} classid {expected_classid} htb rate 16384bit ceil 16384bit"
         )));
         assert!(tc_log.contains(&format!(
             "filter add dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_QDISC_HANDLE} protocol ip pref {APP_DOWNLOAD_FILTER_PREF} flower ip_proto tcp dst_ip 192.168.1.2 dst_port 40000 src_ip 203.0.113.1 src_port 443 classid {expected_classid}"
         )));
         assert!(tc_log.contains(&format!(
             "filter add dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_QDISC_HANDLE} protocol ipv6 pref {APP_DOWNLOAD_FILTER_PREF} flower ip_proto tcp dst_ip 2001:db8::2 dst_port 40001 src_ip 2001:db8::1 src_port 443 classid {expected_classid}"
+        )));
+
+        fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn applies_application_download_under_global_download_parent() {
+        let temp_dir = temp_dir("application-download-global-parent-test");
+        fs::create_dir_all(&temp_dir).unwrap();
+        let tc_script = temp_dir.join("fake-tc");
+        let ip_script = temp_dir.join("fake-ip");
+        let tc_args = temp_dir.join("tc-args");
+        let ip_args = temp_dir.join("ip-args");
+
+        write_executable_script(
+            &tc_script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
+                 if [ \"$1 $2 $3\" = \"qdisc show dev\" ]; then echo 'qdisc noqueue 0: root refcnt 2'; fi\n\
+                 exit 0\n",
+                tc_args.display()
+            ),
+        );
+        write_executable_script(
+            &ip_script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
+                 [ \"$1 $2 $3 $4\" = \"link show dev {}\" ] && exit 1\n\
+                 exit 0\n",
+                ip_args.display(),
+                DOWNLOAD_IFB
+            ),
+        );
+
+        let tc = TrafficControl {
+            tc_binary: tc_script.to_string_lossy().into_owned(),
+            ip_binary: ip_script.to_string_lossy().into_owned(),
+            nft_binary: "nft".to_string(),
+        };
+        let entries = vec![application_download_entry(
+            "application-download-proc:steam",
+            "steam",
+            "Steam",
+            2_750_000,
+            vec![socket_flow(40_000, 443)],
+        )];
+        let expected_classid = application_download_classifiers(&entries).unwrap()[0]
+            .classid
+            .clone();
+
+        tc.apply_application_download(
+            &ApplicationDownloadPlan {
+                entries,
+                skipped: Vec::new(),
+            },
+            Some(3_125_000),
+        )
+        .unwrap();
+        let tc_log = fs::read_to_string(tc_args).unwrap();
+
+        assert!(tc_log.contains(&format!(
+            "class add dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_QDISC_HANDLE} classid {APP_DOWNLOAD_PARENT_CLASS} htb rate 25000000bit ceil 25000000bit"
+        )));
+        assert!(tc_log.contains(&format!(
+            "class add dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_PARENT_CLASS} classid {APP_DOWNLOAD_DEFAULT_CLASS} htb rate 25000000bit ceil 25000000bit"
+        )));
+        assert!(tc_log.contains(&format!(
+            "class add dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_PARENT_CLASS} classid {expected_classid} htb rate 22000000bit ceil 22000000bit"
         )));
 
         fs::remove_dir_all(temp_dir).unwrap();
@@ -1614,10 +1690,13 @@ mod tests {
             .classid
             .clone();
 
-        tc.refresh_application_download(&ApplicationDownloadPlan {
-            entries,
-            skipped: Vec::new(),
-        })
+        tc.refresh_application_download(
+            &ApplicationDownloadPlan {
+                entries,
+                skipped: Vec::new(),
+            },
+            None,
+        )
         .unwrap();
         let tc_log = fs::read_to_string(tc_args).unwrap();
         let ip_log = fs::read_to_string(ip_args).unwrap();
@@ -1628,10 +1707,13 @@ mod tests {
             "qdisc add dev {DOWNLOAD_IFB} root handle {APP_DOWNLOAD_QDISC_HANDLE}"
         )));
         assert!(tc_log.contains(&format!(
-            "class replace dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_QDISC_HANDLE} classid {APP_DOWNLOAD_DEFAULT_CLASS}"
+            "class replace dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_QDISC_HANDLE} classid {APP_DOWNLOAD_PARENT_CLASS}"
         )));
         assert!(tc_log.contains(&format!(
-            "class replace dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_QDISC_HANDLE} classid {expected_classid} htb rate 16384bit ceil 16384bit"
+            "class replace dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_PARENT_CLASS} classid {APP_DOWNLOAD_DEFAULT_CLASS}"
+        )));
+        assert!(tc_log.contains(&format!(
+            "class replace dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_PARENT_CLASS} classid {expected_classid} htb rate 16384bit ceil 16384bit"
         )));
         assert!(tc_log.contains(&format!(
             "filter del dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_QDISC_HANDLE} pref {APP_DOWNLOAD_FILTER_PREF}"

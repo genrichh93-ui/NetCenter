@@ -70,18 +70,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             &collected.download_flows,
             &state_guard.rules,
         );
-        let global_download_active = state_guard.rules.iter().any(|rule| {
-            rule.enabled
-                && matches!(rule.target, RuleTarget::Global)
-                && rule.direction == Direction::Download
-        });
-        if global_download_active && !application_download_plan.entries.is_empty() {
-            eprintln!(
-                "netcenterd: skipped application download restore because a global download limit is active"
-            );
-            initial_application_download_signature = Some(Vec::new());
-        } else if !application_download_plan.entries.is_empty() {
-            match traffic_control.apply_application_download(&application_download_plan) {
+        let global_download_limit = state_guard
+            .rules
+            .iter()
+            .find(|rule| {
+                rule.enabled
+                    && matches!(rule.target, RuleTarget::Global)
+                    && rule.direction == Direction::Download
+            })
+            .and_then(|rule| match rule.limit {
+                netcenter_core::LimitMode::Rate {
+                    bytes_per_second, ..
+                } => Some(bytes_per_second),
+                netcenter_core::LimitMode::Unlimited => None,
+            });
+        if !application_download_plan.entries.is_empty() {
+            match traffic_control
+                .apply_application_download(&application_download_plan, global_download_limit)
+            {
                 Ok(result) => {
                     initial_application_download_signature = Some(application_download_signature(
                         &application_download_plan.entries,
@@ -95,7 +101,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     eprintln!("netcenterd: could not restore application download limits: {error}");
                 }
             }
-        } else if !global_download_active {
+        } else if global_download_limit.is_none() {
             match traffic_control.clear_application_download() {
                 Ok(_) => initial_application_download_signature = Some(Vec::new()),
                 Err(error) => {

@@ -92,6 +92,20 @@ fn has_active_global_rule(rules: &[netcenter_core::Rule], direction: Direction) 
     })
 }
 
+fn active_global_limit(rules: &[netcenter_core::Rule], direction: Direction) -> Option<u64> {
+    rules
+        .iter()
+        .find(|rule| {
+            rule.enabled && matches!(rule.target, RuleTarget::Global) && rule.direction == direction
+        })
+        .and_then(|rule| match rule.limit {
+            netcenter_core::LimitMode::Rate {
+                bytes_per_second, ..
+            } => Some(bytes_per_second),
+            netcenter_core::LimitMode::Unlimited => None,
+        })
+}
+
 fn has_enabled_application_download_rule(rules: &[netcenter_core::Rule]) -> bool {
     rules.iter().any(|rule| {
         rule.enabled
@@ -119,11 +133,10 @@ pub(crate) fn spawn_application_download_reconciler(
                 state.rules.clone()
             };
 
-            if !has_enabled_application_download_rule(&rules)
-                || has_active_global_rule(&rules, Direction::Download)
-            {
+            if !has_enabled_application_download_rule(&rules) {
                 continue;
             }
+            let global_download_limit = active_global_limit(&rules, Direction::Download);
 
             let collected = match collect_application_state(&rules, &enforcer) {
                 Ok(collected) => collected,
@@ -148,10 +161,13 @@ pub(crate) fn spawn_application_download_reconciler(
             }
 
             let refresh_result = if plan.entries.is_empty() {
-                traffic_control.clear_application_download().map(|_| ())
+                match global_download_limit {
+                    Some(limit) => traffic_control.apply_global_download(limit).map(|_| ()),
+                    None => traffic_control.clear_application_download().map(|_| ()),
+                }
             } else {
                 traffic_control
-                    .refresh_application_download(&plan)
+                    .refresh_application_download(&plan, global_download_limit)
                     .map(|_| ())
             };
             match refresh_result {
@@ -235,21 +251,27 @@ impl NetCenterManager {
         let mut cached_signature = self.application_download_signature.lock().map_err(|_| {
             zbus::fdo::Error::Failed("application download signature lock poisoned".to_string())
         })?;
-        if has_active_global_rule(rules, Direction::Download) {
-            *cached_signature = Some(Vec::new());
-            return Ok(());
-        }
+        let global_download_limit = active_global_limit(rules, Direction::Download);
         if cached_signature.as_ref() == Some(&signature) {
             return Ok(());
         }
 
         if plan.entries.is_empty() {
-            self.traffic_control
-                .clear_application_download()
-                .map_err(zbus::fdo::Error::Failed)?;
+            match global_download_limit {
+                Some(limit) => self
+                    .traffic_control
+                    .apply_global_download(limit)
+                    .map(|_| ())
+                    .map_err(zbus::fdo::Error::Failed)?,
+                None => self
+                    .traffic_control
+                    .clear_application_download()
+                    .map(|_| ())
+                    .map_err(zbus::fdo::Error::Failed)?,
+            }
         } else {
             self.traffic_control
-                .refresh_application_download(&plan)
+                .refresh_application_download(&plan, global_download_limit)
                 .map_err(zbus::fdo::Error::Failed)?;
         }
         *cached_signature = Some(signature);
@@ -309,7 +331,7 @@ impl NetCenterManager {
         authorize_rule_change(&header)?;
         let rule: netcenter_core::Rule = serde_json::from_str(&rule_json)
             .map_err(|e| zbus::fdo::Error::InvalidArgs(format!("invalid rule format: {e}")))?;
-        let active_global_limit =
+        let active_global_rule_limit =
             validate_supported_rule(&rule).map_err(zbus::fdo::Error::InvalidArgs)?;
         let direction = rule.direction;
         let target = rule.target.clone();
@@ -320,7 +342,7 @@ impl NetCenterManager {
         state.rules.push(rule);
         state.save().map_err(zbus::fdo::Error::Failed)?;
 
-        let Some(bytes_per_second) = active_global_limit else {
+        let Some(bytes_per_second) = active_global_rule_limit else {
             let rules = state.rules.clone();
             let collected = match collect_application_state(&rules, &self.application_enforcer) {
                 Ok(collected) => collected,
@@ -351,17 +373,7 @@ impl NetCenterManager {
                         .to_string(),
                 ));
             }
-            if !download_plan.entries.is_empty()
-                && has_active_global_rule(&rules, Direction::Download)
-            {
-                state.rules = previous_rules;
-                state.save().map_err(zbus::fdo::Error::Failed)?;
-                return Err(zbus::fdo::Error::Failed(
-                    "application download limits cannot be enabled while a global download limit is active"
-                        .to_string(),
-                ));
-            }
-            let global_download_active = has_active_global_rule(&rules, Direction::Download);
+            let global_download_limit = active_global_limit(&rules, Direction::Download);
 
             if !upload_plan.entries.is_empty() {
                 match self.traffic_control.apply_application_upload(&upload_plan) {
@@ -398,7 +410,7 @@ impl NetCenterManager {
             if !download_plan.entries.is_empty() {
                 match self
                     .traffic_control
-                    .apply_application_download(&download_plan)
+                    .apply_application_download(&download_plan, global_download_limit)
                 {
                     Ok(result) => {
                         self.remember_application_download_signature(&download_plan.entries)?;
@@ -417,8 +429,8 @@ impl NetCenterManager {
                         return Err(zbus::fdo::Error::Failed(error));
                     }
                 }
-            } else if !global_download_active {
-                if let Err(error) = self.traffic_control.clear_application_download() {
+            } else if let Some(global_limit) = global_download_limit {
+                if let Err(error) = self.traffic_control.apply_global_download(global_limit) {
                     state.rules = previous_rules;
                     state.save().map_err(|rollback_error| {
                         zbus::fdo::Error::Failed(format!(
@@ -429,6 +441,15 @@ impl NetCenterManager {
                 }
                 self.remember_application_download_signature(&[])?;
             } else {
+                if let Err(error) = self.traffic_control.clear_application_download() {
+                    state.rules = previous_rules;
+                    state.save().map_err(|rollback_error| {
+                        zbus::fdo::Error::Failed(format!(
+                            "{error}; additionally failed to roll back persisted rules: {rollback_error}"
+                        ))
+                    })?;
+                    return Err(zbus::fdo::Error::Failed(error));
+                }
                 self.remember_application_download_signature(&[])?;
             }
 
@@ -469,12 +490,28 @@ impl NetCenterManager {
                 ));
             }
             if direction == Direction::Download && !download_plan.entries.is_empty() {
-                state.rules = previous_rules;
-                state.save().map_err(zbus::fdo::Error::Failed)?;
-                return Err(zbus::fdo::Error::Failed(
-                    "global download limits cannot be enabled while application download limits are active"
-                        .to_string(),
-                ));
+                match self
+                    .traffic_control
+                    .apply_application_download(&download_plan, Some(bytes_per_second))
+                {
+                    Ok(result) => {
+                        self.remember_application_download_signature(&download_plan.entries)?;
+                        println!(
+                            "netcenterd: applied global {direction} limit on {}",
+                            result.interface
+                        );
+                        return Ok(true);
+                    }
+                    Err(error) => {
+                        state.rules = previous_rules;
+                        state.save().map_err(|rollback_error| {
+                            zbus::fdo::Error::Failed(format!(
+                                "{error}; additionally failed to roll back persisted rules: {rollback_error}"
+                            ))
+                        })?;
+                        return Err(zbus::fdo::Error::Failed(error));
+                    }
+                }
             }
         }
 
@@ -537,7 +574,7 @@ impl NetCenterManager {
                 &collected.download_flows,
                 &rules,
             );
-            let global_download_active = has_active_global_rule(&rules, Direction::Download);
+            let global_download_limit = active_global_limit(&rules, Direction::Download);
             let upload_update_result = if upload_plan.entries.is_empty() {
                 self.traffic_control.clear_application_upload().map(|_| ())
             } else {
@@ -556,15 +593,20 @@ impl NetCenterManager {
             }
             self.remember_application_upload_signature(&upload_plan.entries)?;
 
-            let download_update_result = if global_download_active {
-                Ok(())
-            } else if download_plan.entries.is_empty() {
-                self.traffic_control
-                    .clear_application_download()
-                    .map(|_| ())
+            let download_update_result = if download_plan.entries.is_empty() {
+                match global_download_limit {
+                    Some(limit) => self
+                        .traffic_control
+                        .apply_global_download(limit)
+                        .map(|_| ()),
+                    None => self
+                        .traffic_control
+                        .clear_application_download()
+                        .map(|_| ()),
+                }
             } else {
                 self.traffic_control
-                    .apply_application_download(&download_plan)
+                    .apply_application_download(&download_plan, global_download_limit)
                     .map(|_| ())
             };
             if let Err(error) = download_update_result {
@@ -589,6 +631,46 @@ impl NetCenterManager {
                 "unsupported global rule id '{}'",
                 removed_rule.id
             )));
+        }
+
+        if removed_rule.direction == Direction::Download {
+            let rules = state.rules.clone();
+            let collected = match collect_application_state(&rules, &self.application_enforcer) {
+                Ok(collected) => collected,
+                Err(error) => {
+                    state.rules.push(removed_rule);
+                    state.save().map_err(|rollback_error| {
+                        zbus::fdo::Error::Failed(format!(
+                            "{error}; additionally failed to roll back persisted rules: {rollback_error}"
+                        ))
+                    })?;
+                    return Err(zbus::fdo::Error::Failed(error));
+                }
+            };
+            let download_plan = self.application_enforcer.download_plan(
+                &collected.applications,
+                &collected.download_flows,
+                &rules,
+            );
+            if !download_plan.entries.is_empty() {
+                if let Err(error) = self
+                    .traffic_control
+                    .apply_application_download(&download_plan, None)
+                {
+                    state.rules.push(removed_rule);
+                    state.save().map_err(|rollback_error| {
+                        zbus::fdo::Error::Failed(format!(
+                            "{error}; additionally failed to roll back persisted rules: {rollback_error}"
+                        ))
+                    })?;
+                    return Err(zbus::fdo::Error::Failed(error));
+                }
+                self.remember_application_download_signature(&download_plan.entries)?;
+                println!(
+                    "netcenterd: removed global Download limit; application download limits remain active"
+                );
+                return Ok(true);
+            }
         }
 
         let clear_result = match removed_rule.direction {
