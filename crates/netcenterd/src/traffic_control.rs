@@ -6,6 +6,7 @@ use crate::state::{DaemonState, validate_global_rule};
 use netcenter_core::{DiagnosticState, Direction, RuleTarget, ServiceDiagnostics};
 use std::collections::HashSet;
 use std::fs;
+use std::net::IpAddr;
 use std::process::Command;
 
 pub const DOWNLOAD_IFB: &str = "ifb-netcenter";
@@ -752,6 +753,15 @@ impl TrafficControl {
             TransportProtocol::Tcp => "tcp",
             TransportProtocol::Udp => "udp",
         };
+        let eth_protocol = match (&flow.local_addr, &flow.remote_addr) {
+            (IpAddr::V4(_), IpAddr::V4(_)) => "ip",
+            (IpAddr::V6(_), IpAddr::V6(_)) => "ipv6",
+            _ => {
+                return Err(
+                    "application download flow has mixed local/remote IP families".to_string(),
+                );
+            }
+        };
         self.run_tc(&[
             "filter",
             "add",
@@ -760,7 +770,7 @@ impl TrafficControl {
             "parent",
             APP_DOWNLOAD_QDISC_HANDLE,
             "protocol",
-            "ip",
+            eth_protocol,
             "pref",
             APP_DOWNLOAD_FILTER_PREF,
             "flower",
@@ -1398,7 +1408,7 @@ mod tests {
             "org.example.App",
             "Example",
             2048,
-            vec![socket_flow(40_000, 443)],
+            vec![socket_flow(40_000, 443), ipv6_socket_flow(40_001, 443)],
         )];
         let expected_classid = application_download_classifiers(&entries).unwrap()[0]
             .classid
@@ -1428,6 +1438,9 @@ mod tests {
         )));
         assert!(tc_log.contains(&format!(
             "filter add dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_QDISC_HANDLE} protocol ip pref {APP_DOWNLOAD_FILTER_PREF} flower ip_proto tcp dst_ip 192.168.1.2 dst_port 40000 src_ip 203.0.113.1 src_port 443 classid {expected_classid}"
+        )));
+        assert!(tc_log.contains(&format!(
+            "filter add dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_QDISC_HANDLE} protocol ipv6 pref {APP_DOWNLOAD_FILTER_PREF} flower ip_proto tcp dst_ip 2001:db8::2 dst_port 40001 src_ip 2001:db8::1 src_port 443 classid {expected_classid}"
         )));
 
         fs::remove_dir_all(temp_dir).unwrap();
@@ -1564,6 +1577,16 @@ mod tests {
             local_addr: "192.168.1.2".parse().unwrap(),
             local_port,
             remote_addr: "203.0.113.1".parse().unwrap(),
+            remote_port,
+        }
+    }
+
+    fn ipv6_socket_flow(local_port: u16, remote_port: u16) -> ApplicationSocketFlow {
+        ApplicationSocketFlow {
+            protocol: TransportProtocol::Tcp,
+            local_addr: "2001:db8::2".parse().unwrap(),
+            local_port,
+            remote_addr: "2001:db8::1".parse().unwrap(),
             remote_port,
         }
     }

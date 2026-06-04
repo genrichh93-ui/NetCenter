@@ -4,7 +4,7 @@ use crate::application_enforcement::{
 use netcenter_core::{AppIdentity, ApplicationSnapshot, ProcessSnapshot, Rule};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU32;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -546,7 +546,9 @@ fn network_socket_inodes(proc_root: &Path) -> HashSet<u64> {
 fn socket_flows(proc_root: &Path) -> HashMap<u64, ApplicationSocketFlow> {
     [
         ("tcp", TransportProtocol::Tcp),
+        ("tcp6", TransportProtocol::Tcp),
         ("udp", TransportProtocol::Udp),
+        ("udp6", TransportProtocol::Udp),
     ]
     .into_iter()
     .filter_map(|(name, protocol)| {
@@ -554,7 +556,7 @@ fn socket_flows(proc_root: &Path) -> HashMap<u64, ApplicationSocketFlow> {
             .ok()
             .map(|content| (content, protocol))
     })
-    .flat_map(|(content, protocol)| parse_proc_net_ipv4_socket_flows(&content, protocol))
+    .flat_map(|(content, protocol)| parse_proc_net_socket_flows(&content, protocol))
     .map(|flow| (flow.inode, flow.flow))
     .collect()
 }
@@ -564,18 +566,18 @@ struct SocketFlowWithInode {
     flow: ApplicationSocketFlow,
 }
 
-fn parse_proc_net_ipv4_socket_flows(
+fn parse_proc_net_socket_flows(
     content: &str,
     protocol: TransportProtocol,
 ) -> Vec<SocketFlowWithInode> {
     content
         .lines()
         .skip(1)
-        .filter_map(|line| parse_proc_net_ipv4_socket_flow(line, protocol))
+        .filter_map(|line| parse_proc_net_socket_flow(line, protocol))
         .collect()
 }
 
-fn parse_proc_net_ipv4_socket_flow(
+fn parse_proc_net_socket_flow(
     line: &str,
     protocol: TransportProtocol,
 ) -> Option<SocketFlowWithInode> {
@@ -589,8 +591,8 @@ fn parse_proc_net_ipv4_socket_flow(
         return None;
     }
 
-    let (local_addr, local_port) = parse_proc_net_ipv4_endpoint(local)?;
-    let (remote_addr, remote_port) = parse_proc_net_ipv4_endpoint(remote)?;
+    let (local_addr, local_port) = parse_proc_net_endpoint(local)?;
+    let (remote_addr, remote_port) = parse_proc_net_endpoint(remote)?;
     if local_addr.is_unspecified() || remote_addr.is_unspecified() || remote_port == 0 {
         return None;
     }
@@ -599,22 +601,38 @@ fn parse_proc_net_ipv4_socket_flow(
         inode,
         flow: ApplicationSocketFlow {
             protocol,
-            local_addr: IpAddr::V4(local_addr),
+            local_addr,
             local_port,
-            remote_addr: IpAddr::V4(remote_addr),
+            remote_addr,
             remote_port,
         },
     })
 }
 
-fn parse_proc_net_ipv4_endpoint(value: &str) -> Option<(Ipv4Addr, u16)> {
+fn parse_proc_net_endpoint(value: &str) -> Option<(IpAddr, u16)> {
     let (addr_hex, port_hex) = value.split_once(':')?;
-    if addr_hex.len() != 8 {
+    let port = u16::from_str_radix(port_hex, 16).ok()?;
+    match addr_hex.len() {
+        8 => {
+            let raw_addr = u32::from_str_radix(addr_hex, 16).ok()?;
+            Some((IpAddr::V4(Ipv4Addr::from(raw_addr.to_le_bytes())), port))
+        }
+        32 => Some((IpAddr::V6(parse_proc_net_ipv6_addr(addr_hex)?), port)),
+        _ => None,
+    }
+}
+
+fn parse_proc_net_ipv6_addr(value: &str) -> Option<Ipv6Addr> {
+    if value.len() != 32 {
         return None;
     }
-    let raw_addr = u32::from_str_radix(addr_hex, 16).ok()?;
-    let port = u16::from_str_radix(port_hex, 16).ok()?;
-    Some((Ipv4Addr::from(raw_addr.to_le_bytes()), port))
+    let mut bytes = [0u8; 16];
+    for (index, chunk) in value.as_bytes().chunks_exact(8).enumerate() {
+        let chunk = std::str::from_utf8(chunk).ok()?;
+        let word = u32::from_str_radix(chunk, 16).ok()?;
+        bytes[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    Some(Ipv6Addr::from(bytes))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -761,7 +779,7 @@ mod tests {
   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
    0: 0201A8C0:9C40 710071CB:01BB 01 00000000:00000000 00:00000000 00000000 1000 0 98765 1 0000000000000000 20 4 30 10 -1\n";
 
-        let flows = parse_proc_net_ipv4_socket_flows(content, TransportProtocol::Tcp);
+        let flows = parse_proc_net_socket_flows(content, TransportProtocol::Tcp);
 
         assert_eq!(flows.len(), 1);
         assert_eq!(flows[0].inode, 98765);
@@ -778,12 +796,33 @@ mod tests {
     }
 
     #[test]
+    fn parses_ipv6_tcp_socket_flow() {
+        let content = "\
+  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: 00000000000000000000000001000000:9C40 0000000000000000FFFF0000010071CB:01BB 01 00000000:00000000 00:00000000 00000000 1000 0 98765 1 0000000000000000 20 4 30 10 -1\n";
+
+        let flows = parse_proc_net_socket_flows(content, TransportProtocol::Tcp);
+
+        assert_eq!(flows.len(), 1);
+        assert_eq!(
+            flows[0].flow,
+            ApplicationSocketFlow {
+                protocol: TransportProtocol::Tcp,
+                local_addr: "::1".parse().unwrap(),
+                local_port: 40000,
+                remote_addr: "::ffff:203.113.0.1".parse().unwrap(),
+                remote_port: 443,
+            }
+        );
+    }
+
+    #[test]
     fn ignores_listening_tcp_socket_flow() {
         let content = "\
   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
    0: 0201A8C0:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 98765 1 0000000000000000 20 4 30 10 -1\n";
 
-        assert!(parse_proc_net_ipv4_socket_flows(content, TransportProtocol::Tcp).is_empty());
+        assert!(parse_proc_net_socket_flows(content, TransportProtocol::Tcp).is_empty());
     }
 
     #[test]
@@ -792,7 +831,7 @@ mod tests {
   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n\
    0: 0201A8C0:C350 0100A8C0:01BB 07 00000000:00000000 00:00000000 00000000 1000 0 12345 2 0000000000000000 0\n";
 
-        let flows = parse_proc_net_ipv4_socket_flows(content, TransportProtocol::Udp);
+        let flows = parse_proc_net_socket_flows(content, TransportProtocol::Udp);
 
         assert_eq!(flows.len(), 1);
         assert_eq!(

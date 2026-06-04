@@ -147,7 +147,8 @@ impl ApplicationEnforcer for CgroupApplicationEnforcer {
             };
         }
 
-        let support = application_enforcement_support(identity);
+        let upload_support = upload_enforcement_support(identity);
+        let download_support = download_enforcement_support(identity);
         let has_enabled_upload_rule =
             has_enabled_application_rule(identity, Direction::Upload, rules);
         let has_enabled_download_rule =
@@ -160,12 +161,15 @@ impl ApplicationEnforcer for CgroupApplicationEnforcer {
             };
         }
 
-        let upload_candidate =
-            has_enabled_upload_rule && matches!(support, ApplicationEnforcementSupport::Candidate);
+        let upload_candidate = has_enabled_upload_rule
+            && matches!(upload_support, ApplicationEnforcementSupport::Candidate);
         let download_candidate = has_enabled_download_rule
-            && matches!(support, ApplicationEnforcementSupport::Candidate);
-        let unsupported = (has_enabled_upload_rule || has_enabled_download_rule)
-            && matches!(support, ApplicationEnforcementSupport::Unsupported);
+            && matches!(download_support, ApplicationEnforcementSupport::Candidate);
+        let upload_unsupported = has_enabled_upload_rule
+            && matches!(upload_support, ApplicationEnforcementSupport::Unsupported);
+        let download_unsupported = has_enabled_download_rule
+            && matches!(download_support, ApplicationEnforcementSupport::Unsupported);
+        let unsupported = upload_unsupported || download_unsupported;
 
         let state = match (upload_candidate || download_candidate, unsupported) {
             (true, true) => RuleState::Degraded,
@@ -179,9 +183,10 @@ impl ApplicationEnforcer for CgroupApplicationEnforcer {
             state,
             error_message: application_rule_error(
                 state,
-                support,
                 has_enabled_upload_rule,
                 has_enabled_download_rule,
+                upload_unsupported,
+                download_unsupported,
             ),
         }
     }
@@ -372,7 +377,7 @@ fn application_upload_plan(
         };
 
         if matches!(
-            application_enforcement_support(identity),
+            upload_enforcement_support(identity),
             ApplicationEnforcementSupport::Unsupported
         ) {
             skipped.push(skip(ApplicationUploadPlanSkipReason::UnsupportedIdentity));
@@ -480,7 +485,7 @@ fn application_download_plan(
         };
 
         if matches!(
-            application_enforcement_support(identity),
+            download_enforcement_support(identity),
             ApplicationEnforcementSupport::Unsupported
         ) {
             skipped.push(skip(ApplicationDownloadPlanSkipReason::UnsupportedIdentity));
@@ -523,9 +528,10 @@ fn application_download_plan(
 
 fn application_rule_error(
     state: RuleState,
-    support: ApplicationEnforcementSupport,
     has_upload_rule: bool,
     has_download_rule: bool,
+    upload_unsupported: bool,
+    download_unsupported: bool,
 ) -> Option<String> {
     match state {
         RuleState::Pending if has_upload_rule && has_download_rule => {
@@ -537,8 +543,14 @@ fn application_rule_error(
         RuleState::Pending => {
             Some("Application upload rule saved; cgroup enforcement is not active yet.".to_string())
         }
-        RuleState::Unsupported if matches!(support, ApplicationEnforcementSupport::Unsupported) => {
+        RuleState::Unsupported if upload_unsupported && download_unsupported => {
             Some("Application identity is not stable enough for kernel enforcement.".to_string())
+        }
+        RuleState::Unsupported if upload_unsupported => {
+            Some("Application identity is not stable enough for upload enforcement.".to_string())
+        }
+        RuleState::Unsupported if download_unsupported => {
+            Some("Application identity is not stable enough for download enforcement.".to_string())
         }
         RuleState::Degraded => {
             Some("Application rule is partially enforceable for this identity.".to_string())
@@ -547,7 +559,7 @@ fn application_rule_error(
     }
 }
 
-fn application_enforcement_support(identity: &AppIdentity) -> ApplicationEnforcementSupport {
+fn upload_enforcement_support(identity: &AppIdentity) -> ApplicationEnforcementSupport {
     match identity {
         AppIdentity::DesktopId(_) | AppIdentity::SystemdScope(_) | AppIdentity::CgroupPath(_) => {
             ApplicationEnforcementSupport::Candidate
@@ -556,6 +568,10 @@ fn application_enforcement_support(identity: &AppIdentity) -> ApplicationEnforce
             ApplicationEnforcementSupport::Unsupported
         }
     }
+}
+
+fn download_enforcement_support(_identity: &AppIdentity) -> ApplicationEnforcementSupport {
+    ApplicationEnforcementSupport::Candidate
 }
 
 fn has_enabled_application_rule(
@@ -719,7 +735,7 @@ mod tests {
     }
 
     #[test]
-    fn evaluates_process_name_rules_as_unsupported() {
+    fn evaluates_process_name_upload_rules_as_unsupported() {
         let identity = AppIdentity::ProcessName("example".to_string());
         let rules = vec![Rule {
             id: "application-upload-proc:example".to_string(),
@@ -738,7 +754,33 @@ mod tests {
         assert_eq!(evaluation.state, RuleState::Unsupported);
         assert_eq!(
             evaluation.error_message,
-            Some("Application identity is not stable enough for kernel enforcement.".to_string())
+            Some("Application identity is not stable enough for upload enforcement.".to_string())
+        );
+    }
+
+    #[test]
+    fn evaluates_process_name_download_rules_as_pending() {
+        let identity = AppIdentity::ProcessName("steam".to_string());
+        let rules = vec![Rule {
+            id: "application-download-proc:steam".to_string(),
+            target: RuleTarget::Application(identity.clone()),
+            direction: Direction::Download,
+            limit: LimitMode::Rate {
+                bytes_per_second: 1024,
+                burst_bytes: None,
+            },
+            priority: 100,
+            enabled: true,
+        }];
+
+        let evaluation = CgroupApplicationEnforcer.evaluate(&identity, &rules);
+
+        assert_eq!(evaluation.state, RuleState::Pending);
+        assert_eq!(
+            evaluation.error_message,
+            Some(
+                "Application download rule saved; socket-flow enforcement is pending.".to_string()
+            )
         );
     }
 
@@ -764,19 +806,19 @@ mod tests {
     }
 
     #[test]
-    fn classifies_enforcement_candidates() {
+    fn classifies_upload_enforcement_candidates() {
         assert_eq!(
-            application_enforcement_support(&AppIdentity::DesktopId("org.example.App".to_string())),
+            upload_enforcement_support(&AppIdentity::DesktopId("org.example.App".to_string())),
             ApplicationEnforcementSupport::Candidate
         );
         assert_eq!(
-            application_enforcement_support(&AppIdentity::SystemdScope(
+            upload_enforcement_support(&AppIdentity::SystemdScope(
                 "app-org.example.App.scope".to_string()
             )),
             ApplicationEnforcementSupport::Candidate
         );
         assert_eq!(
-            application_enforcement_support(&AppIdentity::CgroupPath(
+            upload_enforcement_support(&AppIdentity::CgroupPath(
                 "/user.slice/user-1000.slice/app.slice/app-example.scope".to_string()
             )),
             ApplicationEnforcementSupport::Candidate
@@ -784,14 +826,26 @@ mod tests {
     }
 
     #[test]
-    fn classifies_fallback_identities_as_unsupported() {
+    fn classifies_upload_fallback_identities_as_unsupported() {
         assert_eq!(
-            application_enforcement_support(&AppIdentity::ExePath("/usr/bin/example".to_string())),
+            upload_enforcement_support(&AppIdentity::ExePath("/usr/bin/example".to_string())),
             ApplicationEnforcementSupport::Unsupported
         );
         assert_eq!(
-            application_enforcement_support(&AppIdentity::ProcessName("example".to_string())),
+            upload_enforcement_support(&AppIdentity::ProcessName("example".to_string())),
             ApplicationEnforcementSupport::Unsupported
+        );
+    }
+
+    #[test]
+    fn classifies_download_fallback_identities_as_candidates() {
+        assert_eq!(
+            download_enforcement_support(&AppIdentity::ExePath("/usr/bin/example".to_string())),
+            ApplicationEnforcementSupport::Candidate
+        );
+        assert_eq!(
+            download_enforcement_support(&AppIdentity::ProcessName("steam".to_string())),
+            ApplicationEnforcementSupport::Candidate
         );
     }
 
@@ -974,6 +1028,33 @@ mod tests {
             plan.entries,
             vec![ApplicationDownloadPlanEntry {
                 rule_id: "application-download-desktop://org.example.App".to_string(),
+                identity,
+                display_name: "Example".to_string(),
+                bytes_per_second: 2048,
+                flows: vec![socket_flow(40_000, 443)],
+            }]
+        );
+    }
+
+    #[test]
+    fn plans_process_name_application_download_rule_from_socket_flows() {
+        let identity = AppIdentity::ProcessName("steam".to_string());
+        let applications = vec![application_snapshot(identity.clone())];
+        let flows = vec![application_flow(identity.clone(), 40_000, 443)];
+        let rules = vec![application_rule(
+            "application-download-proc:steam",
+            identity.clone(),
+            Direction::Download,
+            2048,
+        )];
+
+        let plan = CgroupApplicationEnforcer.download_plan(&applications, &flows, &rules);
+
+        assert_eq!(plan.skipped, Vec::new());
+        assert_eq!(
+            plan.entries,
+            vec![ApplicationDownloadPlanEntry {
+                rule_id: "application-download-proc:steam".to_string(),
                 identity,
                 display_name: "Example".to_string(),
                 bytes_per_second: 2048,
