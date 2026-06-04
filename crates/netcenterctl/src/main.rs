@@ -429,6 +429,26 @@ fn print_application_download_summary(class_output: Option<&str>) {
     }
 
     println!("Application download summary");
+    if let Some(summary) = application_download_traffic_summary(&class_stats) {
+        println!(
+            "OK   shaped classes total: {} / {} pkt",
+            format_bytes(summary.shaped_bytes),
+            summary.shaped_packets
+        );
+        if summary.default_bytes > summary.shaped_bytes {
+            println!(
+                "WARN default class {APP_DOWNLOAD_DEFAULT_CLASS} carried {} / {} pkt; some download traffic is not classified",
+                format_bytes(summary.default_bytes),
+                summary.default_packets
+            );
+        } else if summary.default_bytes > 0 {
+            println!(
+                "INFO default class {APP_DOWNLOAD_DEFAULT_CLASS} carried {} / {} pkt",
+                format_bytes(summary.default_bytes),
+                summary.default_packets
+            );
+        }
+    }
     for class in shaped_classes {
         if class.overlimits > 0 {
             println!(
@@ -445,6 +465,41 @@ fn print_application_download_summary(class_output: Option<&str>) {
         }
         print_application_upload_class_summary(class);
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ApplicationDownloadTrafficSummary {
+    shaped_bytes: u64,
+    shaped_packets: u64,
+    default_bytes: u64,
+    default_packets: u64,
+}
+
+fn application_download_traffic_summary(
+    class_stats: &[netcenter_core::AppUploadClassStat],
+) -> Option<ApplicationDownloadTrafficSummary> {
+    if class_stats.is_empty() {
+        return None;
+    }
+
+    let mut summary = ApplicationDownloadTrafficSummary {
+        shaped_bytes: 0,
+        shaped_packets: 0,
+        default_bytes: 0,
+        default_packets: 0,
+    };
+
+    for class in class_stats {
+        if class.classid == APP_DOWNLOAD_DEFAULT_CLASS {
+            summary.default_bytes = summary.default_bytes.saturating_add(class.bytes);
+            summary.default_packets = summary.default_packets.saturating_add(class.packets);
+        } else {
+            summary.shaped_bytes = summary.shaped_bytes.saturating_add(class.bytes);
+            summary.shaped_packets = summary.shaped_packets.saturating_add(class.packets);
+        }
+    }
+
+    Some(summary)
 }
 
 fn print_application_upload_summary(
@@ -1059,6 +1114,40 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
+
+    #[test]
+    fn summarizes_application_download_default_and_shaped_traffic() {
+        let class_stats = vec![
+            class_stat(APP_DOWNLOAD_DEFAULT_CLASS, 79_272, 53),
+            class_stat("4e44:1368", 8_646, 6),
+            class_stat("4e44:44bc", 1_024, 2),
+        ];
+
+        assert_eq!(
+            application_download_traffic_summary(&class_stats),
+            Some(ApplicationDownloadTrafficSummary {
+                shaped_bytes: 9_670,
+                shaped_packets: 8,
+                default_bytes: 79_272,
+                default_packets: 53,
+            })
+        );
+    }
+
+    #[test]
+    fn skips_application_download_summary_without_classes() {
+        assert_eq!(application_download_traffic_summary(&[]), None);
+    }
+
+    fn class_stat(classid: &str, bytes: u64, packets: u64) -> netcenter_core::AppUploadClassStat {
+        netcenter_core::AppUploadClassStat {
+            classid: classid.to_string(),
+            rate: None,
+            packets,
+            bytes,
+            overlimits: 0,
+        }
+    }
 
     fn make_fake_tc(temp_dir: &Path, args_file: &Path, filter_show_stdout: &str) -> String {
         let script_path = temp_dir.join("fake-tc");
