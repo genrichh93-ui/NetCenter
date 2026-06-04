@@ -64,12 +64,14 @@ pub(crate) fn apply_application_limits(
     identity: AppIdentity,
     download_limit: Option<String>,
     upload_limit: Option<String>,
+    enabled: bool,
 ) {
     run_async(sender, move |runtime| {
         UiMessage::Mutation(runtime.block_on(set_application_limits(
             identity,
             download_limit,
             upload_limit,
+            enabled,
         )))
     });
 }
@@ -240,25 +242,31 @@ async fn set_application_limits(
     identity: AppIdentity,
     download_limit: Option<String>,
     upload_limit: Option<String>,
+    enabled: bool,
 ) -> Result<String, String> {
     if download_limit.is_none() && upload_limit.is_none() {
         return Err("Enter at least one limit value before applying the rule.".to_string());
     }
     match download_limit {
-        Some(limit) => set_application_limit(identity.clone(), Direction::Download, limit).await?,
+        Some(limit) => {
+            set_application_limit(identity.clone(), Direction::Download, limit, enabled).await?
+        }
         None => clear_application_limit(identity.clone(), Direction::Download).await?,
     };
     match upload_limit {
-        Some(limit) => set_application_limit(identity.clone(), Direction::Upload, limit).await?,
+        Some(limit) => {
+            set_application_limit(identity.clone(), Direction::Upload, limit, enabled).await?
+        }
         None => clear_application_limit(identity.clone(), Direction::Upload).await?,
     };
-    Ok("Saved application traffic rule. Enforcement is not implemented yet.".to_string())
+    Ok("Saved application traffic rule.".to_string())
 }
 
 async fn set_application_limit(
     identity: AppIdentity,
     direction: Direction,
     limit: String,
+    enabled: bool,
 ) -> Result<String, String> {
     let bytes_per_second = netcenter_core::parse_bandwidth(&limit)?;
     let rule = Rule {
@@ -270,7 +278,7 @@ async fn set_application_limit(
             burst_bytes: None,
         },
         priority: 100,
-        enabled: true,
+        enabled,
     };
     let proxy = manager_proxy().await?;
     proxy

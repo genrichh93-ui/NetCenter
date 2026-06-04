@@ -137,6 +137,7 @@ pub(crate) fn create_application_rows(
             let apply_download_dropdown = download_dropdown.clone();
             let apply_upload_entry = upload_entry.clone();
             let apply_upload_dropdown = upload_dropdown.clone();
+            let apply_rule_enabled = rule_enabled.clone();
             let apply_popover = rule_popover.clone();
             apply_button.connect_clicked(move |_| {
                 let Some(identity) = apply_identity.borrow().clone() else {
@@ -147,6 +148,10 @@ pub(crate) fn create_application_rows(
                     identity,
                     limit_from_controls(&apply_download_entry, &apply_download_dropdown),
                     limit_from_controls(&apply_upload_entry, &apply_upload_dropdown),
+                    rule_enabled_for_apply(
+                        apply_rule_enabled.is_sensitive(),
+                        apply_rule_enabled.is_active(),
+                    ),
                 );
                 apply_popover.popdown();
             });
@@ -370,6 +375,10 @@ fn application_has_enabled_rule(identity: &AppIdentity, rules: &[Rule]) -> bool 
         rule.enabled
             && matches!(&rule.target, RuleTarget::Application(rule_identity) if rule_identity == identity)
     })
+}
+
+fn rule_enabled_for_apply(toggle_sensitive: bool, toggle_active: bool) -> bool {
+    !toggle_sensitive || toggle_active
 }
 
 fn rule_heading(label: &str, icon_name: &str) -> gtk::Box {
@@ -714,6 +723,17 @@ mod tests {
         assert!(application_has_enabled_rule(&identity, &rules));
         assert!(!application_has_rule(&other_identity, &rules));
         assert!(!application_has_enabled_rule(&other_identity, &rules));
+    }
+
+    #[test]
+    fn applies_new_application_rules_enabled_by_default() {
+        assert!(rule_enabled_for_apply(false, false));
+    }
+
+    #[test]
+    fn applies_existing_application_rules_with_toggle_state() {
+        assert!(!rule_enabled_for_apply(true, false));
+        assert!(rule_enabled_for_apply(true, true));
     }
 
     #[test]
