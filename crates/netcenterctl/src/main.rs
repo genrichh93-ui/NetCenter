@@ -44,6 +44,9 @@ enum Commands {
     },
     /// Show relevant host networking diagnostics
     Doctor {
+        /// Include raw nft/tc/ip diagnostic output
+        #[arg(short, long)]
+        verbose: bool,
         #[command(subcommand)]
         action: Option<DoctorCommand>,
     },
@@ -161,7 +164,7 @@ async fn print_daemon_status() {
     }
 }
 
-async fn run_doctor() {
+async fn run_doctor(verbose: bool) {
     println!("NetCenter doctor");
     println!();
 
@@ -196,20 +199,24 @@ async fn run_doctor() {
                 &format!("root CAKE qdisc not present on {interface}"),
                 &netcenter_core::root_cake_qdisc_state(&output),
             );
-            print_output_block(&output);
+            if verbose {
+                print_output_block(&output);
+            }
         }
         Err(error) => println!("WARN could not inspect root qdisc: {error}"),
     }
     println!();
 
-    print_application_upload_shaping(&interface);
+    print_application_upload_shaping(&interface, verbose);
     println!();
 
     println!("Download shaping");
     match command_output("ip", &["link", "show", "dev", DOWNLOAD_IFB]) {
         Ok(output) => {
             println!("OK   {DOWNLOAD_IFB} exists");
-            print_output_block(&output);
+            if verbose {
+                print_output_block(&output);
+            }
         }
         Err(error) => println!("INFO {DOWNLOAD_IFB} not present: {error}"),
     }
@@ -237,7 +244,9 @@ async fn run_doctor() {
                     DOWNLOAD_IFB,
                 ),
             );
-            print_output_block(&output);
+            if verbose {
+                print_output_block(&output);
+            }
         }
         Err(error) => println!("WARN could not inspect ingress filters: {error}"),
     }
@@ -248,16 +257,18 @@ async fn run_doctor() {
                 &format!("root CAKE qdisc not present on {DOWNLOAD_IFB}"),
                 &netcenter_core::root_cake_qdisc_state(&output),
             );
-            print_output_block(&output);
+            if verbose {
+                print_output_block(&output);
+            }
         }
         Err(error) => println!("INFO could not inspect {DOWNLOAD_IFB} qdisc: {error}"),
     }
     println!();
 
-    print_application_download_shaping();
+    print_application_download_shaping(verbose);
 }
 
-fn print_application_upload_shaping(interface: &str) {
+fn print_application_upload_shaping(interface: &str, verbose: bool) {
     println!("Application upload shaping");
 
     let nft_output = command_output(
@@ -348,13 +359,15 @@ fn print_application_upload_shaping(interface: &str) {
         filter_output.as_deref().ok(),
     );
 
-    print_optional_output_block("nft app_upload", &nft_output);
-    print_optional_output_block("root qdisc", &qdisc_output);
-    print_optional_output_block("HTB classes", &class_output);
-    print_optional_output_block("fw filters", &filter_output);
+    if verbose {
+        print_optional_output_block("nft app_upload", &nft_output);
+        print_optional_output_block("root qdisc", &qdisc_output);
+        print_optional_output_block("HTB classes", &class_output);
+        print_optional_output_block("fw filters", &filter_output);
+    }
 }
 
-fn print_application_download_shaping() {
+fn print_application_download_shaping(verbose: bool) {
     println!("Application download shaping");
 
     let qdisc_output = command_output("tc", &["qdisc", "show", "dev", DOWNLOAD_IFB]);
@@ -409,9 +422,11 @@ fn print_application_download_shaping() {
     }
 
     print_application_download_summary(class_output.as_deref().ok());
-    print_optional_output_block("download root qdisc", &qdisc_output);
-    print_optional_output_block("download HTB classes", &class_output);
-    print_optional_output_block("download flower filters", &filter_output);
+    if verbose {
+        print_optional_output_block("download root qdisc", &qdisc_output);
+        print_optional_output_block("download HTB classes", &class_output);
+        print_optional_output_block("download flower filters", &filter_output);
+    }
 }
 
 fn print_application_download_summary(class_output: Option<&str>) {
@@ -1094,7 +1109,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        Commands::Doctor { action } => match action {
+        Commands::Doctor { verbose, action } => match action {
             Some(DoctorCommand::Capabilities) => {
                 run_capabilities();
             }
@@ -1102,7 +1117,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 run_cleanup_netcenter();
             }
             None => {
-                run_doctor().await;
+                run_doctor(verbose).await;
             }
         },
     }
