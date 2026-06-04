@@ -10,6 +10,12 @@ const GLOBAL_UPLOAD_RULE_ID: &str = "global-upload";
 const GLOBAL_DOWNLOAD_RULE_ID: &str = "global-download";
 const DOWNLOAD_IFB: &str = "ifb-netcenter";
 const DOWNLOAD_FILTER_PREF: &str = "49152";
+const APP_UPLOAD_FILTER_PREF: &str = "49160";
+const APP_UPLOAD_QDISC_HANDLE: &str = "4e43:";
+const APP_UPLOAD_CLASS_MAJOR: &str = "4e43";
+const APP_UPLOAD_NFT_TABLE: &str = "netcenter";
+const APP_UPLOAD_NFT_CHAIN: &str = "app_upload";
+const APP_UPLOAD_MARK_PREFIX: &str = "0x4e43";
 
 #[derive(Parser)]
 #[command(name = "netcenterctl")]
@@ -157,6 +163,7 @@ async fn run_doctor() {
     println!("Tools");
     print_probe("tc available", command_output("tc", &["-V"]));
     print_probe("ip available", command_output("ip", &["-V"]));
+    print_probe("nft available", command_output("nft", &["--version"]));
     println!();
 
     println!("Daemon");
@@ -188,6 +195,9 @@ async fn run_doctor() {
         }
         Err(error) => println!("WARN could not inspect root qdisc: {error}"),
     }
+    println!();
+
+    print_application_upload_shaping(&interface);
     println!();
 
     println!("Download shaping");
@@ -237,6 +247,99 @@ async fn run_doctor() {
         }
         Err(error) => println!("INFO could not inspect {DOWNLOAD_IFB} qdisc: {error}"),
     }
+}
+
+fn print_application_upload_shaping(interface: &str) {
+    println!("Application upload shaping");
+
+    match command_output(
+        "nft",
+        &[
+            "-a",
+            "list",
+            "chain",
+            "inet",
+            APP_UPLOAD_NFT_TABLE,
+            APP_UPLOAD_NFT_CHAIN,
+        ],
+    ) {
+        Ok(output) => {
+            print_diagnostic_state(
+                "nft cgroup mark rules present",
+                "nft app_upload rules not present",
+                &netcenter_core::app_upload_nft_rule_state(&output, APP_UPLOAD_MARK_PREFIX),
+            );
+            for fallback in netcenter_core::app_upload_broad_cgroup_fallbacks(&output) {
+                println!(
+                    "WARN broad cgroup fallback active: {fallback}; it may affect other user apps"
+                );
+            }
+            print_output_block(&output);
+        }
+        Err(error) if is_missing_probe_error(&error) => {
+            println!("INFO nft app_upload chain not present: {error}");
+        }
+        Err(error) => println!("WARN could not inspect nft app_upload chain: {error}"),
+    }
+
+    match command_output("tc", &["qdisc", "show", "dev", interface]) {
+        Ok(output) => {
+            print_diagnostic_state(
+                &format!("root HTB qdisc present on {interface}"),
+                &format!("root HTB qdisc not present on {interface}"),
+                &netcenter_core::app_upload_htb_qdisc_state(&output, APP_UPLOAD_QDISC_HANDLE),
+            );
+            print_output_block(&output);
+        }
+        Err(error) => println!("WARN could not inspect application upload qdisc: {error}"),
+    }
+
+    match command_output("tc", &["-s", "class", "show", "dev", interface]) {
+        Ok(output) => {
+            print_diagnostic_state(
+                "application upload HTB classes present",
+                "application upload HTB classes not present",
+                &netcenter_core::app_upload_class_state(&output, APP_UPLOAD_CLASS_MAJOR),
+            );
+            print_output_block(&output);
+        }
+        Err(error) => println!("WARN could not inspect application upload classes: {error}"),
+    }
+
+    match command_output(
+        "tc",
+        &[
+            "filter",
+            "show",
+            "dev",
+            interface,
+            "parent",
+            APP_UPLOAD_QDISC_HANDLE,
+        ],
+    ) {
+        Ok(output) => {
+            print_diagnostic_state(
+                "application upload fw filter present",
+                "application upload fw filter not present",
+                &netcenter_core::app_upload_fw_filter_state(
+                    &output,
+                    APP_UPLOAD_FILTER_PREF,
+                    APP_UPLOAD_MARK_PREFIX,
+                    APP_UPLOAD_CLASS_MAJOR,
+                ),
+            );
+            print_output_block(&output);
+        }
+        Err(error) => println!("WARN could not inspect application upload filters: {error}"),
+    }
+}
+
+fn is_missing_probe_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    !lower.starts_with("failed to run")
+        && (lower.contains("no such")
+            || lower.contains("does not exist")
+            || lower.contains("cannot find"))
 }
 
 async fn proxy() -> Result<NetCenterManagerProxy<'static>, Box<dyn std::error::Error>> {

@@ -234,6 +234,143 @@ pub fn netcenter_redirect_filter_state(
     }
 }
 
+/// Parses `tc qdisc show dev <iface>` output to determine whether the
+/// NetCenter application-upload HTB root qdisc is present.
+pub fn app_upload_htb_qdisc_state(output: &str, qdisc_handle: &str) -> DiagnosticState {
+    if output.lines().any(|line| {
+        line.contains("qdisc htb") && line.contains(qdisc_handle) && line.contains(" root")
+    }) {
+        return DiagnosticState::Ok;
+    }
+
+    if output
+        .lines()
+        .any(|line| line.contains(" root ") && !line.contains(" noqueue "))
+    {
+        DiagnosticState::Warning(
+            "unmanaged root qdisc present; application upload shaping is not active".to_string(),
+        )
+    } else {
+        DiagnosticState::Missing
+    }
+}
+
+/// Parses `tc filter show dev <iface> parent <app-qdisc>` output to determine
+/// whether the NetCenter application-upload fw filter is present.
+pub fn app_upload_fw_filter_state(
+    output: &str,
+    filter_pref: &str,
+    mark_prefix: &str,
+    class_major: &str,
+) -> DiagnosticState {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return DiagnosticState::Missing;
+    }
+
+    let matching_filter_count = trimmed
+        .lines()
+        .filter(|line| {
+            line.contains(filter_pref)
+                && line.contains("handle")
+                && line.contains(mark_prefix)
+                && line.contains("classid")
+                && line.contains(class_major)
+        })
+        .count();
+
+    if matching_filter_count == 0 {
+        return DiagnosticState::Warning(
+            "unmanaged application upload filters present".to_string(),
+        );
+    }
+
+    if matching_filter_count > 1 {
+        DiagnosticState::Warning(
+            "multiple NetCenter application upload filters present".to_string(),
+        )
+    } else {
+        DiagnosticState::Ok
+    }
+}
+
+/// Parses `tc class show dev <iface>` output to determine whether the
+/// NetCenter application-upload HTB classes are present.
+pub fn app_upload_class_state(output: &str, class_major: &str) -> DiagnosticState {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return DiagnosticState::Missing;
+    }
+
+    let default_class = format!("class htb {class_major}:1 ");
+    let shaped_class_prefix = format!("class htb {class_major}:");
+    let has_default_class = trimmed.lines().any(|line| line.contains(&default_class));
+    let has_shaped_class = trimmed
+        .lines()
+        .any(|line| line.contains(&shaped_class_prefix) && !line.contains(&default_class));
+
+    match (has_default_class, has_shaped_class) {
+        (true, true) => DiagnosticState::Ok,
+        (false, false) => DiagnosticState::Missing,
+        _ => DiagnosticState::Warning(
+            "partial NetCenter application upload classes present".to_string(),
+        ),
+    }
+}
+
+/// Parses `nft list chain inet netcenter app_upload` output to determine
+/// whether NetCenter cgroup marking rules are present.
+pub fn app_upload_nft_rule_state(output: &str, mark_prefix: &str) -> DiagnosticState {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return DiagnosticState::Missing;
+    }
+
+    let matching_rule_count = trimmed
+        .lines()
+        .filter(|line| {
+            line.contains("socket cgroupv2")
+                && line.contains("meta mark set")
+                && line.contains(mark_prefix)
+        })
+        .count();
+
+    if matching_rule_count == 0 {
+        return DiagnosticState::Warning("unmanaged nft app_upload chain present".to_string());
+    }
+
+    DiagnosticState::Ok
+}
+
+/// Returns nft cgroup paths that match the broad systemd app.slice fallback.
+pub fn app_upload_broad_cgroup_fallbacks(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .filter(|line| line.contains("socket cgroupv2"))
+        .filter_map(extract_first_quoted_string)
+        .filter(|path| path.ends_with("/app.slice") || path == "app.slice")
+        .collect()
+}
+
+fn extract_first_quoted_string(line: &str) -> Option<String> {
+    let start = line.find('"')?;
+    let mut escaped = false;
+    let mut value = String::new();
+    for character in line[start + 1..].chars() {
+        if escaped {
+            value.push(character);
+            escaped = false;
+            continue;
+        }
+        match character {
+            '\\' => escaped = true,
+            '"' => return Some(value),
+            _ => value.push(character),
+        }
+    }
+    None
+}
+
 /// Complete configuration for a limit rule.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Rule {
@@ -522,6 +659,111 @@ mod tests {
                 "ifb-netcenter"
             ),
             DiagnosticState::Warning("multiple NetCenter redirect filters present".to_string())
+        );
+    }
+
+    #[test]
+    fn classifies_application_upload_htb_qdisc() {
+        assert_eq!(
+            app_upload_htb_qdisc_state(
+                "qdisc htb 4e43: root refcnt 2 r2q 10 default 0x1 direct_packets_stat 0",
+                "4e43:"
+            ),
+            DiagnosticState::Ok
+        );
+        assert_eq!(
+            app_upload_htb_qdisc_state("qdisc noqueue 0: root refcnt 2", "4e43:"),
+            DiagnosticState::Missing
+        );
+        assert_eq!(
+            app_upload_htb_qdisc_state("qdisc fq_codel 0: root refcnt 2", "4e43:"),
+            DiagnosticState::Warning(
+                "unmanaged root qdisc present; application upload shaping is not active"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn classifies_application_upload_fw_filter() {
+        assert_eq!(
+            app_upload_fw_filter_state("", "49160", "0x4e43", "4e43"),
+            DiagnosticState::Missing
+        );
+        assert_eq!(
+            app_upload_fw_filter_state(
+                "filter protocol all pref 49160 fw chain 0\n\
+                 filter protocol all pref 49160 fw chain 0 handle 0x4e430001 classid 4e43:100",
+                "49160",
+                "0x4e43",
+                "4e43"
+            ),
+            DiagnosticState::Ok
+        );
+        assert_eq!(
+            app_upload_fw_filter_state(
+                "filter protocol all pref 1 bpf chain 0",
+                "49160",
+                "0x4e43",
+                "4e43"
+            ),
+            DiagnosticState::Warning("unmanaged application upload filters present".to_string())
+        );
+    }
+
+    #[test]
+    fn classifies_application_upload_classes() {
+        assert_eq!(
+            app_upload_class_state(
+                "class htb 4e43:100 root prio 0 rate 250Kbit ceil 250Kbit\n\
+                 class htb 4e43:1 root prio 0 rate 1Tbit ceil 1Tbit",
+                "4e43"
+            ),
+            DiagnosticState::Ok
+        );
+        assert_eq!(app_upload_class_state("", "4e43"), DiagnosticState::Missing);
+        assert_eq!(
+            app_upload_class_state(
+                "class htb 4e43:100 root prio 0 rate 250Kbit ceil 250Kbit",
+                "4e43"
+            ),
+            DiagnosticState::Warning(
+                "partial NetCenter application upload classes present".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn classifies_application_upload_nft_rules() {
+        assert_eq!(
+            app_upload_nft_rule_state(
+                "table inet netcenter {\n\
+                 \tchain app_upload {\n\
+                 \t\ttype route hook output priority mangle; policy accept;\n\
+                 \t\tsocket cgroupv2 level 5 \"user.slice/user-1000.slice/user@1000.service/app.slice/app-com.example.scope\" counter packets 4 bytes 804 meta mark set 0x4e430001 # handle 14\n\
+                 \t}\n\
+                 }",
+                "0x4e43"
+            ),
+            DiagnosticState::Ok
+        );
+        assert_eq!(
+            app_upload_nft_rule_state(
+                "table inet netcenter { chain app_upload { policy accept; } }",
+                "0x4e43"
+            ),
+            DiagnosticState::Warning("unmanaged nft app_upload chain present".to_string())
+        );
+    }
+
+    #[test]
+    fn detects_broad_application_upload_cgroup_fallbacks() {
+        assert_eq!(
+            app_upload_broad_cgroup_fallbacks(
+                "socket cgroupv2 level 5 \"user.slice/user-1000.slice/user@1000.service/app.slice/app-browser.scope\" counter meta mark set 0x4e430001\n\
+                 socket cgroupv2 level 4 \"user.slice/user-1000.slice/user@1000.service/app.slice\" counter meta mark set 0x4e430001",
+            ),
+            vec!["user.slice/user-1000.slice/user@1000.service/app.slice".to_string()]
         );
     }
 }
