@@ -1,5 +1,6 @@
 use crate::application_enforcement::{
-    ApplicationDownloadPlanEntry, ApplicationUploadPlanEntry, CgroupApplicationEnforcer,
+    ApplicationDownloadPlanEntry, ApplicationFlowSnapshot, ApplicationUploadPlanEntry,
+    CgroupApplicationEnforcer,
 };
 use crate::applications::collect_application_state;
 use crate::state::{
@@ -7,7 +8,7 @@ use crate::state::{
 };
 use crate::telemetry::ApplicationTrafficSampler;
 use crate::traffic_control::{TrafficControl, default_interface};
-use netcenter_core::{Direction, RuleTarget};
+use netcenter_core::{ApplicationSnapshot, Direction, Rule, RuleTarget};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,6 +17,14 @@ use zbus::interface;
 use zbus::message::Header;
 
 const MODIFY_RULES_ACTION_ID: &str = "io.github.netcenter.modify-rules";
+const APPLICATION_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(1);
+
+type ApplicationUploadSignatureCache =
+    Arc<std::sync::Mutex<Option<Vec<ApplicationUploadPlanEntry>>>>;
+type ApplicationDownloadSignatureCache =
+    Arc<std::sync::Mutex<Option<Vec<ApplicationDownloadPlanEntry>>>>;
+type SharedApplicationSnapshotCache = Arc<std::sync::Mutex<ApplicationSnapshotCache>>;
+type SharedTrafficSampler = Arc<std::sync::Mutex<ApplicationTrafficSampler>>;
 
 fn authorize_rule_change(header: &Header<'_>) -> Result<(), zbus::fdo::Error> {
     let sender = header
@@ -46,12 +55,38 @@ fn authorize_rule_change(header: &Header<'_>) -> Result<(), zbus::fdo::Error> {
 pub struct NetCenterManager {
     pub state: Arc<Mutex<DaemonState>>,
     pub application_enforcer: CgroupApplicationEnforcer,
-    pub application_upload_signature:
-        Arc<std::sync::Mutex<Option<Vec<ApplicationUploadPlanEntry>>>>,
-    pub application_download_signature:
-        Arc<std::sync::Mutex<Option<Vec<ApplicationDownloadPlanEntry>>>>,
-    pub telemetry: std::sync::Mutex<ApplicationTrafficSampler>,
+    pub application_upload_signature: ApplicationUploadSignatureCache,
+    pub application_download_signature: ApplicationDownloadSignatureCache,
+    pub application_cache: SharedApplicationSnapshotCache,
     pub traffic_control: TrafficControl,
+}
+
+#[derive(Default)]
+pub struct ApplicationSnapshotCache {
+    applications: Option<Vec<ApplicationSnapshot>>,
+    last_error: Option<String>,
+}
+
+impl ApplicationSnapshotCache {
+    pub fn store_success(&mut self, applications: Vec<ApplicationSnapshot>) {
+        self.applications = Some(applications);
+        self.last_error = None;
+    }
+
+    fn store_error(&mut self, error: String) {
+        self.last_error = Some(error);
+    }
+
+    fn applications(&self) -> Result<Vec<ApplicationSnapshot>, String> {
+        if let Some(applications) = &self.applications {
+            return Ok(applications.clone());
+        }
+
+        Err(self
+            .last_error
+            .clone()
+            .unwrap_or_else(|| "application snapshot is not ready yet".to_string()))
+    }
 }
 
 pub(crate) fn application_upload_signature(
@@ -106,25 +141,17 @@ fn active_global_limit(rules: &[netcenter_core::Rule], direction: Direction) -> 
         })
 }
 
-fn has_enabled_application_download_rule(rules: &[netcenter_core::Rule]) -> bool {
-    rules.iter().any(|rule| {
-        rule.enabled
-            && rule.direction == Direction::Download
-            && matches!(rule.target, RuleTarget::Application(_))
-    })
-}
-
-pub(crate) fn spawn_application_download_reconciler(
+pub(crate) fn spawn_application_snapshot_sampler(
     state: Arc<Mutex<DaemonState>>,
     traffic_control: TrafficControl,
-    application_download_signature_cache: Arc<
-        std::sync::Mutex<Option<Vec<ApplicationDownloadPlanEntry>>>,
-    >,
+    application_upload_signature_cache: ApplicationUploadSignatureCache,
+    application_download_signature_cache: ApplicationDownloadSignatureCache,
+    application_cache: SharedApplicationSnapshotCache,
+    telemetry: SharedTrafficSampler,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(500));
+        let mut interval = tokio::time::interval(APPLICATION_SNAPSHOT_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let enforcer = CgroupApplicationEnforcer;
 
         loop {
             interval.tick().await;
@@ -133,59 +160,157 @@ pub(crate) fn spawn_application_download_reconciler(
                 state.rules.clone()
             };
 
-            if !has_enabled_application_download_rule(&rules) {
-                continue;
-            }
-            let global_download_limit = active_global_limit(&rules, Direction::Download);
+            let traffic_control = traffic_control.clone();
+            let application_upload_signature_cache = application_upload_signature_cache.clone();
+            let application_download_signature_cache = application_download_signature_cache.clone();
+            let telemetry = telemetry.clone();
+            let sample = tokio::task::spawn_blocking(move || {
+                sample_application_snapshot(
+                    rules,
+                    traffic_control,
+                    application_upload_signature_cache,
+                    application_download_signature_cache,
+                    telemetry,
+                )
+            })
+            .await;
 
-            let collected = match collect_application_state(&rules, &enforcer) {
-                Ok(collected) => collected,
-                Err(error) => {
-                    eprintln!("netcenterd: could not refresh application download flows: {error}");
-                    continue;
-                }
-            };
-            let plan =
-                enforcer.download_plan(&collected.applications, &collected.download_flows, &rules);
-            let signature = application_download_signature(&plan.entries);
-            {
-                let Ok(cached_signature) = application_download_signature_cache.lock() else {
-                    eprintln!(
-                        "netcenterd: could not refresh application download flows: signature lock poisoned"
-                    );
-                    continue;
-                };
-                if cached_signature.as_ref() == Some(&signature) {
-                    continue;
-                }
-            }
-
-            let refresh_result = if plan.entries.is_empty() {
-                match global_download_limit {
-                    Some(limit) => traffic_control.apply_global_download(limit).map(|_| ()),
-                    None => traffic_control.clear_application_download().map(|_| ()),
-                }
-            } else {
-                traffic_control
-                    .refresh_application_download(&plan, global_download_limit)
-                    .map(|_| ())
-            };
-            match refresh_result {
-                Ok(()) => match application_download_signature_cache.lock() {
-                    Ok(mut cached_signature) => *cached_signature = Some(signature),
-                    Err(_) => {
-                        eprintln!(
-                            "netcenterd: could not refresh application download flows: signature lock poisoned"
-                        );
-                        continue;
-                    }
+            match sample {
+                Ok(Ok(applications)) => match application_cache.lock() {
+                    Ok(mut cache) => cache.store_success(applications),
+                    Err(_) => eprintln!("netcenterd: application snapshot cache lock poisoned"),
                 },
+                Ok(Err(error)) => {
+                    eprintln!("netcenterd: could not refresh application snapshot: {error}");
+                    if let Ok(mut cache) = application_cache.lock() {
+                        cache.store_error(error);
+                    }
+                }
                 Err(error) => {
-                    eprintln!("netcenterd: could not refresh application download flows: {error}");
+                    let message = format!("application snapshot task failed: {error}");
+                    eprintln!("netcenterd: {message}");
+                    if let Ok(mut cache) = application_cache.lock() {
+                        cache.store_error(message);
+                    }
                 }
             }
         }
     })
+}
+
+fn sample_application_snapshot(
+    rules: Vec<Rule>,
+    traffic_control: TrafficControl,
+    application_upload_signature_cache: ApplicationUploadSignatureCache,
+    application_download_signature_cache: ApplicationDownloadSignatureCache,
+    telemetry: SharedTrafficSampler,
+) -> Result<Vec<ApplicationSnapshot>, String> {
+    let enforcer = CgroupApplicationEnforcer;
+    let collected = collect_application_state(&rules, &enforcer)?;
+    let mut applications = collected.applications;
+
+    if let Err(error) = reconcile_application_upload(
+        &enforcer,
+        &traffic_control,
+        &application_upload_signature_cache,
+        &applications,
+        &rules,
+    ) {
+        eprintln!("netcenterd: could not reconcile application upload limits: {error}");
+    }
+    if let Err(error) = reconcile_application_download(
+        &enforcer,
+        &traffic_control,
+        &application_download_signature_cache,
+        &applications,
+        &collected.download_flows,
+        &rules,
+    ) {
+        eprintln!("netcenterd: could not reconcile application download limits: {error}");
+    }
+
+    telemetry
+        .lock()
+        .map_err(|_| "telemetry sampler lock poisoned".to_string())?
+        .enrich(&mut applications);
+    Ok(applications)
+}
+
+fn store_application_upload_signature(
+    cache: &ApplicationUploadSignatureCache,
+    entries: &[ApplicationUploadPlanEntry],
+) -> Result<(), String> {
+    let mut cached_signature = cache
+        .lock()
+        .map_err(|_| "application upload signature lock poisoned".to_string())?;
+    *cached_signature = Some(application_upload_signature(entries));
+    Ok(())
+}
+
+fn store_application_download_signature(
+    cache: &ApplicationDownloadSignatureCache,
+    entries: &[ApplicationDownloadPlanEntry],
+) -> Result<(), String> {
+    let mut cached_signature = cache
+        .lock()
+        .map_err(|_| "application download signature lock poisoned".to_string())?;
+    *cached_signature = Some(application_download_signature(entries));
+    Ok(())
+}
+
+fn reconcile_application_upload(
+    enforcer: &CgroupApplicationEnforcer,
+    traffic_control: &TrafficControl,
+    application_upload_signature_cache: &ApplicationUploadSignatureCache,
+    applications: &[ApplicationSnapshot],
+    rules: &[Rule],
+) -> Result<(), String> {
+    let plan = enforcer.upload_plan(applications, rules);
+    let signature = application_upload_signature(&plan.entries);
+    let mut cached_signature = application_upload_signature_cache
+        .lock()
+        .map_err(|_| "application upload signature lock poisoned".to_string())?;
+    if cached_signature.as_ref() == Some(&signature) {
+        return Ok(());
+    }
+
+    if plan.entries.is_empty() {
+        traffic_control.clear_application_upload()?;
+    } else {
+        traffic_control.apply_application_upload(&plan)?;
+    }
+    *cached_signature = Some(signature);
+    Ok(())
+}
+
+fn reconcile_application_download(
+    enforcer: &CgroupApplicationEnforcer,
+    traffic_control: &TrafficControl,
+    application_download_signature_cache: &ApplicationDownloadSignatureCache,
+    applications: &[ApplicationSnapshot],
+    flows: &[ApplicationFlowSnapshot],
+    rules: &[Rule],
+) -> Result<(), String> {
+    let plan = enforcer.download_plan(applications, flows, rules);
+    let signature = application_download_signature(&plan.entries);
+    let mut cached_signature = application_download_signature_cache
+        .lock()
+        .map_err(|_| "application download signature lock poisoned".to_string())?;
+    let global_download_limit = active_global_limit(rules, Direction::Download);
+    if cached_signature.as_ref() == Some(&signature) {
+        return Ok(());
+    }
+
+    if plan.entries.is_empty() {
+        match global_download_limit {
+            Some(limit) => traffic_control.apply_global_download(limit).map(|_| ())?,
+            None => traffic_control.clear_application_download().map(|_| ())?,
+        }
+    } else {
+        traffic_control.refresh_application_download(&plan, global_download_limit)?;
+    }
+    *cached_signature = Some(signature);
+    Ok(())
 }
 
 impl NetCenterManager {
@@ -193,89 +318,16 @@ impl NetCenterManager {
         &self,
         entries: &[ApplicationUploadPlanEntry],
     ) -> Result<(), zbus::fdo::Error> {
-        let mut cached_signature = self.application_upload_signature.lock().map_err(|_| {
-            zbus::fdo::Error::Failed("application upload signature lock poisoned".to_string())
-        })?;
-        *cached_signature = Some(application_upload_signature(entries));
-        Ok(())
+        store_application_upload_signature(&self.application_upload_signature, entries)
+            .map_err(zbus::fdo::Error::Failed)
     }
 
     fn remember_application_download_signature(
         &self,
         entries: &[ApplicationDownloadPlanEntry],
     ) -> Result<(), zbus::fdo::Error> {
-        let mut cached_signature = self.application_download_signature.lock().map_err(|_| {
-            zbus::fdo::Error::Failed("application download signature lock poisoned".to_string())
-        })?;
-        *cached_signature = Some(application_download_signature(entries));
-        Ok(())
-    }
-
-    fn reconcile_application_upload(
-        &self,
-        applications: &[netcenter_core::ApplicationSnapshot],
-        rules: &[netcenter_core::Rule],
-    ) -> Result<(), zbus::fdo::Error> {
-        let plan = self.application_enforcer.upload_plan(applications, rules);
-        let signature = application_upload_signature(&plan.entries);
-        let mut cached_signature = self.application_upload_signature.lock().map_err(|_| {
-            zbus::fdo::Error::Failed("application upload signature lock poisoned".to_string())
-        })?;
-        if cached_signature.as_ref() == Some(&signature) {
-            return Ok(());
-        }
-
-        if plan.entries.is_empty() {
-            self.traffic_control
-                .clear_application_upload()
-                .map_err(zbus::fdo::Error::Failed)?;
-        } else {
-            self.traffic_control
-                .apply_application_upload(&plan)
-                .map_err(zbus::fdo::Error::Failed)?;
-        }
-        *cached_signature = Some(signature);
-        Ok(())
-    }
-
-    fn reconcile_application_download(
-        &self,
-        applications: &[netcenter_core::ApplicationSnapshot],
-        flows: &[crate::application_enforcement::ApplicationFlowSnapshot],
-        rules: &[netcenter_core::Rule],
-    ) -> Result<(), zbus::fdo::Error> {
-        let plan = self
-            .application_enforcer
-            .download_plan(applications, flows, rules);
-        let signature = application_download_signature(&plan.entries);
-        let mut cached_signature = self.application_download_signature.lock().map_err(|_| {
-            zbus::fdo::Error::Failed("application download signature lock poisoned".to_string())
-        })?;
-        let global_download_limit = active_global_limit(rules, Direction::Download);
-        if cached_signature.as_ref() == Some(&signature) {
-            return Ok(());
-        }
-
-        if plan.entries.is_empty() {
-            match global_download_limit {
-                Some(limit) => self
-                    .traffic_control
-                    .apply_global_download(limit)
-                    .map(|_| ())
-                    .map_err(zbus::fdo::Error::Failed)?,
-                None => self
-                    .traffic_control
-                    .clear_application_download()
-                    .map(|_| ())
-                    .map_err(zbus::fdo::Error::Failed)?,
-            }
-        } else {
-            self.traffic_control
-                .refresh_application_download(&plan, global_download_limit)
-                .map_err(zbus::fdo::Error::Failed)?;
-        }
-        *cached_signature = Some(signature);
-        Ok(())
+        store_application_download_signature(&self.application_download_signature, entries)
+            .map_err(zbus::fdo::Error::Failed)
     }
 }
 
@@ -301,24 +353,14 @@ impl NetCenterManager {
     }
 
     async fn get_applications(&self) -> Result<String, zbus::fdo::Error> {
-        let state = self.state.lock().await;
-        let rules = state.rules.clone();
-        drop(state);
-        let collected = collect_application_state(&rules, &self.application_enforcer)
-            .map_err(zbus::fdo::Error::Failed)?;
-        let mut applications = collected.applications;
-        if let Err(error) = self.reconcile_application_upload(&applications, &rules) {
-            eprintln!("netcenterd: could not reconcile application upload limits: {error}");
-        }
-        if let Err(error) =
-            self.reconcile_application_download(&applications, &collected.download_flows, &rules)
-        {
-            eprintln!("netcenterd: could not reconcile application download limits: {error}");
-        }
-        self.telemetry
+        let applications = self
+            .application_cache
             .lock()
-            .map_err(|_| zbus::fdo::Error::Failed("telemetry sampler lock poisoned".to_string()))?
-            .enrich(&mut applications);
+            .map_err(|_| {
+                zbus::fdo::Error::Failed("application snapshot cache lock poisoned".to_string())
+            })?
+            .applications()
+            .map_err(zbus::fdo::Error::Failed)?;
         serde_json::to_string(&applications)
             .map_err(|e| zbus::fdo::Error::Failed(format!("failed to serialize applications: {e}")))
     }
@@ -709,6 +751,21 @@ impl NetCenterManager {
 mod tests {
     use super::*;
     use netcenter_core::AppIdentity;
+
+    #[test]
+    fn application_snapshot_cache_keeps_last_success_after_error() {
+        let mut cache = ApplicationSnapshotCache::default();
+        assert_eq!(
+            cache.applications(),
+            Err("application snapshot is not ready yet".to_string())
+        );
+
+        cache.store_success(Vec::new());
+        assert_eq!(cache.applications(), Ok(Vec::new()));
+
+        cache.store_error("temporary proc read failure".to_string());
+        assert_eq!(cache.applications(), Ok(Vec::new()));
+    }
 
     #[test]
     fn application_upload_signature_ignores_non_enforcement_fields() {

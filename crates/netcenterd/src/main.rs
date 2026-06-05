@@ -8,8 +8,8 @@ mod traffic_control;
 use crate::application_enforcement::CgroupApplicationEnforcer;
 use crate::applications::collect_application_state;
 use crate::daemon::{
-    NetCenterManager, application_download_signature, application_upload_signature,
-    spawn_application_download_reconciler,
+    ApplicationSnapshotCache, NetCenterManager, application_download_signature,
+    application_upload_signature, spawn_application_snapshot_sampler,
 };
 use crate::state::{DaemonState, state_path};
 use crate::telemetry::ApplicationTrafficSampler;
@@ -31,6 +31,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = Arc::new(Mutex::new(DaemonState::load(state_path())?));
     let traffic_control = TrafficControl::from_environment();
     let application_enforcer = CgroupApplicationEnforcer;
+    let application_cache = Arc::new(std::sync::Mutex::new(ApplicationSnapshotCache::default()));
+    let telemetry = Arc::new(std::sync::Mutex::new(ApplicationTrafficSampler::default()));
     let mut initial_application_upload_signature = None;
     let mut initial_application_download_signature = None;
     {
@@ -111,6 +113,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+
+        let mut initial_applications = collected.applications.clone();
+        if let Ok(mut telemetry) = telemetry.lock() {
+            telemetry.enrich(&mut initial_applications);
+        }
+        if let Ok(mut cache) = application_cache.lock() {
+            cache.store_success(initial_applications);
+        }
     }
 
     let application_upload_signature =
@@ -118,10 +128,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let application_download_signature = Arc::new(std::sync::Mutex::new(
         initial_application_download_signature,
     ));
-    let _application_download_reconciler = spawn_application_download_reconciler(
+    let _application_snapshot_sampler = spawn_application_snapshot_sampler(
         state.clone(),
         traffic_control.clone(),
+        application_upload_signature.clone(),
         application_download_signature.clone(),
+        application_cache.clone(),
+        telemetry,
     );
 
     let manager = NetCenterManager {
@@ -129,7 +142,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         application_enforcer,
         application_upload_signature,
         application_download_signature,
-        telemetry: std::sync::Mutex::new(ApplicationTrafficSampler::default()),
+        application_cache,
         traffic_control,
     };
     let _connection = zbus::connection::Builder::system()?
