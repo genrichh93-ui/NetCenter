@@ -18,6 +18,9 @@ const APP_UPLOAD_NFT_TABLE: &str = "netcenter";
 const APP_UPLOAD_NFT_CHAIN: &str = "app_upload";
 const APP_UPLOAD_MARK_PREFIX: &str = "0x4e43";
 const APP_DOWNLOAD_FILTER_PREF: &str = "49170";
+const APP_DOWNLOAD_STAGING_FILTER_PREF: &str = "49171";
+const APP_DOWNLOAD_FILTER_PREFS: &[&str] =
+    &[APP_DOWNLOAD_FILTER_PREF, APP_DOWNLOAD_STAGING_FILTER_PREF];
 const APP_DOWNLOAD_QDISC_HANDLE: &str = "4e44:";
 const APP_DOWNLOAD_CLASS_MAJOR: &str = "4e44";
 const APP_DOWNLOAD_PARENT_CLASS: &str = "4e44:1";
@@ -414,7 +417,7 @@ fn print_application_download_shaping(verbose: bool) {
                 "application download flower filters not present",
                 &netcenter_core::app_download_flower_filter_state(
                     output,
-                    APP_DOWNLOAD_FILTER_PREF,
+                    APP_DOWNLOAD_FILTER_PREFS,
                     APP_DOWNLOAD_CLASS_MAJOR,
                 ),
             );

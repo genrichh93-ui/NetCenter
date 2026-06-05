@@ -15,6 +15,7 @@ pub const DOWNLOAD_IFB: &str = "ifb-netcenter";
 pub const DOWNLOAD_FILTER_PREF: &str = "49152";
 pub const APP_UPLOAD_FILTER_PREF: &str = "49160";
 pub const APP_DOWNLOAD_FILTER_PREF: &str = "49170";
+const APP_DOWNLOAD_STAGING_FILTER_PREF: &str = "49171";
 const APP_UPLOAD_QDISC_HANDLE: &str = "4e43:";
 const APP_UPLOAD_CLASS_MAJOR: &str = "4e43";
 const APP_UPLOAD_DEFAULT_CLASS: &str = "4e43:1";
@@ -773,22 +774,23 @@ impl TrafficControl {
             "ceil",
             &parent_bits_per_second,
         ])?;
-        let _ = self.run_tc(&[
-            "filter",
-            "del",
-            "dev",
-            DOWNLOAD_IFB,
-            "parent",
-            APP_DOWNLOAD_QDISC_HANDLE,
-            "pref",
-            APP_DOWNLOAD_FILTER_PREF,
-        ]);
-
         for classifier in classifiers {
             self.replace_application_download_class(classifier)?;
-            for flow in &classifier.entry.flows {
-                self.replace_application_download_filter(flow, &classifier.classid)?;
-            }
+        }
+
+        let active_pref = self.active_application_download_filter_pref()?;
+        let staging_pref = match active_pref {
+            Some(APP_DOWNLOAD_FILTER_PREF) => APP_DOWNLOAD_STAGING_FILTER_PREF,
+            Some(APP_DOWNLOAD_STAGING_FILTER_PREF) | None => APP_DOWNLOAD_FILTER_PREF,
+            Some(_) => APP_DOWNLOAD_FILTER_PREF,
+        };
+
+        let _ = self.delete_application_download_filters(staging_pref);
+        self.replace_application_download_filters(classifiers, staging_pref)?;
+        if let Some(active_pref) = active_pref
+            && active_pref != staging_pref
+        {
+            self.delete_application_download_filters(active_pref)?;
         }
         Ok(())
     }
@@ -824,20 +826,62 @@ impl TrafficControl {
         flow: &ApplicationSocketFlow,
         classid: &str,
     ) -> Result<(), String> {
-        self.application_download_filter("add", flow, classid)
+        self.application_download_filter("add", APP_DOWNLOAD_FILTER_PREF, flow, classid)
     }
 
-    fn replace_application_download_filter(
+    fn replace_application_download_filters(
         &self,
-        flow: &ApplicationSocketFlow,
-        classid: &str,
+        classifiers: &[ApplicationDownloadClassifier<'_>],
+        filter_pref: &str,
     ) -> Result<(), String> {
-        self.application_download_filter("replace", flow, classid)
+        for classifier in classifiers {
+            for flow in &classifier.entry.flows {
+                self.application_download_filter(
+                    "replace",
+                    filter_pref,
+                    flow,
+                    &classifier.classid,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn delete_application_download_filters(&self, filter_pref: &str) -> Result<(), String> {
+        self.run_tc(&[
+            "filter",
+            "del",
+            "dev",
+            DOWNLOAD_IFB,
+            "parent",
+            APP_DOWNLOAD_QDISC_HANDLE,
+            "pref",
+            filter_pref,
+        ])
+    }
+
+    fn active_application_download_filter_pref(&self) -> Result<Option<&'static str>, String> {
+        let output = self.tc_output(&[
+            "filter",
+            "show",
+            "dev",
+            DOWNLOAD_IFB,
+            "parent",
+            APP_DOWNLOAD_QDISC_HANDLE,
+        ])?;
+        if has_application_download_filter_pref(&output, APP_DOWNLOAD_FILTER_PREF) {
+            Ok(Some(APP_DOWNLOAD_FILTER_PREF))
+        } else if has_application_download_filter_pref(&output, APP_DOWNLOAD_STAGING_FILTER_PREF) {
+            Ok(Some(APP_DOWNLOAD_STAGING_FILTER_PREF))
+        } else {
+            Ok(None)
+        }
     }
 
     fn application_download_filter(
         &self,
         operation: &str,
+        filter_pref: &str,
         flow: &ApplicationSocketFlow,
         classid: &str,
     ) -> Result<(), String> {
@@ -864,7 +908,7 @@ impl TrafficControl {
             "protocol",
             eth_protocol,
             "pref",
-            APP_DOWNLOAD_FILTER_PREF,
+            filter_pref,
             "flower",
             "ip_proto",
             protocol,
@@ -1006,6 +1050,16 @@ fn application_download_classifiers(
             })
         })
         .collect()
+}
+
+fn has_application_download_filter_pref(output: &str, filter_pref: &str) -> bool {
+    output.lines().any(|line| {
+        line.contains("flower")
+            && line
+                .split_whitespace()
+                .zip(line.split_whitespace().skip(1))
+                .any(|(current, next)| current == "pref" && next == filter_pref)
+    })
 }
 
 fn application_rule_class_minor(
@@ -1489,6 +1543,22 @@ mod tests {
     }
 
     #[test]
+    fn detects_application_download_filter_pref() {
+        let output = "filter protocol ip pref 49170 flower chain 0\n\
+                      filter protocol ip pref 49170 flower chain 0 handle 0x1 classid 4e44:100\n\
+                      filter protocol ip pref 49172 bpf chain 0";
+
+        assert!(has_application_download_filter_pref(
+            output,
+            APP_DOWNLOAD_FILTER_PREF
+        ));
+        assert!(!has_application_download_filter_pref(
+            output,
+            APP_DOWNLOAD_STAGING_FILTER_PREF
+        ));
+    }
+
+    #[test]
     fn applies_application_download_with_ifb_htb_and_flower_filters() {
         let temp_dir = temp_dir("application-download-test");
         fs::create_dir_all(&temp_dir).unwrap();
@@ -1657,11 +1727,16 @@ mod tests {
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
                  if [ \"$1 $2 $3 $4\" = \"qdisc show dev {}\" ]; then echo 'qdisc htb {} root refcnt 2 r2q 10 default 0x1'; fi\n\
                  if [ \"$1 $2 $3\" = \"qdisc show dev\" ]; then echo 'qdisc ingress ffff: parent ffff:fff1 ----------------'; fi\n\
+                 if [ \"$1 $2 $3 $4 $5 $6\" = \"filter show dev {} parent {}\" ]; then echo 'filter protocol ip pref {} flower chain 0 handle 0x1 classid {}:100'; fi\n\
                  if [ \"$1 $2 $3\" = \"filter show dev\" ]; then echo 'filter protocol all pref {} u32 chain 0 action order 1: mirred (Egress Redirect to device {})'; fi\n\
                  exit 0\n",
                 tc_args.display(),
                 DOWNLOAD_IFB,
                 APP_DOWNLOAD_QDISC_HANDLE,
+                DOWNLOAD_IFB,
+                APP_DOWNLOAD_QDISC_HANDLE,
+                APP_DOWNLOAD_FILTER_PREF,
+                APP_DOWNLOAD_CLASS_MAJOR,
                 DOWNLOAD_FILTER_PREF,
                 DOWNLOAD_IFB
             ),
@@ -1716,11 +1791,23 @@ mod tests {
             "class replace dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_PARENT_CLASS} classid {expected_classid} htb rate 16384bit ceil 16384bit"
         )));
         assert!(tc_log.contains(&format!(
+            "filter del dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_QDISC_HANDLE} pref {APP_DOWNLOAD_STAGING_FILTER_PREF}"
+        )));
+        let staging_replace = format!(
+            "filter replace dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_QDISC_HANDLE} protocol ip pref {APP_DOWNLOAD_STAGING_FILTER_PREF} flower ip_proto tcp dst_ip 192.168.1.2 dst_port 40000 src_ip 203.0.113.1 src_port 443 classid {expected_classid}"
+        );
+        assert!(tc_log.contains(&format!(
             "filter del dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_QDISC_HANDLE} pref {APP_DOWNLOAD_FILTER_PREF}"
         )));
-        assert!(tc_log.contains(&format!(
-            "filter replace dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_QDISC_HANDLE} protocol ip pref {APP_DOWNLOAD_FILTER_PREF} flower ip_proto tcp dst_ip 192.168.1.2 dst_port 40000 src_ip 203.0.113.1 src_port 443 classid {expected_classid}"
-        )));
+        assert!(tc_log.contains(&staging_replace));
+        assert!(
+            tc_log.find(&staging_replace).unwrap()
+                < tc_log
+                    .find(&format!(
+                        "filter del dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_QDISC_HANDLE} pref {APP_DOWNLOAD_FILTER_PREF}"
+                    ))
+                    .unwrap()
+        );
 
         fs::remove_dir_all(temp_dir).unwrap();
     }

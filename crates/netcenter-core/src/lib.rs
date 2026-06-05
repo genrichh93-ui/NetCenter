@@ -308,7 +308,7 @@ pub fn app_upload_fw_filter_state(
 /// determine whether NetCenter application-download flower filters are present.
 pub fn app_download_flower_filter_state(
     output: &str,
-    filter_pref: &str,
+    filter_prefs: &[&str],
     class_major: &str,
 ) -> DiagnosticState {
     let trimmed = output.trim();
@@ -319,7 +319,9 @@ pub fn app_download_flower_filter_state(
     let matching_filter_count = trimmed
         .lines()
         .filter(|line| {
-            line.contains(filter_pref)
+            filter_prefs
+                .iter()
+                .any(|filter_pref| line_has_token_after(line, "pref", filter_pref))
                 && line.contains("flower")
                 && line.contains("classid")
                 && line.contains(class_major)
@@ -558,6 +560,10 @@ fn parse_token_after<'a>(line: &'a str, token: &str) -> Option<&'a str> {
         }
     }
     None
+}
+
+fn line_has_token_after(line: &str, token: &str, value: &str) -> bool {
+    parse_token_after(line, token) == Some(value)
 }
 
 fn parse_number_after(line: &str, token: &str) -> Option<u64> {
@@ -939,14 +945,23 @@ mod tests {
     #[test]
     fn classifies_application_download_flower_filter() {
         assert_eq!(
-            app_download_flower_filter_state("", "49170", "4e44"),
+            app_download_flower_filter_state("", &["49170", "49171"], "4e44"),
             DiagnosticState::Missing
         );
         assert_eq!(
             app_download_flower_filter_state(
                 "filter protocol ip pref 49170 flower chain 0\n\
                  filter protocol ip pref 49170 flower chain 0 handle 0x1 classid 4e44:100",
-                "49170",
+                &["49170", "49171"],
+                "4e44"
+            ),
+            DiagnosticState::Ok
+        );
+        assert_eq!(
+            app_download_flower_filter_state(
+                "filter protocol ip pref 49171 flower chain 0\n\
+                 filter protocol ip pref 49171 flower chain 0 handle 0x1 classid 4e44:100",
+                &["49170", "49171"],
                 "4e44"
             ),
             DiagnosticState::Ok
@@ -954,7 +969,7 @@ mod tests {
         assert_eq!(
             app_download_flower_filter_state(
                 "filter protocol ip pref 1 bpf chain 0",
-                "49170",
+                &["49170", "49171"],
                 "4e44"
             ),
             DiagnosticState::Warning("unmanaged application download filters present".to_string())
