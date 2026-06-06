@@ -593,13 +593,24 @@ fn parse_proc_net_socket_flow(
 
     let (local_addr, local_port) = parse_proc_net_endpoint(local)?;
     let (remote_addr, remote_port) = parse_proc_net_endpoint(remote)?;
-    if local_addr.is_unspecified()
-        || remote_addr.is_unspecified()
-        || local_addr.is_loopback()
-        || remote_addr.is_loopback()
-        || remote_port == 0
-    {
+    if local_port == 0 || local_addr.is_loopback() || remote_addr.is_loopback() {
         return None;
+    }
+    match protocol {
+        TransportProtocol::Tcp => {
+            if local_addr.is_unspecified() || remote_addr.is_unspecified() || remote_port == 0 {
+                return None;
+            }
+        }
+        TransportProtocol::Udp => {
+            // Unconnected UDP sockets, common with QUIC/HTTP3, have no stable peer in /proc.
+            // They are still useful for download shaping when matched by local port.
+            let has_wildcard_peer = remote_addr.is_unspecified() && remote_port == 0;
+            let has_connected_peer = !remote_addr.is_unspecified() && remote_port != 0;
+            if !has_wildcard_peer && !has_connected_peer {
+                return None;
+            }
+        }
     }
 
     Some(SocketFlowWithInode {
@@ -858,6 +869,36 @@ mod tests {
                 remote_port: 443,
             }
         );
+    }
+
+    #[test]
+    fn parses_unconnected_udp_socket_flow_by_local_port() {
+        let content = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n\
+   0: 00000000:C350 00000000:0000 07 00000000:00000000 00:00000000 00000000 1000 0 12345 2 0000000000000000 0\n";
+
+        let flows = parse_proc_net_socket_flows(content, TransportProtocol::Udp);
+
+        assert_eq!(flows.len(), 1);
+        assert_eq!(
+            flows[0].flow,
+            ApplicationSocketFlow {
+                protocol: TransportProtocol::Udp,
+                local_addr: "0.0.0.0".parse().unwrap(),
+                local_port: 50000,
+                remote_addr: "0.0.0.0".parse().unwrap(),
+                remote_port: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn ignores_unbound_udp_socket_flow() {
+        let content = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n\
+   0: 00000000:0000 00000000:0000 07 00000000:00000000 00:00000000 00000000 1000 0 12345 2 0000000000000000 0\n";
+
+        assert!(parse_proc_net_socket_flows(content, TransportProtocol::Udp).is_empty());
     }
 
     #[test]

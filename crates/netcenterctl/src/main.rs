@@ -4,6 +4,7 @@ use netcenter_core::{
 };
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use zbus::proxy;
 
@@ -17,6 +18,7 @@ const APP_UPLOAD_CLASS_MAJOR: &str = "4e43";
 const APP_UPLOAD_NFT_TABLE: &str = "netcenter";
 const APP_UPLOAD_NFT_CHAIN: &str = "app_upload";
 const APP_UPLOAD_MARK_PREFIX: &str = "0x4e43";
+const APP_DOWNLOAD_FW_FILTER_PREF: &str = "49169";
 const APP_DOWNLOAD_FILTER_PREF: &str = "49170";
 const APP_DOWNLOAD_STAGING_FILTER_PREF: &str = "49171";
 const APP_DOWNLOAD_FILTER_PREFS: &[&str] =
@@ -25,6 +27,12 @@ const APP_DOWNLOAD_QDISC_HANDLE: &str = "4e44:";
 const APP_DOWNLOAD_CLASS_MAJOR: &str = "4e44";
 const APP_DOWNLOAD_PARENT_CLASS: &str = "4e44:1";
 const APP_DOWNLOAD_DEFAULT_CLASS: &str = "4e44:2";
+const BPF_DEFAULT_PIN_DIR: &str = "/sys/fs/bpf/netcenter";
+const BPF_DEFAULT_CGROUP_ROOT: &str = "/sys/fs/cgroup";
+const BPF_SOCKET_PROGRAM_NAME: &str = "netcenter_mark_socket";
+const BPF_LEGACY_TCX_PROGRAM_NAME: &str = "netcenter_ingress_mark";
+const BPF_INGRESS_ACTION_PROGRAM_NAME: &str = "netcenter_ingress_action";
+const BPF_CGROUP_MARK_MAP_NAME: &str = "cgroup_mark_map";
 
 #[derive(Parser)]
 #[command(name = "netcenterctl")]
@@ -248,6 +256,14 @@ async fn run_doctor(verbose: bool) {
                     DOWNLOAD_IFB,
                 ),
             );
+            let pin_dir = bpf_pin_dir_from_environment();
+            let ebpf_active = matches!(bpf_pin_status(&pin_dir), BpfPinStatus::Complete);
+            if ebpf_active
+                && !output.contains("bpf")
+                && !output.contains("netcenter_ingress_action")
+            {
+                println!("WARN BPF pins exist, but redirect filter does not contain BPF action");
+            }
             if verbose {
                 print_output_block(&output);
             }
@@ -270,6 +286,7 @@ async fn run_doctor(verbose: bool) {
     println!();
 
     print_application_download_shaping(verbose);
+    print_bpf_download_backend(&interface, verbose);
 }
 
 fn print_application_upload_shaping(interface: &str, verbose: bool) {
@@ -413,27 +430,107 @@ fn print_application_download_shaping(verbose: bool) {
     match &filter_output {
         Ok(output) => {
             print_diagnostic_state(
-                "application download flower filters present",
-                "application download flower filters not present",
-                &netcenter_core::app_download_flower_filter_state(
-                    output,
-                    APP_DOWNLOAD_FILTER_PREFS,
-                    APP_DOWNLOAD_CLASS_MAJOR,
-                ),
+                "application download classification filters present",
+                "application download classification filters not present",
+                &application_download_classification_filter_state(output),
             );
         }
         Err(error) => println!("INFO could not inspect application download filters: {error}"),
     }
 
-    print_application_download_summary(class_output.as_deref().ok());
+    let pin_dir = bpf_pin_dir_from_environment();
+    let status = bpf_pin_status(&pin_dir);
+    let ebpf_active = matches!(status, BpfPinStatus::Complete);
+
+    if experimental_bpf_download_enabled() && !ebpf_active {
+        println!("WARN eBPF environment is expected, but BPF pins are missing or partial");
+    }
+
+    let qdisc_active = qdisc_output
+        .as_ref()
+        .map(|out| {
+            matches!(
+                netcenter_core::app_download_htb_qdisc_state(out, APP_DOWNLOAD_QDISC_HANDLE),
+                DiagnosticState::Ok
+            )
+        })
+        .unwrap_or(false);
+
+    let class_active = class_output
+        .as_ref()
+        .map(|out| {
+            !matches!(
+                netcenter_core::app_download_class_state(out, APP_DOWNLOAD_CLASS_MAJOR),
+                DiagnosticState::Missing
+            )
+        })
+        .unwrap_or(false);
+
+    let filter_active = filter_output
+        .as_ref()
+        .map(|out| {
+            !matches!(
+                application_download_classification_filter_state(out),
+                DiagnosticState::Missing
+            )
+        })
+        .unwrap_or(false);
+
+    let active = qdisc_active || class_active || filter_active;
+
+    print_application_download_summary(class_output.as_deref().ok(), ebpf_active, active, verbose);
     if verbose {
         print_optional_output_block("download root qdisc", &qdisc_output);
         print_optional_output_block("download HTB classes", &class_output);
-        print_optional_output_block("download flower filters", &filter_output);
+        print_optional_output_block("download classification filters", &filter_output);
     }
 }
 
-fn print_application_download_summary(class_output: Option<&str>) {
+fn application_download_classification_filter_state(output: &str) -> DiagnosticState {
+    let flower_state = netcenter_core::app_download_flower_filter_state(
+        output,
+        APP_DOWNLOAD_FILTER_PREFS,
+        APP_DOWNLOAD_CLASS_MAJOR,
+    );
+    let fw_state = netcenter_core::app_upload_fw_filter_state(
+        output,
+        APP_DOWNLOAD_FW_FILTER_PREF,
+        APP_UPLOAD_MARK_PREFIX,
+        APP_DOWNLOAD_CLASS_MAJOR,
+    );
+
+    if matches!(flower_state, DiagnosticState::Ok) || matches!(fw_state, DiagnosticState::Ok) {
+        DiagnosticState::Ok
+    } else if output.trim().is_empty() {
+        DiagnosticState::Missing
+    } else {
+        DiagnosticState::Warning("unmanaged application download filters present".to_string())
+    }
+}
+
+fn get_backend_status(ebpf_active: bool, active: bool) -> &'static str {
+    if !active {
+        "INFO Backend: inactive"
+    } else if ebpf_active {
+        "OK   Backend: eBPF action + fw filters"
+    } else {
+        "OK   Backend: Legacy flower filters"
+    }
+}
+
+fn print_application_download_summary(
+    class_output: Option<&str>,
+    ebpf_active: bool,
+    active: bool,
+    verbose: bool,
+) {
+    println!("Application download summary");
+    println!("{}", get_backend_status(ebpf_active, active));
+
+    if !active {
+        return;
+    }
+
     let Some(class_output) = class_output else {
         return;
     };
@@ -450,43 +547,276 @@ fn print_application_download_summary(class_output: Option<&str>) {
         return;
     }
 
-    println!("Application download summary");
     if let Some(summary) = application_download_traffic_summary(&class_stats) {
         println!(
-            "OK   shaped classes total: {} / {} pkt",
+            "OK   App classes total: {} active ({} / {} pkt)",
+            shaped_classes.len(),
             format_bytes(summary.shaped_bytes),
             summary.shaped_packets
         );
+
+        let total_bytes = summary.default_bytes.saturating_add(summary.shaped_bytes);
+        let default_share = if total_bytes > 0 {
+            (summary.default_bytes as f64 / total_bytes as f64) * 100.0
+        } else {
+            0.0
+        };
+
         if summary.default_bytes > summary.shaped_bytes {
             println!(
-                "WARN default class {APP_DOWNLOAD_DEFAULT_CLASS} carried {} / {} pkt; some download traffic is not classified",
+                "WARN default class {APP_DOWNLOAD_DEFAULT_CLASS} carried {} / {} pkt ({:.1}%); some download traffic is not classified",
                 format_bytes(summary.default_bytes),
-                summary.default_packets
-            );
-        } else if summary.default_bytes > 0 {
-            println!(
-                "INFO default class {APP_DOWNLOAD_DEFAULT_CLASS} carried {} / {} pkt",
-                format_bytes(summary.default_bytes),
-                summary.default_packets
-            );
-        }
-    }
-    for class in shaped_classes {
-        if class.overlimits > 0 {
-            println!(
-                "OK   {}: throttling active (overlimits {})",
-                class.classid, class.overlimits
-            );
-        } else if class.packets > 0 {
-            println!(
-                "INFO {}: traffic classified, no throttling pressure yet",
-                class.classid
+                summary.default_packets,
+                default_share
             );
         } else {
-            println!("INFO {}: no classified traffic yet", class.classid);
+            println!(
+                "INFO default class {APP_DOWNLOAD_DEFAULT_CLASS} carried {} / {} pkt ({:.1}%)",
+                format_bytes(summary.default_bytes),
+                summary.default_packets,
+                default_share
+            );
         }
-        print_application_upload_class_summary(class);
     }
+
+    if verbose {
+        for class in shaped_classes {
+            if class.overlimits > 0 {
+                println!(
+                    "OK   {}: throttling active (overlimits {})",
+                    class.classid, class.overlimits
+                );
+            } else if class.packets > 0 {
+                println!(
+                    "INFO {}: traffic classified, no throttling pressure yet",
+                    class.classid
+                );
+            } else {
+                println!("INFO {}: no classified traffic yet", class.classid);
+            }
+            print_application_upload_class_summary(class);
+        }
+    }
+}
+
+fn print_bpf_download_backend(interface: &str, verbose: bool) {
+    let pin_dir = bpf_pin_dir_from_environment();
+    let status = bpf_pin_status(&pin_dir);
+
+    let legacy_tcx_present = match command_output("bpftool", &["net", "show", "dev", interface]) {
+        Ok(output) => bpf_attachment_present(&output, BPF_LEGACY_TCX_PROGRAM_NAME),
+        Err(_) => false,
+    };
+
+    if legacy_tcx_present && !verbose {
+        println!(
+            "WARN legacy eBPF TCX ingress hook still attached to {interface}; restart netcenterd with NETCENTER_EXPERIMENTAL_BPF_DOWNLOAD=1 to remove it"
+        );
+    }
+
+    if verbose {
+        println!();
+        println!("Application download eBPF backend");
+        match &status {
+            BpfPinStatus::Complete => {
+                println!("OK   eBPF download pins present at {}", pin_dir.display())
+            }
+            BpfPinStatus::Absent => println!(
+                "INFO eBPF download backend not loaded; set NETCENTER_EXPERIMENTAL_BPF_DOWNLOAD=1 on netcenterd to test it"
+            ),
+            BpfPinStatus::Partial(missing) => {
+                println!(
+                    "WARN partial eBPF download pin state at {}",
+                    pin_dir.display()
+                );
+                for path in missing {
+                    println!("     missing {path}");
+                }
+            }
+        }
+
+        if matches!(status, BpfPinStatus::Complete) {
+            print_bpf_attachment_status(interface, verbose);
+        }
+
+        print_bpf_pin_detail("socket program", &bpf_socket_program_pin(&pin_dir));
+        print_bpf_pin_detail("ingress action program", &bpf_ingress_program_pin(&pin_dir));
+        let cgroup_mark_map = bpf_cgroup_mark_map_pin(&pin_dir);
+        print_bpf_pin_detail("cgroup mark map", &cgroup_mark_map);
+        print_bpf_map_dump("cgroup mark map entries", &cgroup_mark_map);
+    } else {
+        if let BpfPinStatus::Partial(missing) = &status {
+            println!(
+                "WARN partial eBPF download pin state at {} (missing: {})",
+                pin_dir.display(),
+                missing.join(", ")
+            );
+        }
+
+        if matches!(status, BpfPinStatus::Complete) {
+            let cgroup_root = bpf_cgroup_root_from_environment();
+            let cgroup_root_arg = cgroup_root.to_string_lossy();
+            match command_output("bpftool", &["cgroup", "show", &cgroup_root_arg]) {
+                Ok(output) if !bpf_attachment_present(&output, BPF_SOCKET_PROGRAM_NAME) => {
+                    println!(
+                        "WARN eBPF socket program not attached to {}",
+                        cgroup_root.display()
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn print_bpf_attachment_status(interface: &str, verbose: bool) {
+    let cgroup_root = bpf_cgroup_root_from_environment();
+    let cgroup_root_arg = cgroup_root.to_string_lossy();
+    match command_output("bpftool", &["cgroup", "show", &cgroup_root_arg]) {
+        Ok(output) if bpf_attachment_present(&output, BPF_SOCKET_PROGRAM_NAME) => {
+            println!(
+                "OK   eBPF socket program attached to {}",
+                cgroup_root.display()
+            );
+            if verbose {
+                print_output_block(&output);
+            }
+        }
+        Ok(output) => {
+            println!(
+                "INFO eBPF socket program not attached to {}",
+                cgroup_root.display()
+            );
+            if verbose {
+                print_output_block(&output);
+            }
+        }
+        Err(error) => println!("WARN could not inspect eBPF cgroup attachments: {error}"),
+    }
+
+    match command_output("bpftool", &["net", "show", "dev", interface]) {
+        Ok(output) if bpf_attachment_present(&output, BPF_LEGACY_TCX_PROGRAM_NAME) => {
+            println!(
+                "WARN legacy eBPF TCX ingress hook still attached to {interface}; restart netcenterd with NETCENTER_EXPERIMENTAL_BPF_DOWNLOAD=1 to remove it"
+            );
+            if verbose {
+                print_output_block(&output);
+            }
+        }
+        Ok(output) => {
+            println!("OK   no legacy eBPF TCX ingress hook attached to {interface}");
+            if verbose {
+                print_output_block(&output);
+            }
+        }
+        Err(error) => println!("WARN could not inspect eBPF TCX attachments: {error}"),
+    }
+}
+
+fn print_bpf_pin_detail(label: &str, path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    let path = path.to_string_lossy();
+    let result = if label.ends_with("map") {
+        command_output("bpftool", &["map", "show", "pinned", &path])
+    } else {
+        command_output("bpftool", &["prog", "show", "pinned", &path])
+    };
+    match result {
+        Ok(output) => {
+            println!("{label}");
+            print_output_block(&output);
+        }
+        Err(error) => println!("WARN could not inspect {label}: {error}"),
+    }
+}
+
+fn print_bpf_map_dump(label: &str, path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    let path = path.to_string_lossy();
+    match command_output("bpftool", &["map", "dump", "pinned", &path]) {
+        Ok(output) => {
+            println!("{label}");
+            print_output_block(&output);
+        }
+        Err(error) => println!("WARN could not dump {label}: {error}"),
+    }
+}
+
+fn experimental_bpf_download_enabled() -> bool {
+    std::env::var("NETCENTER_EXPERIMENTAL_BPF_DOWNLOAD")
+        .ok()
+        .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "on"))
+}
+
+fn bpf_pin_dir_from_environment() -> PathBuf {
+    std::env::var("NETCENTER_BPF_PIN_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(BPF_DEFAULT_PIN_DIR))
+}
+
+fn bpf_cgroup_root_from_environment() -> PathBuf {
+    std::env::var("NETCENTER_BPF_CGROUP_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(BPF_DEFAULT_CGROUP_ROOT))
+}
+
+fn bpf_attachment_present(output: &str, program_name: &str) -> bool {
+    output.lines().any(|line| line.contains(program_name))
+}
+
+fn attached_program_ids(output: &str, program_name: &str) -> Vec<u32> {
+    output
+        .lines()
+        .filter(|line| line.contains(program_name))
+        .filter_map(|line| line.split_whitespace().next())
+        .filter_map(|token| token.parse::<u32>().ok())
+        .collect()
+}
+
+fn bpf_pin_status(pin_dir: &Path) -> BpfPinStatus {
+    let expected = [
+        bpf_socket_program_pin(pin_dir),
+        bpf_ingress_program_pin(pin_dir),
+        bpf_cgroup_mark_map_pin(pin_dir),
+    ];
+    let missing = expected
+        .iter()
+        .filter(|path| !path.exists())
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>();
+
+    if missing.is_empty() {
+        BpfPinStatus::Complete
+    } else if missing.len() == expected.len() {
+        BpfPinStatus::Absent
+    } else {
+        BpfPinStatus::Partial(missing)
+    }
+}
+
+fn bpf_socket_program_pin(pin_dir: &Path) -> PathBuf {
+    pin_dir.join("programs").join(BPF_SOCKET_PROGRAM_NAME)
+}
+
+fn bpf_ingress_program_pin(pin_dir: &Path) -> PathBuf {
+    pin_dir
+        .join("programs")
+        .join(BPF_INGRESS_ACTION_PROGRAM_NAME)
+}
+
+fn bpf_cgroup_mark_map_pin(pin_dir: &Path) -> PathBuf {
+    pin_dir.join("maps").join(BPF_CGROUP_MARK_MAP_NAME)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BpfPinStatus {
+    Complete,
+    Partial(Vec<String>),
+    Absent,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -688,6 +1018,9 @@ async fn proxy() -> Result<NetCenterManagerProxy<'static>, Box<dyn std::error::E
 struct CleanupCommands {
     tc: String,
     ip: String,
+    bpftool: String,
+    pin_dir: PathBuf,
+    cgroup_root: PathBuf,
 }
 
 impl CleanupCommands {
@@ -695,6 +1028,9 @@ impl CleanupCommands {
         Self {
             tc: std::env::var("NETCENTER_TC").unwrap_or_else(|_| "tc".to_string()),
             ip: std::env::var("NETCENTER_IP").unwrap_or_else(|_| "ip".to_string()),
+            bpftool: std::env::var("NETCENTER_BPFTOOL").unwrap_or_else(|_| "bpftool".to_string()),
+            pin_dir: bpf_pin_dir_from_environment(),
+            cgroup_root: bpf_cgroup_root_from_environment(),
         }
     }
 
@@ -709,6 +1045,14 @@ impl CleanupCommands {
     fn ip_mutation(&self, args: &[&str]) -> Mutation {
         mutation_result(&self.ip, args)
     }
+
+    fn bpftool_output(&self, args: &[&str]) -> Result<String, String> {
+        command_output(&self.bpftool, args)
+    }
+
+    fn bpftool_mutation(&self, args: &[&str]) -> Mutation {
+        mutation_result(&self.bpftool, args)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -717,6 +1061,9 @@ enum CleanupStep {
     IfbRootQdisc(Mutation),
     IfbLink(Mutation),
     IngressQdisc(Mutation),
+    BpfCgroupSocket(Mutation),
+    BpfTcxHook(Mutation),
+    BpfPinDir(Mutation),
 }
 
 fn run_capabilities() {
@@ -741,6 +1088,12 @@ fn run_capabilities() {
     println!("Application upload enforcement");
     print_probe("nft available", command_output("nft", &["--version"]));
     socket_cgroupv2_check();
+    println!();
+
+    println!("Application download eBPF spike");
+    bpf_toolchain_check();
+    kernel_btf_check();
+    bpftool_kernel_feature_checks();
     println!();
 
     println!("Process attribution");
@@ -771,6 +1124,16 @@ fn bpffs_check() {
     match probe_mount("bpf") {
         Some(path) => println!("OK   bpffs mounted at {path}"),
         None => println!("WARN bpffs not found in /proc/mounts"),
+    }
+}
+
+fn kernel_btf_check() {
+    match fs::metadata("/sys/kernel/btf/vmlinux") {
+        Ok(metadata) if metadata.is_file() => {
+            println!("OK   kernel BTF available at /sys/kernel/btf/vmlinux")
+        }
+        Ok(_) => println!("WARN /sys/kernel/btf/vmlinux exists but is not a regular file"),
+        Err(error) => println!("WARN kernel BTF unavailable: {error}"),
     }
 }
 
@@ -808,6 +1171,79 @@ fn print_tc_filter_capability(kind: &str) {
         Ok(_) => println!("INFO {kind} filter not recognized by this tc version"),
         Err(error) => println!("WARN could not probe {kind} filter: {error}"),
     }
+}
+
+fn bpf_toolchain_check() {
+    print_probe("bpftool available", command_output("bpftool", &["version"]));
+    match command_output("clang", &["-print-targets"]) {
+        Ok(output) if clang_supports_bpf_target(&output) => {
+            println!("OK   clang BPF target supported");
+        }
+        Ok(_) => println!("WARN clang BPF target not listed by this clang"),
+        Err(error) => println!("WARN clang unavailable: {error}"),
+    }
+}
+
+fn clang_supports_bpf_target(output: &str) -> bool {
+    output.lines().any(|line| {
+        line.split_whitespace()
+            .next()
+            .is_some_and(|target| target == "bpf")
+    })
+}
+
+fn bpftool_kernel_feature_checks() {
+    let output = match command_output("bpftool", &["feature", "probe", "kernel"]) {
+        Ok(output) => output,
+        Err(error)
+            if error.contains("missing CAP_SYS_ADMIN")
+                || error.contains("required for full feature probing") =>
+        {
+            println!(
+                "INFO kernel BPF feature details require root; run `sudo netcenterctl doctor capabilities`"
+            );
+            return;
+        }
+        Err(error) => {
+            println!("WARN could not probe kernel BPF features: {error}");
+            return;
+        }
+    };
+
+    print_bpf_feature(
+        "cgroup socket program type",
+        bpf_feature_state(&output, "program_type", "cgroup_sock"),
+    );
+    print_bpf_feature(
+        "tc action program type",
+        bpf_feature_state(&output, "program_type", "sched_act"),
+    );
+    print_bpf_feature(
+        "hash map type",
+        bpf_feature_state(&output, "map_type", "hash"),
+    );
+}
+
+fn print_bpf_feature(label: &str, state: Option<bool>) {
+    match state {
+        Some(true) => println!("OK   {label} available"),
+        Some(false) => println!("WARN {label} not available"),
+        None => println!("INFO {label} not reported by bpftool"),
+    }
+}
+
+fn bpf_feature_state(output: &str, kind: &str, name: &str) -> Option<bool> {
+    let available = format!("eBPF {kind} {name} is available");
+    let unavailable = format!("eBPF {kind} {name} is NOT available");
+    output.lines().find_map(|line| {
+        if line.contains(&available) {
+            Some(true)
+        } else if line.contains(&unavailable) {
+            Some(false)
+        } else {
+            None
+        }
+    })
 }
 
 fn socket_cgroupv2_check() {
@@ -875,7 +1311,7 @@ fn desktop_metadata_check() {
     println!("INFO desktop metadata matching available through app-rummage");
 }
 
-fn run_cleanup_netcenter() {
+async fn run_cleanup_netcenter() {
     println!("NetCenter cleanup");
     println!();
 
@@ -891,9 +1327,24 @@ fn run_cleanup_netcenter() {
     };
     println!();
 
+    if let Some(version) = online_daemon_version().await {
+        println!(
+            "WARN netcenterd is online ({version}) and may restore persisted rules after cleanup"
+        );
+        println!(
+            "INFO stop netcenterd or remove the stored rules first when you want cleanup to stay empty"
+        );
+        println!();
+    }
+
     let cmds = CleanupCommands::from_environment();
     let report = cleanup_netcenter(&interface, &cmds);
     print_cleanup_report(&interface, &report);
+}
+
+async fn online_daemon_version() -> Option<String> {
+    let proxy = proxy().await.ok()?;
+    proxy.get_version().await.ok()
 }
 
 fn cleanup_netcenter(interface: &str, cmds: &CleanupCommands) -> Vec<CleanupStep> {
@@ -902,6 +1353,9 @@ fn cleanup_netcenter(interface: &str, cmds: &CleanupCommands) -> Vec<CleanupStep
         CleanupStep::IfbRootQdisc(cleanup_ifb_root_qdisc(cmds)),
         CleanupStep::IfbLink(cleanup_ifb_link(cmds)),
         CleanupStep::IngressQdisc(cleanup_ingress_qdisc(interface, cmds)),
+        CleanupStep::BpfCgroupSocket(cleanup_bpf_cgroup_socket(cmds)),
+        CleanupStep::BpfTcxHook(cleanup_bpf_tcx_hook(interface, cmds)),
+        CleanupStep::BpfPinDir(cleanup_bpf_pin_dir(cmds)),
     ]
 }
 
@@ -927,6 +1381,21 @@ fn print_cleanup_report(interface: &str, report: &[CleanupStep]) {
                 mutation,
                 &format!("removed empty ingress qdisc on {interface}"),
                 "ingress qdisc already absent",
+            ),
+            CleanupStep::BpfCgroupSocket(mutation) => print_mutation(
+                mutation,
+                "detached eBPF socket program from cgroup root",
+                "eBPF socket program already detached from cgroup root",
+            ),
+            CleanupStep::BpfTcxHook(mutation) => print_mutation(
+                mutation,
+                &format!("detached legacy eBPF TCX ingress hook from {interface}"),
+                &format!("legacy eBPF TCX ingress hook already detached from {interface}"),
+            ),
+            CleanupStep::BpfPinDir(mutation) => print_mutation(
+                mutation,
+                "removed BPF pin directory",
+                "BPF pin directory already absent",
             ),
         }
     }
@@ -975,6 +1444,79 @@ fn cleanup_ingress_qdisc(interface: &str, cmds: &CleanupCommands) -> Mutation {
     }
 }
 
+fn cleanup_bpf_cgroup_socket(cmds: &CleanupCommands) -> Mutation {
+    let cgroup_root_str = cmds.cgroup_root.to_string_lossy();
+    let program_ids = match cmds.bpftool_output(&["cgroup", "show", &cgroup_root_str]) {
+        Ok(output) => attached_program_ids(&output, BPF_SOCKET_PROGRAM_NAME),
+        Err(error) => return Mutation::Error(error),
+    };
+
+    if program_ids.is_empty() {
+        return Mutation::Absent;
+    }
+
+    let mut applied_count = 0;
+    for program_id in program_ids {
+        let program_id_str = program_id.to_string();
+        let args = [
+            "cgroup",
+            "detach",
+            &cgroup_root_str,
+            "cgroup_inet_sock_create",
+            "id",
+            &program_id_str,
+        ];
+        match cmds.bpftool_mutation(&args) {
+            Mutation::Applied => applied_count += 1,
+            Mutation::Absent => {}
+            mutation => return mutation,
+        }
+    }
+
+    if applied_count > 0 {
+        Mutation::Applied
+    } else {
+        Mutation::Absent
+    }
+}
+
+fn cleanup_bpf_tcx_hook(interface: &str, cmds: &CleanupCommands) -> Mutation {
+    let attached = match cmds.bpftool_output(&["net", "show", "dev", interface]) {
+        Ok(output) => bpf_attachment_present(&output, BPF_LEGACY_TCX_PROGRAM_NAME),
+        Err(error) => return Mutation::Error(error),
+    };
+
+    if !attached {
+        return Mutation::Absent;
+    }
+
+    cmds.bpftool_mutation(&["net", "detach", "tcx_ingress", "dev", interface])
+}
+
+fn cleanup_bpf_pin_dir(cmds: &CleanupCommands) -> Mutation {
+    if !cmds.pin_dir.exists() {
+        return Mutation::Absent;
+    }
+    match fs::remove_dir_all(&cmds.pin_dir) {
+        Ok(_) => Mutation::Applied,
+        Err(error) => {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                Mutation::Absent
+            } else if error.kind() == std::io::ErrorKind::PermissionDenied {
+                Mutation::Warning(format!(
+                    "failed to remove BPF pin directory {}: permission denied; run with sudo",
+                    cmds.pin_dir.display()
+                ))
+            } else {
+                Mutation::Error(format!(
+                    "failed to remove BPF pin directory {}: {error}",
+                    cmds.pin_dir.display()
+                ))
+            }
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Mutation {
     Applied,
@@ -989,7 +1531,7 @@ fn mutation_result(command: &str, args: &[&str]) -> Mutation {
         Ok(output) if output.status.success() => Mutation::Applied,
         Ok(output) => {
             let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
-            if stderr.contains("cannot find") || stderr.contains("no such") {
+            if is_absent_mutation_error(&stderr) {
                 Mutation::Absent
             } else if stderr.contains("permission denied")
                 || stderr.contains("operation not permitted")
@@ -1008,6 +1550,16 @@ fn mutation_result(command: &str, args: &[&str]) -> Mutation {
         }
         Err(error) => Mutation::Error(format!("failed to run {command}: {error}")),
     }
+}
+
+fn is_absent_mutation_error(stderr: &str) -> bool {
+    stderr.contains("cannot find")
+        || stderr.contains("no such")
+        || stderr.contains("does not exist")
+        || stderr.contains("doesn't exist")
+        || stderr.contains("doesn't exists")
+        || stderr.contains("not found")
+        || stderr.contains("invalid handle")
 }
 
 #[tokio::main]
@@ -1123,7 +1675,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 run_capabilities();
             }
             Some(DoctorCommand::CleanupNetcenter) => {
-                run_cleanup_netcenter();
+                run_cleanup_netcenter().await;
             }
             None => {
                 run_doctor(verbose).await;
@@ -1162,6 +1714,20 @@ mod tests {
     #[test]
     fn skips_application_download_summary_without_classes() {
         assert_eq!(application_download_traffic_summary(&[]), None);
+    }
+
+    #[test]
+    fn treats_common_cleanup_errors_as_absent() {
+        for stderr in [
+            "Cannot find filter",
+            "No such file or directory",
+            "Error: Parent Qdisc doesn't exists.",
+            "Error: Invalid handle.",
+            "Device does not exist",
+            "object not found",
+        ] {
+            assert!(is_absent_mutation_error(&stderr.to_lowercase()), "{stderr}");
+        }
     }
 
     fn class_stat(classid: &str, bytes: u64, packets: u64) -> netcenter_core::AppUploadClassStat {
@@ -1208,6 +1774,45 @@ mod tests {
         script_path.to_string_lossy().into_owned()
     }
 
+    fn create_bpf_pin(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "").unwrap();
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn make_fake_bpftool(
+        temp_dir: &Path,
+        args_file: &Path,
+        cgroup_show_stdout: &str,
+        net_show_stdout: &str,
+    ) -> String {
+        let script_path = temp_dir.join("fake-bpftool");
+        let args_path = args_file.display();
+        let escaped_cgroup = cgroup_show_stdout.replace('\'', "'\\''");
+        let escaped_net = net_show_stdout.replace('\'', "'\\''");
+        fs::write(
+            &script_path,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{args_path}'\n\
+                 case \"$*\" in\n\
+                   *cgroup\\ show*) printf '%s\\n' '{escaped_cgroup}' ;;\n\
+                   *net\\ show*) printf '%s\\n' '{escaped_net}' ;;\n\
+                 esac\nexit 0\n"
+            ),
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&script_path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&script_path, permissions).unwrap();
+        script_path.to_string_lossy().into_owned()
+    }
+
     #[test]
     fn cleanup_removes_all_netcenter_artifacts_in_order() {
         let temp_dir =
@@ -1215,16 +1820,33 @@ mod tests {
         fs::create_dir_all(&temp_dir).unwrap();
         let tc_args = temp_dir.join("tc-args");
         let ip_args = temp_dir.join("ip-args");
+        let bpftool_args = temp_dir.join("bpftool-args");
 
         let tc_path = make_fake_tc(&temp_dir, &tc_args, "");
         let ip_path = make_fake_ip(&temp_dir, &ip_args);
+        let bpftool_path = make_fake_bpftool(
+            &temp_dir,
+            &bpftool_args,
+            "41 egress multi netcenter_mark_socket",
+            "netcenter_ingress_mark",
+        );
+
+        let pin_dir = temp_dir.join("bpf-pin");
+        fs::create_dir_all(&pin_dir).unwrap();
+        let cgroup_root = temp_dir.join("cgroup-root");
+        fs::create_dir_all(&cgroup_root).unwrap();
+
         let cmds = CleanupCommands {
             tc: tc_path,
             ip: ip_path,
+            bpftool: bpftool_path,
+            pin_dir: pin_dir.clone(),
+            cgroup_root: cgroup_root.clone(),
         };
 
         let report = cleanup_netcenter("wlan0", &cmds);
         let tc_log = fs::read_to_string(&tc_args).unwrap();
+        let bpftool_log = fs::read_to_string(&bpftool_args).unwrap();
 
         // All steps should be Applied
         assert!(
@@ -1246,6 +1868,21 @@ mod tests {
             matches!(&report[3], CleanupStep::IngressQdisc(Mutation::Applied)),
             "ingress qdisc: {:?}",
             report[3]
+        );
+        assert!(
+            matches!(&report[4], CleanupStep::BpfCgroupSocket(Mutation::Applied)),
+            "bpf cgroup socket: {:?}",
+            report[4]
+        );
+        assert!(
+            matches!(&report[5], CleanupStep::BpfTcxHook(Mutation::Applied)),
+            "bpf tcx hook: {:?}",
+            report[5]
+        );
+        assert!(
+            matches!(&report[6], CleanupStep::BpfPinDir(Mutation::Applied)),
+            "bpf pin dir: {:?}",
+            report[6]
         );
 
         // Verify command order in tc log
@@ -1275,6 +1912,14 @@ mod tests {
             "filter show must happen before ingress del"
         );
 
+        // Verify bpftool detach commands
+        assert!(bpftool_log.contains("cgroup detach"));
+        assert!(bpftool_log.contains("cgroup_inet_sock_create id 41"));
+        assert!(bpftool_log.contains("net detach tcx_ingress dev wlan0"));
+
+        // Verify pin dir was deleted
+        assert!(!pin_dir.exists());
+
         fs::remove_dir_all(temp_dir).unwrap();
     }
 
@@ -1285,13 +1930,22 @@ mod tests {
         fs::create_dir_all(&temp_dir).unwrap();
         let tc_args = temp_dir.join("tc-args");
         let ip_args = temp_dir.join("ip-args");
+        let bpftool_args = temp_dir.join("bpftool-args");
 
         // filter show returns output, simulating other filters present
         let tc_path = make_fake_tc(&temp_dir, &tc_args, "filter protocol ip pref 1 bpf chain 0");
         let ip_path = make_fake_ip(&temp_dir, &ip_args);
+        let bpftool_path = make_fake_bpftool(&temp_dir, &bpftool_args, "", "");
+
+        let pin_dir = temp_dir.join("bpf-pin");
+        let cgroup_root = temp_dir.join("cgroup-root");
+
         let cmds = CleanupCommands {
             tc: tc_path,
             ip: ip_path,
+            bpftool: bpftool_path,
+            pin_dir,
+            cgroup_root,
         };
 
         let report = cleanup_netcenter("wlan0", &cmds);
@@ -1325,6 +1979,7 @@ mod tests {
         fs::create_dir_all(&temp_dir).unwrap();
         let tc_args = temp_dir.join("tc-args");
         let ip_args = temp_dir.join("ip-args");
+        let bpftool_args = temp_dir.join("bpftool-args");
 
         let script_path = temp_dir.join("fake-tc");
         let args_path = tc_args.display();
@@ -1334,9 +1989,9 @@ mod tests {
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{args_path}'\n\
                  case \"$*\" in\n\
                    *filter\\ show*) exit 0 ;;\n\
-                   *filter\\ del*) echo 'Cannot find filter' >&2 ; exit 1 ;;\n\
+                   *filter\\ del*) echo \"Error: Parent Qdisc doesn't exists.\" >&2 ; exit 1 ;;\n\
                    *qdisc\\ del\\ dev\\ ifb-netcenter*) echo 'Cannot find qdisc' >&2 ; exit 1 ;;\n\
-                   *qdisc\\ del\\ dev\\ wlan0*) echo 'No such file or directory' >&2 ; exit 1 ;;\n\
+                   *qdisc\\ del\\ dev\\ wlan0*) echo 'Error: Invalid handle.' >&2 ; exit 1 ;;\n\
                  esac\nexit 0\n"
             ),
         )
@@ -1359,9 +2014,17 @@ mod tests {
         permissions.set_mode(0o755);
         fs::set_permissions(&script_path, permissions).unwrap();
 
+        let bpftool_path = make_fake_bpftool(&temp_dir, &bpftool_args, "", "");
+
+        let pin_dir = temp_dir.join("bpf-pin-nonexistent");
+        let cgroup_root = temp_dir.join("cgroup-root");
+
         let cmds = CleanupCommands {
             tc: temp_dir.join("fake-tc").to_string_lossy().into_owned(),
             ip: temp_dir.join("fake-ip").to_string_lossy().into_owned(),
+            bpftool: bpftool_path,
+            pin_dir,
+            cgroup_root,
         };
 
         let report = cleanup_netcenter("wlan0", &cmds);
@@ -1385,6 +2048,21 @@ mod tests {
             matches!(&report[3], CleanupStep::IngressQdisc(Mutation::Absent)),
             "ingress qdisc: {:?}",
             report[3]
+        );
+        assert!(
+            matches!(&report[4], CleanupStep::BpfCgroupSocket(Mutation::Absent)),
+            "bpf cgroup socket: {:?}",
+            report[4]
+        );
+        assert!(
+            matches!(&report[5], CleanupStep::BpfTcxHook(Mutation::Absent)),
+            "bpf tcx hook: {:?}",
+            report[5]
+        );
+        assert!(
+            matches!(&report[6], CleanupStep::BpfPinDir(Mutation::Absent)),
+            "bpf pin dir: {:?}",
+            report[6]
         );
 
         fs::remove_dir_all(temp_dir).unwrap();
@@ -1417,6 +2095,112 @@ mod tests {
     }
 
     #[test]
+    fn detects_clang_bpf_target() {
+        let targets = "\
+  aarch64    - AArch64 (little endian)
+  bpf        - BPF (host endian)
+  x86        - 32-bit X86: Pentium-Pro and above\n";
+
+        assert!(clang_supports_bpf_target(targets));
+        assert!(!clang_supports_bpf_target("x86 - 32-bit X86\n"));
+    }
+
+    #[test]
+    fn parses_bpftool_feature_state() {
+        let output = "\
+eBPF program_type sched_act is available
+eBPF program_type cgroup_sock is NOT available
+eBPF map_type hash is available\n";
+
+        assert_eq!(
+            bpf_feature_state(output, "program_type", "sched_act"),
+            Some(true)
+        );
+        assert_eq!(
+            bpf_feature_state(output, "program_type", "cgroup_sock"),
+            Some(false)
+        );
+        assert_eq!(bpf_feature_state(output, "map_type", "hash"), Some(true));
+        assert_eq!(bpf_feature_state(output, "map_type", "array"), None);
+    }
+
+    #[test]
+    fn detects_application_download_flower_classification_filter() {
+        let output = "filter protocol ip pref 49170 flower chain 0 handle 0x1 classid 4e44:100";
+
+        assert_eq!(
+            application_download_classification_filter_state(output),
+            DiagnosticState::Ok
+        );
+    }
+
+    #[test]
+    fn detects_application_download_fw_classification_filter() {
+        let output =
+            "filter protocol all pref 49169 fw chain 0 handle 0x4e431234 classid 4e44:1234";
+
+        assert_eq!(
+            application_download_classification_filter_state(output),
+            DiagnosticState::Ok
+        );
+    }
+
+    #[test]
+    fn detects_complete_bpf_pin_status() {
+        let temp_dir = temp_dir("ctl-bpf-complete");
+        create_bpf_pin(&bpf_socket_program_pin(&temp_dir));
+        create_bpf_pin(&bpf_ingress_program_pin(&temp_dir));
+        create_bpf_pin(&bpf_cgroup_mark_map_pin(&temp_dir));
+
+        assert_eq!(bpf_pin_status(&temp_dir), BpfPinStatus::Complete);
+        fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn detects_absent_bpf_pin_status() {
+        let temp_dir = temp_dir("ctl-bpf-absent");
+
+        assert_eq!(bpf_pin_status(&temp_dir), BpfPinStatus::Absent);
+        fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn detects_partial_bpf_pin_status() {
+        let temp_dir = temp_dir("ctl-bpf-partial");
+        create_bpf_pin(&bpf_socket_program_pin(&temp_dir));
+
+        match bpf_pin_status(&temp_dir) {
+            BpfPinStatus::Partial(missing) => {
+                assert_eq!(missing.len(), 2);
+                assert!(
+                    missing
+                        .iter()
+                        .any(|path| path.contains(BPF_INGRESS_ACTION_PROGRAM_NAME))
+                );
+                assert!(
+                    missing
+                        .iter()
+                        .any(|path| path.contains(BPF_CGROUP_MARK_MAP_NAME))
+                );
+            }
+            other => panic!("expected partial pin status, got {other:?}"),
+        }
+        fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn detects_bpf_attachment_by_program_name() {
+        assert!(bpf_attachment_present(
+            "91: sched_cls name netcenter_ingress_mark tag abc",
+            BPF_LEGACY_TCX_PROGRAM_NAME
+        ));
+        assert!(!bpf_attachment_present(
+            "91: sched_cls name other_program tag abc",
+            BPF_LEGACY_TCX_PROGRAM_NAME
+        ));
+    }
+
+    #[test]
     fn recognizes_cgroup_v2_self_line() {
         assert!(is_cgroup_v2_self(
             "0::/user.slice/user-1000.slice/session-1.scope\n"
@@ -1428,5 +2212,19 @@ mod tests {
         assert!(!is_cgroup_v2_self(
             "12:pids:/user.slice/user-1000.slice/session-1.scope\n"
         ));
+    }
+
+    #[test]
+    fn test_get_backend_status() {
+        assert_eq!(get_backend_status(false, false), "INFO Backend: inactive");
+        assert_eq!(get_backend_status(true, false), "INFO Backend: inactive");
+        assert_eq!(
+            get_backend_status(false, true),
+            "OK   Backend: Legacy flower filters"
+        );
+        assert_eq!(
+            get_backend_status(true, true),
+            "OK   Backend: eBPF action + fw filters"
+        );
     }
 }

@@ -18,6 +18,12 @@ lint:
 fmt:
     cargo fmt --all
 
+# Build the eBPF download-marking spike object
+build-bpf-mark:
+    mkdir -p target/bpf
+    clang -O2 -g -target bpf -c bpf/netcenter_mark.bpf.c -o target/bpf/netcenter_mark.bpf.o
+    llvm-objdump -h target/bpf/netcenter_mark.bpf.o
+
 # Run the Libadwaita desktop GUI
 run-ui:
     cargo run -p netcenter-ui

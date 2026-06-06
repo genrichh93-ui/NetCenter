@@ -46,18 +46,18 @@ upload shaping.
 
 ## Retained Experiment
 
-`bpf/netcenter.bpf.c` contains an accounting-only cgroup v2 eBPF experiment. It
-is not loaded by the production daemon and does not enforce limits.
+`bpf/netcenter_mark.bpf.c` contains the current experimental cgroup/socket
+download marker. It is loaded only when `NETCENTER_EXPERIMENTAL_BPF_DOWNLOAD=1`
+is set and is still paired with legacy flower filters while accuracy is tested.
 
-## Not Implemented Yet
+## Not Proven Yet
 
-- per-application download control
-- TCX attachment
-- BPF map pinning and adoption
+- per-application download accuracy across common applications
+- BPF map pinning and stale-attachment adoption
 - interface-change reconciliation
 
-These features must be added incrementally and accompanied by reproducible
-tests before the UI presents them as active.
+These features must be accompanied by reproducible tests before the UI presents
+them as production-ready.
 
 ## Application Enforcement
 

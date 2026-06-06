@@ -20,10 +20,12 @@ The current vertical prototype supports these real operations:
 - inspect daemon, default route, `tc`, `ip`, qdisc, ingress, and IFB state with
   `netcenterctl doctor`
 
-The daemon rejects unsupported rules. Per-application download limits, eBPF map
-pinning, and TCX attachment are planned but not implemented.
-Download shaping is labeled experimental because host-side ingress control is
-best effort, especially for UDP and QUIC traffic.
+The daemon rejects unsupported rules. Per-application download limits are
+currently experimental: the daemon can combine cgroup socket marks, a classic
+tc BPF action in the IFB redirect path, HTB classes, and legacy flower filters
+when `NETCENTER_EXPERIMENTAL_BPF_DOWNLOAD=1` is set. Download shaping remains
+labeled experimental while this backend is tested against short-lived flows and
+UDP/QUIC traffic.
 
 Global upload shaping and per-application upload shaping are mutually exclusive
 because both need to own the default interface root qdisc. Global download
@@ -38,7 +40,7 @@ the desktop UI. Mutating calls are authorized server-side with polkit.
 - `netcenterd`: privileged system-bus daemon and traffic-control application
 - `netcenterctl`: root-only CLI for the supported daemon operation
 - `netcenter-ui`: native status UI and global upload-limit control
-- `bpf/`: accounting experiment retained for later integration
+- `bpf/`: eBPF experiments retained for backend integration
 
 ## Development
 
@@ -46,6 +48,7 @@ the desktop UI. Mutating calls are authorized server-side with polkit.
 just check
 just test
 just lint
+just build-bpf-mark
 ```
 
 `netcenterd` is intentionally root-only during this development phase. A plain

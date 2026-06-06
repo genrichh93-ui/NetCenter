@@ -38,6 +38,7 @@ pub struct ApplicationDownloadPlanEntry {
     pub identity: AppIdentity,
     pub display_name: String,
     pub bytes_per_second: u64,
+    pub cgroup_paths: Vec<String>,
     pub flows: Vec<ApplicationSocketFlow>,
 }
 
@@ -397,33 +398,14 @@ fn application_upload_plan(
             continue;
         }
 
-        let mut raw_cgroup_paths = application
-            .processes
-            .iter()
-            .map(|process| process.cgroup_path.trim())
-            .filter(|path| !path.is_empty())
-            .map(ToOwned::to_owned)
-            .collect::<Vec<_>>();
-        if !application.cgroup_path.trim().is_empty() {
-            raw_cgroup_paths.push(application.cgroup_path.clone());
-        }
-        let mut cgroup_paths = raw_cgroup_paths
-            .iter()
-            .filter(|path| !is_broad_user_app_slice_cgroup(path))
-            .cloned()
-            .collect::<Vec<_>>();
-        cgroup_paths.sort();
-        cgroup_paths.dedup();
-        let mut skipped_broad_cgroup_paths = raw_cgroup_paths
-            .iter()
-            .filter(|path| is_broad_user_app_slice_cgroup(path))
-            .cloned()
-            .collect::<Vec<_>>();
-        skipped_broad_cgroup_paths.sort();
-        skipped_broad_cgroup_paths.dedup();
+        let ApplicationCgroupPaths {
+            precise: cgroup_paths,
+            broad: skipped_broad_cgroup_paths,
+            raw,
+        } = application_cgroup_paths(application);
 
         if cgroup_paths.is_empty() {
-            let reason = if raw_cgroup_paths.is_empty() {
+            let reason = if raw.is_empty() {
                 ApplicationUploadPlanSkipReason::MissingCgroupPath
             } else {
                 ApplicationUploadPlanSkipReason::NoPreciseCgroupPath
@@ -506,7 +488,8 @@ fn application_download_plan(
             .collect::<Vec<_>>();
         rule_flows.sort();
         rule_flows.dedup();
-        if rule_flows.is_empty() {
+        let cgroup_paths = application_cgroup_paths(application).precise;
+        if rule_flows.is_empty() && cgroup_paths.is_empty() {
             skipped.push(skip(ApplicationDownloadPlanSkipReason::NoMatchingFlows));
             continue;
         }
@@ -516,6 +499,7 @@ fn application_download_plan(
             identity: identity.clone(),
             display_name: application.display_name.clone(),
             bytes_per_second,
+            cgroup_paths,
             flows: rule_flows,
         });
     }
@@ -601,6 +585,50 @@ fn matching_application_rule_ids(identity: &AppIdentity, rules: &[Rule]) -> Vec<
 fn is_broad_user_app_slice_cgroup(path: &str) -> bool {
     let normalized = path.trim().trim_start_matches('/').trim_end_matches('/');
     normalized == "app.slice" || normalized.ends_with("/app.slice")
+}
+
+struct ApplicationCgroupPaths {
+    raw: Vec<String>,
+    precise: Vec<String>,
+    broad: Vec<String>,
+}
+
+fn application_cgroup_paths(application: &ApplicationSnapshot) -> ApplicationCgroupPaths {
+    let mut raw = application
+        .processes
+        .iter()
+        .map(|process| process.cgroup_path.trim())
+        .filter(|path| !path.is_empty())
+        .map(ToOwned::to_owned)
+        .collect::<Vec<_>>();
+    if !application.cgroup_path.trim().is_empty() {
+        raw.push(application.cgroup_path.clone());
+    }
+
+    raw.sort();
+    raw.dedup();
+
+    let mut precise = raw
+        .iter()
+        .filter(|path| !is_broad_user_app_slice_cgroup(path))
+        .cloned()
+        .collect::<Vec<_>>();
+    precise.sort();
+    precise.dedup();
+
+    let mut broad = raw
+        .iter()
+        .filter(|path| is_broad_user_app_slice_cgroup(path))
+        .cloned()
+        .collect::<Vec<_>>();
+    broad.sort();
+    broad.dedup();
+
+    ApplicationCgroupPaths {
+        raw,
+        precise,
+        broad,
+    }
 }
 
 #[cfg(test)]
@@ -1031,6 +1059,9 @@ mod tests {
                 identity,
                 display_name: "Example".to_string(),
                 bytes_per_second: 2048,
+                cgroup_paths: vec![
+                    "/user.slice/user-1000.slice/app.slice/app-example.scope".to_string(),
+                ],
                 flows: vec![socket_flow(40_000, 443)],
             }]
         );
@@ -1058,13 +1089,16 @@ mod tests {
                 identity,
                 display_name: "Example".to_string(),
                 bytes_per_second: 2048,
+                cgroup_paths: vec![
+                    "/user.slice/user-1000.slice/app.slice/app-example.scope".to_string(),
+                ],
                 flows: vec![socket_flow(40_000, 443)],
             }]
         );
     }
 
     #[test]
-    fn skips_application_download_rule_without_socket_flows() {
+    fn plans_application_download_rule_from_cgroup_before_socket_flows_exist() {
         let identity = AppIdentity::DesktopId("org.example.App".to_string());
         let applications = vec![application_snapshot(identity.clone())];
         let rules = vec![application_rule(
@@ -1076,13 +1110,18 @@ mod tests {
 
         let plan = CgroupApplicationEnforcer.download_plan(&applications, &[], &rules);
 
-        assert_eq!(plan.entries, Vec::new());
+        assert_eq!(plan.skipped, Vec::new());
         assert_eq!(
-            plan.skipped,
-            vec![ApplicationDownloadPlanSkip {
+            plan.entries,
+            vec![ApplicationDownloadPlanEntry {
                 rule_id: "application-download-desktop://org.example.App".to_string(),
                 identity,
-                reason: ApplicationDownloadPlanSkipReason::NoMatchingFlows,
+                display_name: "Example".to_string(),
+                bytes_per_second: 2048,
+                cgroup_paths: vec![
+                    "/user.slice/user-1000.slice/app.slice/app-example.scope".to_string(),
+                ],
+                flows: Vec::new(),
             }]
         );
     }

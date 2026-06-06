@@ -3,11 +3,14 @@ use crate::application_enforcement::{
     CgroupApplicationEnforcer,
 };
 use crate::applications::collect_application_state;
+use crate::bpf_backend::{BpfBackend, BpfCgroupMarkEntry};
 use crate::state::{
     DaemonState, GLOBAL_DOWNLOAD_RULE_ID, GLOBAL_UPLOAD_RULE_ID, validate_supported_rule,
 };
 use crate::telemetry::ApplicationTrafficSampler;
-use crate::traffic_control::{TrafficControl, default_interface};
+use crate::traffic_control::{
+    TrafficControl, application_download_cgroup_marks, default_interface,
+};
 use netcenter_core::{ApplicationSnapshot, Direction, Rule, RuleTarget};
 use std::process::Command;
 use std::sync::Arc;
@@ -59,6 +62,7 @@ pub struct NetCenterManager {
     pub application_download_signature: ApplicationDownloadSignatureCache,
     pub application_cache: SharedApplicationSnapshotCache,
     pub traffic_control: TrafficControl,
+    pub bpf_download_backend: Option<BpfBackend>,
 }
 
 #[derive(Default)]
@@ -116,6 +120,7 @@ pub(crate) fn application_download_signature(
             identity: entry.identity.clone(),
             display_name: String::new(),
             bytes_per_second: entry.bytes_per_second,
+            cgroup_paths: entry.cgroup_paths.clone(),
             flows: entry.flows.clone(),
         })
         .collect()
@@ -144,6 +149,7 @@ fn active_global_limit(rules: &[netcenter_core::Rule], direction: Direction) -> 
 pub(crate) fn spawn_application_snapshot_sampler(
     state: Arc<Mutex<DaemonState>>,
     traffic_control: TrafficControl,
+    bpf_download_backend: Option<BpfBackend>,
     application_upload_signature_cache: ApplicationUploadSignatureCache,
     application_download_signature_cache: ApplicationDownloadSignatureCache,
     application_cache: SharedApplicationSnapshotCache,
@@ -161,6 +167,7 @@ pub(crate) fn spawn_application_snapshot_sampler(
             };
 
             let traffic_control = traffic_control.clone();
+            let bpf_download_backend = bpf_download_backend.clone();
             let application_upload_signature_cache = application_upload_signature_cache.clone();
             let application_download_signature_cache = application_download_signature_cache.clone();
             let telemetry = telemetry.clone();
@@ -168,6 +175,7 @@ pub(crate) fn spawn_application_snapshot_sampler(
                 sample_application_snapshot(
                     rules,
                     traffic_control,
+                    bpf_download_backend,
                     application_upload_signature_cache,
                     application_download_signature_cache,
                     telemetry,
@@ -201,6 +209,7 @@ pub(crate) fn spawn_application_snapshot_sampler(
 fn sample_application_snapshot(
     rules: Vec<Rule>,
     traffic_control: TrafficControl,
+    bpf_download_backend: Option<BpfBackend>,
     application_upload_signature_cache: ApplicationUploadSignatureCache,
     application_download_signature_cache: ApplicationDownloadSignatureCache,
     telemetry: SharedTrafficSampler,
@@ -221,6 +230,7 @@ fn sample_application_snapshot(
     if let Err(error) = reconcile_application_download(
         &enforcer,
         &traffic_control,
+        bpf_download_backend.as_ref(),
         &application_download_signature_cache,
         &applications,
         &collected.download_flows,
@@ -286,6 +296,7 @@ fn reconcile_application_upload(
 fn reconcile_application_download(
     enforcer: &CgroupApplicationEnforcer,
     traffic_control: &TrafficControl,
+    bpf_download_backend: Option<&BpfBackend>,
     application_download_signature_cache: &ApplicationDownloadSignatureCache,
     applications: &[ApplicationSnapshot],
     flows: &[ApplicationFlowSnapshot],
@@ -306,10 +317,38 @@ fn reconcile_application_download(
             Some(limit) => traffic_control.apply_global_download(limit).map(|_| ())?,
             None => traffic_control.clear_application_download().map(|_| ())?,
         }
+        sync_application_download_bpf(bpf_download_backend, &[])?;
     } else {
         traffic_control.refresh_application_download(&plan, global_download_limit)?;
+        sync_application_download_bpf(bpf_download_backend, &plan.entries)?;
     }
     *cached_signature = Some(signature);
+    Ok(())
+}
+
+pub(crate) fn sync_application_download_bpf(
+    backend: Option<&BpfBackend>,
+    entries: &[ApplicationDownloadPlanEntry],
+) -> Result<(), String> {
+    let Some(backend) = backend else {
+        return Ok(());
+    };
+    let marks = application_download_cgroup_marks(entries)?;
+    let bpf_entries = marks
+        .iter()
+        .map(|mark| BpfCgroupMarkEntry {
+            cgroup_path: mark.cgroup_path.clone(),
+            mark: mark.mark,
+        })
+        .collect::<Vec<_>>();
+    let report = backend.sync_cgroup_mark_map(&bpf_entries)?;
+    println!(
+        "netcenterd: synced application download eBPF marks: {} updated, {} deleted",
+        report.updated_entries, report.deleted_entries
+    );
+    for skipped in report.skipped_missing_cgroups {
+        eprintln!("netcenterd: skipped application download eBPF cgroup {skipped}");
+    }
     Ok(())
 }
 
@@ -455,6 +494,14 @@ impl NetCenterManager {
                     .apply_application_download(&download_plan, global_download_limit)
                 {
                     Ok(result) => {
+                        if let Err(error) = sync_application_download_bpf(
+                            self.bpf_download_backend.as_ref(),
+                            &download_plan.entries,
+                        ) {
+                            eprintln!(
+                                "netcenterd: could not sync application download eBPF marks: {error}"
+                            );
+                        }
                         self.remember_application_download_signature(&download_plan.entries)?;
                         println!(
                             "netcenterd: applied application download limits on {}",
@@ -481,6 +528,13 @@ impl NetCenterManager {
                     })?;
                     return Err(zbus::fdo::Error::Failed(error));
                 }
+                if let Err(error) =
+                    sync_application_download_bpf(self.bpf_download_backend.as_ref(), &[])
+                {
+                    eprintln!(
+                        "netcenterd: could not clear application download eBPF marks: {error}"
+                    );
+                }
                 self.remember_application_download_signature(&[])?;
             } else {
                 if let Err(error) = self.traffic_control.clear_application_download() {
@@ -491,6 +545,13 @@ impl NetCenterManager {
                         ))
                     })?;
                     return Err(zbus::fdo::Error::Failed(error));
+                }
+                if let Err(error) =
+                    sync_application_download_bpf(self.bpf_download_backend.as_ref(), &[])
+                {
+                    eprintln!(
+                        "netcenterd: could not clear application download eBPF marks: {error}"
+                    );
                 }
                 self.remember_application_download_signature(&[])?;
             }
@@ -537,6 +598,14 @@ impl NetCenterManager {
                     .apply_application_download(&download_plan, Some(bytes_per_second))
                 {
                     Ok(result) => {
+                        if let Err(error) = sync_application_download_bpf(
+                            self.bpf_download_backend.as_ref(),
+                            &download_plan.entries,
+                        ) {
+                            eprintln!(
+                                "netcenterd: could not sync application download eBPF marks: {error}"
+                            );
+                        }
                         self.remember_application_download_signature(&download_plan.entries)?;
                         println!(
                             "netcenterd: applied global {direction} limit on {}",
@@ -660,6 +729,12 @@ impl NetCenterManager {
                 })?;
                 return Err(zbus::fdo::Error::Failed(error));
             }
+            if let Err(error) = sync_application_download_bpf(
+                self.bpf_download_backend.as_ref(),
+                &download_plan.entries,
+            ) {
+                eprintln!("netcenterd: could not sync application download eBPF marks: {error}");
+            }
             self.remember_application_download_signature(&download_plan.entries)?;
             println!(
                 "netcenterd: removed stored application rule {}",
@@ -706,6 +781,14 @@ impl NetCenterManager {
                         ))
                     })?;
                     return Err(zbus::fdo::Error::Failed(error));
+                }
+                if let Err(error) = sync_application_download_bpf(
+                    self.bpf_download_backend.as_ref(),
+                    &download_plan.entries,
+                ) {
+                    eprintln!(
+                        "netcenterd: could not sync application download eBPF marks: {error}"
+                    );
                 }
                 self.remember_application_download_signature(&download_plan.entries)?;
                 println!(

@@ -37,7 +37,7 @@ The repository does not currently contain reproducible measurements for:
 
 - shaping accuracy or CPU overhead
 - reproducible per-application HTB shaping measurements
-- TCX classifier attachment
+- classic tc BPF-action marking in the IFB redirect path
 - UDP, QUIC, VPN, Wi-Fi, and Ethernet behavior comparisons
 
 Those experiments remain M1 work. Do not publish accuracy percentages or mark

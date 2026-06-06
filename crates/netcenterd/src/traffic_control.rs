@@ -2,11 +2,13 @@ use crate::application_enforcement::{
     ApplicationDownloadPlan, ApplicationDownloadPlanEntry, ApplicationSocketFlow,
     ApplicationUploadPlan, ApplicationUploadPlanEntry, TransportProtocol,
 };
+use crate::bpf_backend::{DEFAULT_PIN_DIR as DEFAULT_BPF_PIN_DIR, INGRESS_ACTION_PROGRAM_NAME};
 use crate::state::{DaemonState, validate_global_rule};
 use netcenter_core::{DiagnosticState, Direction, RuleTarget, ServiceDiagnostics};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::thread;
 use std::time::Duration;
@@ -14,6 +16,7 @@ use std::time::Duration;
 pub const DOWNLOAD_IFB: &str = "ifb-netcenter";
 pub const DOWNLOAD_FILTER_PREF: &str = "49152";
 pub const APP_UPLOAD_FILTER_PREF: &str = "49160";
+pub const APP_DOWNLOAD_FW_FILTER_PREF: &str = "49169";
 pub const APP_DOWNLOAD_FILTER_PREF: &str = "49170";
 const APP_DOWNLOAD_STAGING_FILTER_PREF: &str = "49171";
 const APP_UPLOAD_QDISC_HANDLE: &str = "4e43:";
@@ -24,9 +27,14 @@ const APP_DOWNLOAD_CLASS_MAJOR: &str = "4e44";
 const APP_DOWNLOAD_PARENT_CLASS: &str = "4e44:1";
 const APP_DOWNLOAD_DEFAULT_CLASS: &str = "4e44:2";
 const APP_DOWNLOAD_DEFAULT_MINOR: &str = "2";
+const APP_DOWNLOAD_CLASS_QUANTUM_BYTES: &str = "1514";
 const APP_UPLOAD_NFT_TABLE: &str = "netcenter";
 const APP_UPLOAD_NFT_CHAIN: &str = "app_upload";
 const APP_UPLOAD_MARK_BASE: u32 = 0x4e43_0000;
+// The experimental BPF object currently accepts the 0x4e43 mark family. Upload
+// and download classification happen on different devices, so sharing the mark
+// family is safe for this prototype.
+const APP_DOWNLOAD_MARK_BASE: u32 = 0x4e43_0000;
 const APP_UPLOAD_MIN_CLASS_MINOR: u16 = 0x100;
 const APP_UPLOAD_MAX_CLASS_MINOR: u16 = 0xfffe;
 const APP_UPLOAD_UNLIMITED_BITS_PER_SECOND: &str = "1000000000000bit";
@@ -52,7 +60,16 @@ struct ApplicationUploadClassifier<'a> {
 
 struct ApplicationDownloadClassifier<'a> {
     entry: &'a ApplicationDownloadPlanEntry,
+    mark: u32,
     classid: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplicationDownloadCgroupMark {
+    pub rule_id: String,
+    pub cgroup_path: String,
+    pub mark: u32,
+    pub classid: String,
 }
 
 #[derive(Clone)]
@@ -60,6 +77,8 @@ pub struct TrafficControl {
     tc_binary: String,
     ip_binary: String,
     nft_binary: String,
+    experimental_bpf_download: bool,
+    bpf_pin_dir: PathBuf,
 }
 
 impl TrafficControl {
@@ -68,6 +87,14 @@ impl TrafficControl {
             tc_binary: std::env::var("NETCENTER_TC").unwrap_or_else(|_| "tc".to_string()),
             ip_binary: std::env::var("NETCENTER_IP").unwrap_or_else(|_| "ip".to_string()),
             nft_binary: std::env::var("NETCENTER_NFT").unwrap_or_else(|_| "nft".to_string()),
+            experimental_bpf_download: std::env::var("NETCENTER_EXPERIMENTAL_BPF_DOWNLOAD")
+                .ok()
+                .is_some_and(|value| {
+                    matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "on")
+                }),
+            bpf_pin_dir: std::env::var("NETCENTER_BPF_PIN_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| PathBuf::from(DEFAULT_BPF_PIN_DIR)),
         }
     }
 
@@ -407,29 +434,7 @@ impl TrafficControl {
                 "pref",
                 DOWNLOAD_FILTER_PREF,
             ]);
-            self.run_tc(&[
-                "filter",
-                "add",
-                "dev",
-                interface,
-                "parent",
-                "ffff:",
-                "protocol",
-                "all",
-                "pref",
-                DOWNLOAD_FILTER_PREF,
-                "u32",
-                "match",
-                "u32",
-                "0",
-                "0",
-                "action",
-                "mirred",
-                "egress",
-                "redirect",
-                "dev",
-                DOWNLOAD_IFB,
-            ])
+            self.run_tc_owned(&self.download_redirect_filter_args(interface))
         })();
 
         if let Err(error) = setup_result {
@@ -440,6 +445,54 @@ impl TrafficControl {
         }
 
         Ok(())
+    }
+
+    fn download_redirect_filter_args(&self, interface: &str) -> Vec<String> {
+        let mut args = vec![
+            "filter".to_string(),
+            "add".to_string(),
+            "dev".to_string(),
+            interface.to_string(),
+            "parent".to_string(),
+            "ffff:".to_string(),
+            "protocol".to_string(),
+            "all".to_string(),
+            "pref".to_string(),
+            DOWNLOAD_FILTER_PREF.to_string(),
+            "u32".to_string(),
+            "match".to_string(),
+            "u32".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+        ];
+        if let Some(program_pin) = self.download_ingress_action_program_pin() {
+            args.extend([
+                "action".to_string(),
+                "bpf".to_string(),
+                "object-pinned".to_string(),
+                program_pin.to_string_lossy().into_owned(),
+            ]);
+        }
+        args.extend([
+            "action".to_string(),
+            "mirred".to_string(),
+            "egress".to_string(),
+            "redirect".to_string(),
+            "dev".to_string(),
+            DOWNLOAD_IFB.to_string(),
+        ]);
+        args
+    }
+
+    fn download_ingress_action_program_pin(&self) -> Option<PathBuf> {
+        if !self.experimental_bpf_download {
+            return None;
+        }
+        let program_pin = self
+            .bpf_pin_dir
+            .join("programs")
+            .join(INGRESS_ACTION_PROGRAM_NAME);
+        program_pin.exists().then_some(program_pin)
     }
 
     fn apply_application_upload_nft_rules(
@@ -707,6 +760,7 @@ impl TrafficControl {
             "pref",
             APP_DOWNLOAD_FILTER_PREF,
         ]);
+        let _ = self.delete_application_download_fw_filters();
 
         for classifier in classifiers {
             let entry = classifier.entry;
@@ -730,10 +784,15 @@ impl TrafficControl {
                 &format!("{bits_per_second}bit"),
                 "ceil",
                 &format!("{bits_per_second}bit"),
+                "quantum",
+                APP_DOWNLOAD_CLASS_QUANTUM_BYTES,
             ])?;
-            for flow in &entry.flows {
-                self.add_application_download_filter(flow, classid)?;
+            if self.experimental_bpf_download {
+                self.add_application_download_fw_filter(classifier)?;
             }
+        }
+        for (flow, classid) in unambiguous_application_download_flower_assignments(classifiers) {
+            self.add_application_download_filter(&flow, &classid)?;
         }
         Ok(())
     }
@@ -777,6 +836,11 @@ impl TrafficControl {
         for classifier in classifiers {
             self.replace_application_download_class(classifier)?;
         }
+        if self.experimental_bpf_download {
+            self.replace_application_download_fw_filters(classifiers)?;
+        } else {
+            let _ = self.delete_application_download_fw_filters();
+        }
 
         let active_pref = self.active_application_download_filter_pref()?;
         let staging_pref = match active_pref {
@@ -818,6 +882,8 @@ impl TrafficControl {
             &format!("{bits_per_second}bit"),
             "ceil",
             &format!("{bits_per_second}bit"),
+            "quantum",
+            APP_DOWNLOAD_CLASS_QUANTUM_BYTES,
         ])
     }
 
@@ -829,20 +895,68 @@ impl TrafficControl {
         self.application_download_filter("add", APP_DOWNLOAD_FILTER_PREF, flow, classid)
     }
 
+    fn add_application_download_fw_filter(
+        &self,
+        classifier: &ApplicationDownloadClassifier<'_>,
+    ) -> Result<(), String> {
+        self.application_download_fw_filter("add", classifier)
+    }
+
+    fn replace_application_download_fw_filters(
+        &self,
+        classifiers: &[ApplicationDownloadClassifier<'_>],
+    ) -> Result<(), String> {
+        let _ = self.delete_application_download_fw_filters();
+        for classifier in classifiers {
+            self.application_download_fw_filter("add", classifier)?;
+        }
+        Ok(())
+    }
+
+    fn delete_application_download_fw_filters(&self) -> Result<(), String> {
+        self.run_tc(&[
+            "filter",
+            "del",
+            "dev",
+            DOWNLOAD_IFB,
+            "parent",
+            APP_DOWNLOAD_QDISC_HANDLE,
+            "pref",
+            APP_DOWNLOAD_FW_FILTER_PREF,
+        ])
+    }
+
+    fn application_download_fw_filter(
+        &self,
+        operation: &str,
+        classifier: &ApplicationDownloadClassifier<'_>,
+    ) -> Result<(), String> {
+        self.run_tc(&[
+            "filter",
+            operation,
+            "dev",
+            DOWNLOAD_IFB,
+            "parent",
+            APP_DOWNLOAD_QDISC_HANDLE,
+            "protocol",
+            "all",
+            "pref",
+            APP_DOWNLOAD_FW_FILTER_PREF,
+            "handle",
+            &format!("0x{:08x}", classifier.mark),
+            "fw",
+            "classid",
+            &classifier.classid,
+        ])
+    }
+
     fn replace_application_download_filters(
         &self,
         classifiers: &[ApplicationDownloadClassifier<'_>],
         filter_pref: &str,
     ) -> Result<(), String> {
-        for classifier in classifiers {
-            for flow in &classifier.entry.flows {
-                self.application_download_filter(
-                    "replace",
-                    filter_pref,
-                    flow,
-                    &classifier.classid,
-                )?;
-            }
+        for (flow, classid) in unambiguous_application_download_flower_assignments(classifiers) {
+            self.application_download_filter("replace", filter_pref, &flow, &classid)?;
         }
         Ok(())
     }
@@ -898,7 +1012,11 @@ impl TrafficControl {
                 );
             }
         };
-        self.run_tc(&[
+        let local_addr = flow.local_addr.to_string();
+        let local_port = flow.local_port.to_string();
+        let remote_addr = flow.remote_addr.to_string();
+        let remote_port = flow.remote_port.to_string();
+        let mut args = vec![
             "filter",
             operation,
             "dev",
@@ -912,17 +1030,21 @@ impl TrafficControl {
             "flower",
             "ip_proto",
             protocol,
-            "dst_ip",
-            &flow.local_addr.to_string(),
-            "dst_port",
-            &flow.local_port.to_string(),
-            "src_ip",
-            &flow.remote_addr.to_string(),
-            "src_port",
-            &flow.remote_port.to_string(),
-            "classid",
-            classid,
-        ])
+        ];
+        if !flow.local_addr.is_unspecified() {
+            args.extend(["dst_ip", local_addr.as_str()]);
+        }
+        args.extend(["dst_port", local_port.as_str()]);
+        if !flow.remote_addr.is_unspecified() && flow.remote_port != 0 {
+            args.extend([
+                "src_ip",
+                remote_addr.as_str(),
+                "src_port",
+                remote_port.as_str(),
+            ]);
+        }
+        args.extend(["classid", classid]);
+        self.run_tc(&args)
     }
 
     fn cleanup_partial_download_setup(&self, interface: &str) {
@@ -980,6 +1102,11 @@ impl TrafficControl {
 
     fn run_tc(&self, args: &[&str]) -> Result<(), String> {
         self.tc_output(args).map(|_| ())
+    }
+
+    fn run_tc_owned(&self, args: &[String]) -> Result<(), String> {
+        let arg_refs = args.iter().map(String::as_str).collect::<Vec<_>>();
+        self.run_tc(&arg_refs)
     }
 
     fn run_ip(&self, args: &[&str]) -> Result<(), String> {
@@ -1046,10 +1173,58 @@ fn application_download_classifiers(
             )?;
             Ok(ApplicationDownloadClassifier {
                 entry,
+                mark: APP_DOWNLOAD_MARK_BASE | u32::from(minor),
                 classid: application_download_classid(minor),
             })
         })
         .collect()
+}
+
+fn unambiguous_application_download_flower_assignments(
+    classifiers: &[ApplicationDownloadClassifier<'_>],
+) -> Vec<(ApplicationSocketFlow, String)> {
+    let mut assignments = BTreeMap::<ApplicationSocketFlow, Option<String>>::new();
+    for classifier in classifiers {
+        for flow in &classifier.entry.flows {
+            assignments
+                .entry(flow.clone())
+                .and_modify(|assigned_classid| {
+                    if assigned_classid.as_deref() != Some(classifier.classid.as_str()) {
+                        *assigned_classid = None;
+                    }
+                })
+                .or_insert_with(|| Some(classifier.classid.clone()));
+        }
+    }
+
+    assignments
+        .into_iter()
+        .filter_map(|(flow, classid)| classid.map(|classid| (flow, classid)))
+        .collect()
+}
+
+pub fn application_download_cgroup_marks(
+    entries: &[ApplicationDownloadPlanEntry],
+) -> Result<Vec<ApplicationDownloadCgroupMark>, String> {
+    let classifiers = application_download_classifiers(entries)?;
+    let mut marks = Vec::new();
+    for classifier in classifiers {
+        for cgroup_path in &classifier.entry.cgroup_paths {
+            marks.push(ApplicationDownloadCgroupMark {
+                rule_id: classifier.entry.rule_id.clone(),
+                cgroup_path: cgroup_path.clone(),
+                mark: classifier.mark,
+                classid: classifier.classid.clone(),
+            });
+        }
+    }
+    marks.sort_by(|left, right| {
+        left.rule_id
+            .cmp(&right.rule_id)
+            .then(left.cgroup_path.cmp(&right.cgroup_path))
+    });
+    marks.dedup();
+    Ok(marks)
 }
 
 fn has_application_download_filter_pref(output: &str, filter_pref: &str) -> bool {
@@ -1332,6 +1507,8 @@ mod tests {
             tc_binary: script_path.to_string_lossy().into_owned(),
             ip_binary: "ip".to_string(),
             nft_binary: "nft".to_string(),
+            experimental_bpf_download: false,
+            bpf_pin_dir: PathBuf::from(DEFAULT_BPF_PIN_DIR),
         };
         let interface = tc.apply_global_upload(1024).unwrap();
         let args = fs::read_to_string(&args_path).unwrap();
@@ -1374,6 +1551,8 @@ mod tests {
             tc_binary: tc_script.to_string_lossy().into_owned(),
             ip_binary: ip_script.to_string_lossy().into_owned(),
             nft_binary: "nft".to_string(),
+            experimental_bpf_download: false,
+            bpf_pin_dir: PathBuf::from(DEFAULT_BPF_PIN_DIR),
         };
         let interface = tc.apply_global_download(1024).unwrap();
         let tc_log = fs::read_to_string(tc_args).unwrap();
@@ -1396,6 +1575,57 @@ mod tests {
         )));
         assert!(tc_log.contains(&format!(
             "class add dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_PARENT_CLASS} classid {APP_DOWNLOAD_DEFAULT_CLASS} htb rate 8192bit ceil 8192bit"
+        )));
+
+        fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn inserts_bpf_action_before_download_redirect_when_pinned() {
+        let temp_dir = temp_dir("download-bpf-action-test");
+        fs::create_dir_all(&temp_dir).unwrap();
+        let tc_script = temp_dir.join("fake-tc");
+        let ip_script = temp_dir.join("fake-ip");
+        let bpf_pin_dir = temp_dir.join("bpf-pins");
+        let bpf_action_pin = bpf_pin_dir
+            .join("programs")
+            .join(INGRESS_ACTION_PROGRAM_NAME);
+        let tc_args = temp_dir.join("tc-args");
+        let ip_args = temp_dir.join("ip-args");
+        fs::create_dir_all(bpf_action_pin.parent().unwrap()).unwrap();
+        fs::write(&bpf_action_pin, "").unwrap();
+
+        write_executable_script(
+            &tc_script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+                tc_args.display()
+            ),
+        );
+        write_executable_script(
+            &ip_script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
+                 [ \"$1 $2 $3 $4\" = \"link show dev {}\" ] && exit 1\n\
+                 exit 0\n",
+                ip_args.display(),
+                DOWNLOAD_IFB
+            ),
+        );
+
+        let tc = TrafficControl {
+            tc_binary: tc_script.to_string_lossy().into_owned(),
+            ip_binary: ip_script.to_string_lossy().into_owned(),
+            nft_binary: "nft".to_string(),
+            experimental_bpf_download: true,
+            bpf_pin_dir,
+        };
+        let interface = tc.apply_global_download(1024).unwrap();
+        let tc_log = fs::read_to_string(tc_args).unwrap();
+
+        assert!(tc_log.contains(&format!(
+            "filter add dev {interface} parent ffff: protocol all pref {DOWNLOAD_FILTER_PREF} u32 match u32 0 0 action bpf object-pinned {} action mirred egress redirect dev {DOWNLOAD_IFB}",
+            bpf_action_pin.display()
         )));
 
         fs::remove_dir_all(temp_dir).unwrap();
@@ -1437,6 +1667,8 @@ mod tests {
             tc_binary: tc_script.to_string_lossy().into_owned(),
             ip_binary: "ip".to_string(),
             nft_binary: nft_script.to_string_lossy().into_owned(),
+            experimental_bpf_download: false,
+            bpf_pin_dir: PathBuf::from(DEFAULT_BPF_PIN_DIR),
         };
         let entries = vec![
             application_upload_entry(
@@ -1591,13 +1823,19 @@ mod tests {
             tc_binary: tc_script.to_string_lossy().into_owned(),
             ip_binary: ip_script.to_string_lossy().into_owned(),
             nft_binary: "nft".to_string(),
+            experimental_bpf_download: false,
+            bpf_pin_dir: PathBuf::from(DEFAULT_BPF_PIN_DIR),
         };
         let entries = vec![application_download_entry(
             "application-download-desktop://org.example.App",
             "org.example.App",
             "Example",
             2048,
-            vec![socket_flow(40_000, 443), ipv6_socket_flow(40_001, 443)],
+            vec![
+                socket_flow(40_000, 443),
+                ipv6_socket_flow(40_001, 443),
+                udp_wildcard_socket_flow(50_000),
+            ],
         )];
         let expected_classid = application_download_classifiers(&entries).unwrap()[0]
             .classid
@@ -1632,7 +1870,7 @@ mod tests {
             "class add dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_PARENT_CLASS} classid {APP_DOWNLOAD_DEFAULT_CLASS} htb rate {APP_DOWNLOAD_UNLIMITED_BITS_PER_SECOND} ceil {APP_DOWNLOAD_UNLIMITED_BITS_PER_SECOND}"
         )));
         assert!(tc_log.contains(&format!(
-            "class add dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_PARENT_CLASS} classid {expected_classid} htb rate 16384bit ceil 16384bit"
+            "class add dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_PARENT_CLASS} classid {expected_classid} htb rate 16384bit ceil 16384bit quantum {APP_DOWNLOAD_CLASS_QUANTUM_BYTES}"
         )));
         assert!(tc_log.contains(&format!(
             "filter add dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_QDISC_HANDLE} protocol ip pref {APP_DOWNLOAD_FILTER_PREF} flower ip_proto tcp dst_ip 192.168.1.2 dst_port 40000 src_ip 203.0.113.1 src_port 443 classid {expected_classid}"
@@ -1640,8 +1878,48 @@ mod tests {
         assert!(tc_log.contains(&format!(
             "filter add dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_QDISC_HANDLE} protocol ipv6 pref {APP_DOWNLOAD_FILTER_PREF} flower ip_proto tcp dst_ip 2001:db8::2 dst_port 40001 src_ip 2001:db8::1 src_port 443 classid {expected_classid}"
         )));
+        assert!(tc_log.contains(&format!(
+            "filter add dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_QDISC_HANDLE} protocol ip pref {APP_DOWNLOAD_FILTER_PREF} flower ip_proto udp dst_port 50000 classid {expected_classid}"
+        )));
+        assert!(!tc_log.contains("dst_ip 0.0.0.0"));
+        assert!(!tc_log.contains("src_ip 0.0.0.0"));
 
         fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn omits_flower_flows_shared_by_multiple_application_rules() {
+        let shared_mdns_flow = udp_multicast_socket_flow(5353);
+        let first_unique_flow = socket_flow(40_000, 443);
+        let second_unique_flow = socket_flow(40_001, 443);
+        let entries = vec![
+            application_download_entry(
+                "application-download-desktop://org.example.First",
+                "org.example.First",
+                "First",
+                2048,
+                vec![shared_mdns_flow.clone(), first_unique_flow.clone()],
+            ),
+            application_download_entry(
+                "application-download-desktop://org.example.Second",
+                "org.example.Second",
+                "Second",
+                4096,
+                vec![shared_mdns_flow.clone(), second_unique_flow.clone()],
+            ),
+        ];
+        let classifiers = application_download_classifiers(&entries).unwrap();
+
+        let assignments = unambiguous_application_download_flower_assignments(&classifiers);
+        let assigned_flows = assignments
+            .into_iter()
+            .map(|(flow, _)| flow)
+            .collect::<Vec<_>>();
+
+        assert_eq!(assigned_flows.len(), 2);
+        assert!(assigned_flows.contains(&first_unique_flow));
+        assert!(assigned_flows.contains(&second_unique_flow));
+        assert!(!assigned_flows.contains(&shared_mdns_flow));
     }
 
     #[test]
@@ -1677,6 +1955,8 @@ mod tests {
             tc_binary: tc_script.to_string_lossy().into_owned(),
             ip_binary: ip_script.to_string_lossy().into_owned(),
             nft_binary: "nft".to_string(),
+            experimental_bpf_download: false,
+            bpf_pin_dir: PathBuf::from(DEFAULT_BPF_PIN_DIR),
         };
         let entries = vec![application_download_entry(
             "application-download-proc:steam",
@@ -1706,8 +1986,87 @@ mod tests {
             "class add dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_PARENT_CLASS} classid {APP_DOWNLOAD_DEFAULT_CLASS} htb rate 25000000bit ceil 25000000bit"
         )));
         assert!(tc_log.contains(&format!(
-            "class add dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_PARENT_CLASS} classid {expected_classid} htb rate 22000000bit ceil 22000000bit"
+            "class add dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_PARENT_CLASS} classid {expected_classid} htb rate 22000000bit ceil 22000000bit quantum {APP_DOWNLOAD_CLASS_QUANTUM_BYTES}"
         )));
+
+        fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn applies_application_download_fw_filters_for_bpf_marks() {
+        let temp_dir = temp_dir("application-download-bpf-fw-test");
+        fs::create_dir_all(&temp_dir).unwrap();
+        let tc_script = temp_dir.join("fake-tc");
+        let ip_script = temp_dir.join("fake-ip");
+        let tc_args = temp_dir.join("tc-args");
+        let ip_args = temp_dir.join("ip-args");
+
+        write_executable_script(
+            &tc_script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
+                 if [ \"$1 $2 $3\" = \"qdisc show dev\" ]; then echo 'qdisc noqueue 0: root refcnt 2'; fi\n\
+                 exit 0\n",
+                tc_args.display()
+            ),
+        );
+        write_executable_script(
+            &ip_script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
+                 [ \"$1 $2 $3 $4\" = \"link show dev {}\" ] && exit 1\n\
+                 exit 0\n",
+                ip_args.display(),
+                DOWNLOAD_IFB
+            ),
+        );
+
+        let tc = TrafficControl {
+            tc_binary: tc_script.to_string_lossy().into_owned(),
+            ip_binary: ip_script.to_string_lossy().into_owned(),
+            nft_binary: "nft".to_string(),
+            experimental_bpf_download: true,
+            bpf_pin_dir: PathBuf::from(DEFAULT_BPF_PIN_DIR),
+        };
+        let entries = vec![application_download_entry(
+            "application-download-proc:steam",
+            "steam",
+            "Steam",
+            2_750_000,
+            Vec::new(),
+        )];
+        let classifier = application_download_classifiers(&entries)
+            .unwrap()
+            .remove(0);
+        let expected_mark = classifier.mark;
+        let expected_classid = classifier.classid.clone();
+
+        tc.apply_application_download(
+            &ApplicationDownloadPlan {
+                entries: entries.clone(),
+                skipped: Vec::new(),
+            },
+            Some(3_125_000),
+        )
+        .unwrap();
+        let tc_log = fs::read_to_string(tc_args).unwrap();
+        assert!(tc_log.contains(&format!(
+            "filter add dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_QDISC_HANDLE} protocol all pref {APP_DOWNLOAD_FW_FILTER_PREF} handle 0x{expected_mark:08x} fw classid {expected_classid}"
+        )));
+        assert!(tc_log.contains(&format!(
+            "filter del dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_QDISC_HANDLE} pref {APP_DOWNLOAD_FW_FILTER_PREF}"
+        )));
+
+        let marks = application_download_cgroup_marks(&entries).unwrap();
+        assert_eq!(
+            marks,
+            vec![ApplicationDownloadCgroupMark {
+                rule_id: "application-download-proc:steam".to_string(),
+                cgroup_path: "/user.slice/user-1000.slice/app.slice/app-example.scope".to_string(),
+                mark: expected_mark,
+                classid: expected_classid,
+            }]
+        );
 
         fs::remove_dir_all(temp_dir).unwrap();
     }
@@ -1753,6 +2112,8 @@ mod tests {
             tc_binary: tc_script.to_string_lossy().into_owned(),
             ip_binary: ip_script.to_string_lossy().into_owned(),
             nft_binary: "nft".to_string(),
+            experimental_bpf_download: false,
+            bpf_pin_dir: PathBuf::from(DEFAULT_BPF_PIN_DIR),
         };
         let entries = vec![application_download_entry(
             "application-download-proc:steam",
@@ -1788,7 +2149,7 @@ mod tests {
             "class replace dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_PARENT_CLASS} classid {APP_DOWNLOAD_DEFAULT_CLASS}"
         )));
         assert!(tc_log.contains(&format!(
-            "class replace dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_PARENT_CLASS} classid {expected_classid} htb rate 16384bit ceil 16384bit"
+            "class replace dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_PARENT_CLASS} classid {expected_classid} htb rate 16384bit ceil 16384bit quantum {APP_DOWNLOAD_CLASS_QUANTUM_BYTES}"
         )));
         assert!(tc_log.contains(&format!(
             "filter del dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_QDISC_HANDLE} pref {APP_DOWNLOAD_STAGING_FILTER_PREF}"
@@ -1933,6 +2294,9 @@ mod tests {
             identity: AppIdentity::DesktopId(desktop_id.to_string()),
             display_name: display_name.to_string(),
             bytes_per_second,
+            cgroup_paths: vec![
+                "/user.slice/user-1000.slice/app.slice/app-example.scope".to_string(),
+            ],
             flows,
         }
     }
@@ -1954,6 +2318,26 @@ mod tests {
             local_port,
             remote_addr: "2001:db8::1".parse().unwrap(),
             remote_port,
+        }
+    }
+
+    fn udp_wildcard_socket_flow(local_port: u16) -> ApplicationSocketFlow {
+        ApplicationSocketFlow {
+            protocol: TransportProtocol::Udp,
+            local_addr: "0.0.0.0".parse().unwrap(),
+            local_port,
+            remote_addr: "0.0.0.0".parse().unwrap(),
+            remote_port: 0,
+        }
+    }
+
+    fn udp_multicast_socket_flow(local_port: u16) -> ApplicationSocketFlow {
+        ApplicationSocketFlow {
+            protocol: TransportProtocol::Udp,
+            local_addr: "224.0.0.251".parse().unwrap(),
+            local_port,
+            remote_addr: "0.0.0.0".parse().unwrap(),
+            remote_port: 0,
         }
     }
 }

@@ -1,5 +1,6 @@
 mod application_enforcement;
 mod applications;
+mod bpf_backend;
 mod daemon;
 mod state;
 mod telemetry;
@@ -10,10 +11,11 @@ use crate::applications::collect_application_state;
 use crate::daemon::{
     ApplicationSnapshotCache, NetCenterManager, application_download_signature,
     application_upload_signature, spawn_application_snapshot_sampler,
+    sync_application_download_bpf,
 };
 use crate::state::{DaemonState, state_path};
 use crate::telemetry::ApplicationTrafficSampler;
-use crate::traffic_control::{TrafficControl, reapply_persisted_rules};
+use crate::traffic_control::{TrafficControl, default_interface, reapply_persisted_rules};
 use netcenter_core::{Direction, RuleTarget};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -30,6 +32,65 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let state = Arc::new(Mutex::new(DaemonState::load(state_path())?));
     let traffic_control = TrafficControl::from_environment();
+    let bpf_download_backend = if bpf_backend::experimental_bpf_download_enabled() {
+        let bpf_backend = bpf_backend::BpfBackend::from_environment();
+        match bpf_backend.ensure_loaded() {
+            Ok(report) if report.loaded => {
+                println!(
+                    "netcenterd: loaded experimental eBPF download backend from {} into {}",
+                    report.object_path.display(),
+                    report.pin_dir.display()
+                );
+            }
+            Ok(report) => {
+                println!(
+                    "netcenterd: experimental eBPF download backend already pinned at {}",
+                    report.pin_dir.display()
+                );
+            }
+            Err(error) => {
+                let err_msg = format!("could not load experimental eBPF download backend: {error}");
+                eprintln!("netcenterd: {err_msg}");
+                return Err(err_msg.into());
+            }
+        }
+        let interface = default_interface().map_err(|error| {
+            let err_msg = format!("could not determine default interface: {error}");
+            eprintln!("netcenterd: {err_msg}");
+            err_msg
+        })?;
+        match bpf_backend.ensure_attached(&interface) {
+            Ok(report) => {
+                println!(
+                    "netcenterd: prepared experimental eBPF download backend on {} and {}",
+                    report.cgroup_root.display(),
+                    report.interface
+                );
+                if report.stale_cgroup_detached > 0 {
+                    println!(
+                        "netcenterd: detached {} stale application download cgroup program(s)",
+                        report.stale_cgroup_detached
+                    );
+                }
+                if report.legacy_tcx_detached {
+                    println!(
+                        "netcenterd: detached legacy experimental eBPF TCX ingress hook from {}",
+                        report.interface
+                    );
+                }
+                println!("netcenterd: loaded/prepared experimental eBPF download backend");
+                Some(bpf_backend)
+            }
+            Err(error) => {
+                let err_msg =
+                    format!("could not attach experimental eBPF download backend: {error}");
+                eprintln!("netcenterd: {err_msg}");
+                return Err(err_msg.into());
+            }
+        }
+    } else {
+        None
+    };
     let application_enforcer = CgroupApplicationEnforcer;
     let application_cache = Arc::new(std::sync::Mutex::new(ApplicationSnapshotCache::default()));
     let telemetry = Arc::new(std::sync::Mutex::new(ApplicationTrafficSampler::default()));
@@ -91,11 +152,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .apply_application_download(&application_download_plan, global_download_limit)
             {
                 Ok(result) => {
+                    if let Err(error) = sync_application_download_bpf(
+                        bpf_download_backend.as_ref(),
+                        &application_download_plan.entries,
+                    ) {
+                        eprintln!(
+                            "netcenterd: could not restore application download eBPF marks: {error}"
+                        );
+                    }
                     initial_application_download_signature = Some(application_download_signature(
                         &application_download_plan.entries,
                     ));
                     println!(
-                        "netcenterd: restored application download limits on {}",
+                        "netcenterd: restored/applied application download limits on {}",
                         result.interface
                     );
                 }
@@ -105,7 +174,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         } else if global_download_limit.is_none() {
             match traffic_control.clear_application_download() {
-                Ok(_) => initial_application_download_signature = Some(Vec::new()),
+                Ok(_) => {
+                    if let Err(error) =
+                        sync_application_download_bpf(bpf_download_backend.as_ref(), &[])
+                    {
+                        eprintln!(
+                            "netcenterd: could not clear application download eBPF marks: {error}"
+                        );
+                    }
+                    initial_application_download_signature = Some(Vec::new());
+                }
                 Err(error) => {
                     eprintln!(
                         "netcenterd: could not clear stale application download limits: {error}"
@@ -131,6 +209,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _application_snapshot_sampler = spawn_application_snapshot_sampler(
         state.clone(),
         traffic_control.clone(),
+        bpf_download_backend.clone(),
         application_upload_signature.clone(),
         application_download_signature.clone(),
         application_cache.clone(),
@@ -144,6 +223,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         application_download_signature,
         application_cache,
         traffic_control,
+        bpf_download_backend,
     };
     let _connection = zbus::connection::Builder::system()?
         .name("io.github.netcenter.NetCenter1")?
