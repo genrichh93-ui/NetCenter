@@ -58,10 +58,17 @@ The systemd service grants `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH` because
 application telemetry maps socket inodes back to user processes through
 `/proc/<pid>/fd` and `/proc/<pid>/exe`.
 
+At startup, the daemon enumerates network interfaces and removes stale
+NetCenter-owned download redirects before recreating persisted shaping state.
+It preserves foreign ingress filters and does not remove `ifb-netcenter` when
+redirect inspection fails on any interface. The existing backend initializer
+repairs partial eBPF pin state before startup reconciliation runs. The
+reproducible crash-recovery procedure is documented in
+`docs/manual-crash-recovery-test.md`.
+
 ## Not Proven Yet
 
 - broader per-application download testing across applications and VPN types
-- automatic recovery of partial BPF state after daemon crash
 
 These features must be accompanied by reproducible tests before the UI presents
 them as production-ready.

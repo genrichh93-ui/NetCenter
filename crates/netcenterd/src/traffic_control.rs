@@ -84,11 +84,11 @@ pub struct ApplicationDownloadClassCounter {
 
 #[derive(Clone)]
 pub struct TrafficControl {
-    tc_binary: String,
-    ip_binary: String,
-    nft_binary: String,
-    bpf_download_enabled: bool,
-    bpf_pin_dir: PathBuf,
+    pub(crate) tc_binary: String,
+    pub(crate) ip_binary: String,
+    pub(crate) nft_binary: String,
+    pub(crate) bpf_download_enabled: bool,
+    pub(crate) bpf_pin_dir: PathBuf,
 }
 
 impl TrafficControl {
@@ -1146,7 +1146,7 @@ impl TrafficControl {
         let _ = self.run_ip(&["link", "del", DOWNLOAD_IFB]);
     }
 
-    fn ifb_exists(&self) -> Result<bool, String> {
+    pub(crate) fn ifb_exists(&self) -> Result<bool, String> {
         let output =
             command_output_with_retry(&self.ip_binary, &["link", "show", "dev", DOWNLOAD_IFB])?;
         Ok(output.status.success())
@@ -1169,10 +1169,7 @@ impl TrafficControl {
 
     fn has_netcenter_redirect_filter(&self, interface: &str) -> Result<bool, String> {
         let output = self.tc_output(&["filter", "show", "dev", interface, "parent", "ffff:"])?;
-        Ok(output
-            .lines()
-            .any(|line| line.contains(DOWNLOAD_FILTER_PREF))
-            && output.contains(DOWNLOAD_IFB))
+        Ok(has_netcenter_redirect_filter_output(&output))
     }
 
     fn tc_output(&self, args: &[&str]) -> Result<String, String> {
@@ -1193,16 +1190,25 @@ impl TrafficControl {
         self.run_tc(&arg_refs)
     }
 
-    fn run_ip(&self, args: &[&str]) -> Result<(), String> {
+    pub(crate) fn interface_names(&self) -> Result<Vec<String>, String> {
+        self.ip_output(&["-o", "link", "show"])
+            .map(|output| parse_interface_names(&output))
+    }
+
+    fn ip_output(&self, args: &[&str]) -> Result<String, String> {
         let output = command_output_with_retry(&self.ip_binary, args)?;
         if output.status.success() {
-            Ok(())
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
         } else {
             Err(command_error(&self.ip_binary, args, &output))
         }
     }
 
-    fn nft_output(&self, args: &[&str]) -> Result<String, String> {
+    pub(crate) fn run_ip(&self, args: &[&str]) -> Result<(), String> {
+        self.ip_output(args).map(|_| ())
+    }
+
+    pub(crate) fn nft_output(&self, args: &[&str]) -> Result<String, String> {
         let output = command_output_with_retry(&self.nft_binary, args)?;
         if output.status.success() {
             Ok(String::from_utf8_lossy(&output.stdout).into_owned())
@@ -1211,7 +1217,7 @@ impl TrafficControl {
         }
     }
 
-    fn run_nft(&self, args: &[&str]) -> Result<(), String> {
+    pub(crate) fn run_nft(&self, args: &[&str]) -> Result<(), String> {
         self.nft_output(args).map(|_| ())
     }
 }
@@ -1516,6 +1522,34 @@ fn command_error(binary: &str, args: &[&str], output: &std::process::Output) -> 
     format!("{command} failed: {}", stderr.trim())
 }
 
+fn parse_interface_names(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let name = line.split_whitespace().nth(1)?.trim_end_matches(':');
+            let name = name.split('@').next().unwrap_or(name);
+            (!name.is_empty()).then(|| name.to_string())
+        })
+        .collect()
+}
+
+fn has_netcenter_redirect_filter_output(output: &str) -> bool {
+    let mut netcenter_filter = false;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("filter protocol ") {
+            let fields = trimmed.split_whitespace().collect::<Vec<_>>();
+            netcenter_filter = fields
+                .windows(2)
+                .any(|fields| fields == ["pref", DOWNLOAD_FILTER_PREF]);
+        }
+        if netcenter_filter && trimmed.contains("mirred") && trimmed.contains(DOWNLOAD_IFB) {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_absent_tc_error(error: &str) -> bool {
     let error = error.to_ascii_lowercase();
     [
@@ -1645,6 +1679,31 @@ mod tests {
         );
 
         fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn parses_interface_names_from_ip_output() {
+        assert_eq!(
+            parse_interface_names(
+                "1: lo: <LOOPBACK,UP> mtu 65536\n\
+                 2: wlan0: <BROADCAST,UP> mtu 1500\n\
+                 7: tun0@NONE: <POINTOPOINT,UP> mtu 1500"
+            ),
+            vec!["lo", "wlan0", "tun0"]
+        );
+    }
+
+    #[test]
+    fn matches_redirect_action_only_within_netcenter_filter_block() {
+        assert!(has_netcenter_redirect_filter_output(
+            "filter protocol all pref 49152 u32 chain 0\n\
+             filter protocol all pref 49152 u32 chain 0 fh 800::800 order 2048\n\
+               action order 1: mirred (Egress Redirect to device ifb-netcenter)"
+        ));
+        assert!(!has_netcenter_redirect_filter_output(
+            "filter protocol all pref 49152 u32 action pass\n\
+             filter protocol all pref 1 u32 action mirred Egress Redirect to device ifb-netcenter"
+        ));
     }
 
     #[test]

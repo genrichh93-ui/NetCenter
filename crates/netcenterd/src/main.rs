@@ -2,6 +2,7 @@ mod application_enforcement;
 mod applications;
 mod bpf_backend;
 mod daemon;
+mod startup_reconciliation;
 mod state;
 mod telemetry;
 mod traffic_control;
@@ -54,6 +55,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     traffic_control.set_bpf_download_enabled(
         download_backend_status.resolved_backend == netcenter_core::ResolvedBackend::Ebpf,
     );
+
+    let reconciliation_report = startup_reconciliation::clean_stale_startup_artifacts(
+        &traffic_control,
+        &default_interface()?,
+    );
+
     let application_enforcer = CgroupApplicationEnforcer;
     let application_cache = Arc::new(std::sync::Mutex::new(ApplicationSnapshotCache::default()));
     let telemetry = Arc::new(std::sync::Mutex::new(ApplicationTrafficSampler::default()));
@@ -164,6 +171,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             cache.store_success(initial_applications);
         }
     }
+
+    reconciliation_report.print_summary();
 
     let application_upload_signature =
         Arc::new(std::sync::Mutex::new(initial_application_upload_signature));
