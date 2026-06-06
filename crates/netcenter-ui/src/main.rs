@@ -1,8 +1,11 @@
+#![allow(deprecated)]
 use adw::prelude::*;
 
 mod applications_view;
 mod dbus;
 mod global_rules_view;
+mod network_drawer;
+mod settings_view;
 mod window;
 
 fn main() {

@@ -1,5 +1,5 @@
 use crate::application_enforcement::{
-    ApplicationDownloadPlanEntry, ApplicationFlowSnapshot, ApplicationUploadPlanEntry,
+    ApplicationDownloadPlan, ApplicationDownloadPlanEntry, ApplicationUploadPlanEntry,
     CgroupApplicationEnforcer,
 };
 use crate::applications::collect_application_state;
@@ -9,9 +9,11 @@ use crate::state::{
 };
 use crate::telemetry::ApplicationTrafficSampler;
 use crate::traffic_control::{
-    TrafficControl, application_download_cgroup_marks, default_interface,
+    ApplicationDownloadClassCounter, TrafficControl, application_download_cgroup_marks,
+    default_interface,
 };
 use netcenter_core::{ApplicationSnapshot, Direction, DownloadBackendStatus, Rule, RuleTarget};
+use std::collections::BTreeMap;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -283,16 +285,22 @@ fn sample_application_snapshot(
     ) {
         eprintln!("netcenterd: could not reconcile application upload limits: {error}");
     }
+    let download_plan = enforcer.download_plan(&applications, &collected.download_flows, &rules);
     if let Err(error) = reconcile_application_download(
-        &enforcer,
         &traffic_control,
         bpf_download_backend.as_ref(),
         &application_download_signature_cache,
-        &applications,
-        &collected.download_flows,
+        &download_plan,
         &rules,
     ) {
         eprintln!("netcenterd: could not reconcile application download limits: {error}");
+    }
+    if let Err(error) = enrich_application_download_class_telemetry(
+        &traffic_control,
+        &download_plan.entries,
+        &mut applications,
+    ) {
+        eprintln!("netcenterd: could not read application download class counters: {error}");
     }
 
     telemetry
@@ -353,15 +361,12 @@ fn reconcile_application_upload(
 }
 
 fn reconcile_application_download(
-    enforcer: &CgroupApplicationEnforcer,
     traffic_control: &TrafficControl,
     bpf_download_backend: Option<&BpfBackend>,
     application_download_signature_cache: &ApplicationDownloadSignatureCache,
-    applications: &[ApplicationSnapshot],
-    flows: &[ApplicationFlowSnapshot],
+    plan: &ApplicationDownloadPlan,
     rules: &[Rule],
 ) -> Result<(), String> {
-    let plan = enforcer.download_plan(applications, flows, rules);
     let signature = application_download_signature(&plan.entries);
     let mut cached_signature = application_download_signature_cache
         .lock()
@@ -384,7 +389,7 @@ fn reconcile_application_download(
             sync_application_download_bpf(bpf_download_backend, &[])?;
         }
     } else {
-        traffic_control.refresh_application_download(&plan, global_download_limit)?;
+        traffic_control.refresh_application_download(plan, global_download_limit)?;
         if bpf_marks_changed {
             sync_application_download_bpf(bpf_download_backend, &plan.entries)?;
         }
@@ -392,6 +397,43 @@ fn reconcile_application_download(
     retire_stale_application_download_redirect(traffic_control, stale_interface);
     *cached_signature = Some(signature);
     Ok(())
+}
+
+fn enrich_application_download_class_telemetry(
+    traffic_control: &TrafficControl,
+    entries: &[ApplicationDownloadPlanEntry],
+    applications: &mut [ApplicationSnapshot],
+) -> Result<(), String> {
+    let counters = traffic_control.application_download_class_counters(entries)?;
+    apply_application_download_class_counters(applications, &counters);
+    Ok(())
+}
+
+fn apply_application_download_class_counters(
+    applications: &mut [ApplicationSnapshot],
+    counters: &[ApplicationDownloadClassCounter],
+) {
+    let mut bytes_by_rule = BTreeMap::<String, u64>::new();
+    for counter in counters {
+        bytes_by_rule
+            .entry(counter.rule_id.clone())
+            .and_modify(|bytes| *bytes = (*bytes).max(counter.bytes))
+            .or_insert(counter.bytes);
+    }
+
+    for application in applications {
+        let Some(class_bytes) = application
+            .matched_rule_ids
+            .iter()
+            .filter_map(|rule_id| bytes_by_rule.get(rule_id))
+            .copied()
+            .max()
+        else {
+            continue;
+        };
+
+        application.download_bytes_total = application.download_bytes_total.max(class_bytes);
+    }
 }
 
 pub(crate) fn sync_application_download_bpf(
@@ -910,7 +952,7 @@ impl NetCenterManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use netcenter_core::AppIdentity;
+    use netcenter_core::{AppIdentity, RuleState};
 
     #[test]
     fn application_snapshot_cache_keeps_last_success_after_error() {
@@ -954,6 +996,56 @@ mod tests {
         assert_ne!(wlan_signature, tun_signature);
     }
 
+    #[test]
+    fn application_download_class_counters_enrich_matching_app_totals() {
+        let mut applications = vec![
+            application_snapshot(
+                AppIdentity::DesktopId("com.google.Chrome".to_string()),
+                vec!["application-download-desktop://com.google.Chrome".to_string()],
+                1000,
+            ),
+            application_snapshot(
+                AppIdentity::DesktopId("com.valvesoftware.Steam".to_string()),
+                vec!["application-download-desktop://com.valvesoftware.Steam".to_string()],
+                5000,
+            ),
+        ];
+
+        apply_application_download_class_counters(
+            &mut applications,
+            &[ApplicationDownloadClassCounter {
+                rule_id: "application-download-desktop://com.google.Chrome".to_string(),
+                classid: "4e44:1368".to_string(),
+                bytes: 42_000,
+                packets: 64,
+            }],
+        );
+
+        assert_eq!(applications[0].download_bytes_total, 42_000);
+        assert_eq!(applications[1].download_bytes_total, 5000);
+    }
+
+    #[test]
+    fn application_download_class_counters_do_not_lower_existing_totals() {
+        let mut applications = vec![application_snapshot(
+            AppIdentity::DesktopId("com.google.Chrome".to_string()),
+            vec!["application-download-desktop://com.google.Chrome".to_string()],
+            42_000,
+        )];
+
+        apply_application_download_class_counters(
+            &mut applications,
+            &[ApplicationDownloadClassCounter {
+                rule_id: "application-download-desktop://com.google.Chrome".to_string(),
+                classid: "4e44:1368".to_string(),
+                bytes: 1000,
+                packets: 64,
+            }],
+        );
+
+        assert_eq!(applications[0].download_bytes_total, 42_000);
+    }
+
     fn application_upload_entry() -> ApplicationUploadPlanEntry {
         ApplicationUploadPlanEntry {
             rule_id: "application-upload-desktop://com.google.Chrome".to_string(),
@@ -965,6 +1057,30 @@ mod tests {
             ],
             skipped_broad_cgroup_paths: Vec::new(),
             pids: Vec::new(),
+        }
+    }
+
+    fn application_snapshot(
+        identity: AppIdentity,
+        matched_rule_ids: Vec<String>,
+        download_bytes_total: u64,
+    ) -> ApplicationSnapshot {
+        ApplicationSnapshot {
+            identity,
+            display_name: "Application".to_string(),
+            icon_name: None,
+            primary_exe_path: String::new(),
+            uid: 1000,
+            cgroup_path: "/user.slice/user-1000.slice/app.slice/app-example.scope".to_string(),
+            pids: vec![42],
+            upload_bytes_total: 0,
+            download_bytes_total,
+            upload_rate_bps: 0,
+            download_rate_bps: 0,
+            matched_rule_ids,
+            state: RuleState::Active,
+            error_message: None,
+            processes: Vec::new(),
         }
     }
 }

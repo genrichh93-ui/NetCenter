@@ -1,5 +1,6 @@
 use netcenter_core::{
-    AppIdentity, ApplicationSnapshot, Direction, LimitMode, Rule, RuleTarget, ServiceDiagnostics,
+    AppIdentity, ApplicationSnapshot, Direction, DownloadBackendStatus, LimitMode, Rule,
+    RuleTarget, ServiceDiagnostics,
 };
 use std::sync::mpsc;
 use zbus::proxy;
@@ -18,6 +19,7 @@ trait NetCenterManager {
     fn get_default_interface(&self) -> zbus::Result<String>;
     fn get_diagnostics(&self) -> zbus::Result<String>;
     fn get_applications(&self) -> zbus::Result<String>;
+    fn get_download_backend_status(&self) -> zbus::Result<String>;
     fn set_rule(&self, rule_json: &str) -> zbus::Result<bool>;
     fn remove_rule(&self, rule_id: &str) -> zbus::Result<bool>;
 }
@@ -30,6 +32,7 @@ pub(crate) struct ServiceSnapshot {
     pub diagnostics: Option<ServiceDiagnostics>,
     pub rules: Vec<Rule>,
     pub applications: Vec<ApplicationSnapshot>,
+    pub download_backend_status: Option<DownloadBackendStatus>,
 }
 
 pub(crate) enum UiMessage {
@@ -138,6 +141,10 @@ async fn fetch_snapshot() -> Result<ServiceSnapshot, String> {
         }
         Err(_) => Vec::new(),
     };
+    let download_backend_status = match proxy.get_download_backend_status().await {
+        Ok(json) => serde_json::from_str(&json).ok(),
+        Err(_) => None,
+    };
     let upload_limit = rules
         .iter()
         .find(|rule| rule.id == GLOBAL_UPLOAD_RULE_ID)
@@ -165,6 +172,7 @@ async fn fetch_snapshot() -> Result<ServiceSnapshot, String> {
         diagnostics,
         rules,
         applications,
+        download_backend_status,
     })
 }
 

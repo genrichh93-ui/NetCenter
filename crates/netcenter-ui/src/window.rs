@@ -25,12 +25,24 @@ pub(crate) fn build_ui(app: &adw::Application) {
             "Network Bandwidth Control",
         ))
         .build();
+    let drawer_button = gtk::ToggleButton::builder()
+        .icon_name("sidebar-show-symbolic")
+        .tooltip_text("Show network graphs")
+        .build();
+    header.pack_start(&drawer_button);
     let refresh_button = gtk::Button::builder()
         .icon_name("view-refresh-symbolic")
         .tooltip_text("Refresh service status")
         .build();
     header.pack_end(&refresh_button);
+    let settings_button = gtk::Button::builder()
+        .icon_name("preferences-system-symbolic")
+        .tooltip_text("Settings")
+        .build();
+    header.pack_end(&settings_button);
     main_box.append(&header);
+
+    let network_drawer = Rc::new(crate::network_drawer::create_network_drawer());
 
     let content = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -41,7 +53,36 @@ pub(crate) fn build_ui(app: &adw::Application) {
         .margin_top(18)
         .margin_bottom(18)
         .build();
-    main_box.append(&content);
+
+    let split_view = adw::OverlaySplitView::builder()
+        .show_sidebar(false)
+        .sidebar_width_fraction(0.35)
+        .min_sidebar_width(320.0)
+        .max_sidebar_width(360.0)
+        .vexpand(true)
+        .build();
+
+    split_view.set_sidebar(Some(&network_drawer.widget()));
+
+    let content_scroller = gtk::ScrolledWindow::builder()
+        .child(&content)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vscrollbar_policy(gtk::PolicyType::Automatic)
+        .vexpand(true)
+        .build();
+    split_view.set_content(Some(&content_scroller));
+
+    main_box.append(&split_view);
+
+    let sv_toggle = split_view.clone();
+    drawer_button.connect_toggled(move |btn| {
+        sv_toggle.set_show_sidebar(btn.is_active());
+    });
+
+    let btn_sync = drawer_button.clone();
+    split_view.connect_show_sidebar_notify(move |sv| {
+        btn_sync.set_active(sv.shows_sidebar());
+    });
 
     let overview = adw::PreferencesGroup::builder()
         .title("Overview")
@@ -250,6 +291,8 @@ pub(crate) fn build_ui(app: &adw::Application) {
     let (sender, receiver) = mpsc::channel::<crate::dbus::UiMessage>();
     crate::dbus::request_snapshot(sender.clone());
 
+    let latest_settings_view = Rc::new(RefCell::new(None::<crate::settings_view::SettingsView>));
+
     let application_rows = create_application_rows(&application_list, 64, sender.clone());
 
     let feedback = gtk::Label::builder()
@@ -266,6 +309,17 @@ pub(crate) fn build_ui(app: &adw::Application) {
         .default_width(900)
         .default_height(460)
         .build();
+
+    let sv_notify = split_view.clone();
+    window.connect_default_width_notify(move |win| {
+        let width = win.default_width();
+        if width > 0 {
+            let should_collapse = width < 750;
+            if sv_notify.is_collapsed() != should_collapse {
+                sv_notify.set_collapsed(should_collapse);
+            }
+        }
+    });
 
     let selected_application_filter = Rc::new(Cell::new(ApplicationFilter::Apps));
     let latest_applications = Rc::new(RefCell::new(
@@ -413,11 +467,17 @@ pub(crate) fn build_ui(app: &adw::Application) {
 
     let status_sender = sender.clone();
     let popover_for_snapshot = popover.clone();
+    let timeout_settings_view = latest_settings_view.clone();
+    let timeout_drawer = network_drawer.clone();
     glib::timeout_add_local(Duration::from_millis(200), move || {
         while let Ok(message) = receiver.try_recv() {
             match message {
                 crate::dbus::UiMessage::Snapshot(snapshot) => match *snapshot {
                     Ok(snapshot) => {
+                        if let Some(ref view) = *timeout_settings_view.borrow() {
+                            view.update(&snapshot);
+                        }
+                        timeout_drawer.update(&snapshot);
                         service_row.set_subtitle(&format!("Online, version {}", snapshot.version));
                         interface_row.set_subtitle(&snapshot.interface);
                         shaping_status_row.set_subtitle(
@@ -483,6 +543,10 @@ pub(crate) fn build_ui(app: &adw::Application) {
                         );
                     }
                     Err(error) => {
+                        if let Some(ref view) = *timeout_settings_view.borrow() {
+                            view.clear();
+                        }
+                        timeout_drawer.clear();
                         service_row.set_subtitle(&format!("Offline or inaccessible: {error}"));
                         interface_row.set_subtitle("Unavailable");
                         shaping_status_row.set_subtitle("Diagnostics unavailable");
@@ -524,6 +588,24 @@ pub(crate) fn build_ui(app: &adw::Application) {
     glib::timeout_add_local(Duration::from_secs(1), move || {
         crate::dbus::request_snapshot(telemetry_sender.clone());
         glib::ControlFlow::Continue
+    });
+
+    let settings_view_ref = latest_settings_view.clone();
+    let window_ref = window.clone();
+    let settings_sender = sender.clone();
+    settings_button.connect_clicked(move |_| {
+        let view = crate::settings_view::SettingsView::new(&window_ref);
+
+        // Request snapshot refresh immediately on open to get fresh status
+        crate::dbus::request_snapshot(settings_sender.clone());
+
+        let view_cleanup = settings_view_ref.clone();
+        view.window.connect_destroy(move |_| {
+            view_cleanup.replace(None);
+        });
+
+        view.present();
+        settings_view_ref.replace(Some(view));
     });
 
     window.present();

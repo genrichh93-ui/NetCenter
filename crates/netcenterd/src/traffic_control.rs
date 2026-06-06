@@ -74,6 +74,14 @@ pub struct ApplicationDownloadCgroupMark {
     pub classid: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplicationDownloadClassCounter {
+    pub rule_id: String,
+    pub classid: String,
+    pub bytes: u64,
+    pub packets: u64,
+}
+
 #[derive(Clone)]
 pub struct TrafficControl {
     tc_binary: String,
@@ -250,6 +258,36 @@ impl TrafficControl {
             self.apply_download_htb_tc_rules(global_limit, &classifiers)?;
         }
         Ok(ApplicationDownloadApplyResult { interface })
+    }
+
+    pub fn application_download_class_counters(
+        &self,
+        entries: &[ApplicationDownloadPlanEntry],
+    ) -> Result<Vec<ApplicationDownloadClassCounter>, String> {
+        if entries.is_empty() || !self.ifb_exists()? || !self.has_application_download_qdisc()? {
+            return Ok(Vec::new());
+        }
+
+        let classifiers = application_download_classifiers(entries)?;
+        let stats_output = self.tc_output(&["-s", "class", "show", "dev", DOWNLOAD_IFB])?;
+        let stats_by_classid =
+            netcenter_core::app_upload_class_stats(&stats_output, APP_DOWNLOAD_CLASS_MAJOR)
+                .into_iter()
+                .map(|stat| (stat.classid.clone(), stat))
+                .collect::<BTreeMap<_, _>>();
+
+        Ok(classifiers
+            .into_iter()
+            .filter_map(|classifier| {
+                let stat = stats_by_classid.get(&classifier.classid)?;
+                Some(ApplicationDownloadClassCounter {
+                    rule_id: classifier.entry.rule_id.clone(),
+                    classid: classifier.classid,
+                    bytes: stat.bytes,
+                    packets: stat.packets,
+                })
+            })
+            .collect())
     }
 
     pub fn clear_application_download(&self) -> Result<Option<String>, String> {
@@ -2222,6 +2260,67 @@ mod tests {
                 cgroup_path: "/user.slice/user-1000.slice/app.slice/app-example.scope".to_string(),
                 mark: expected_mark,
                 classid: expected_classid,
+            }]
+        );
+
+        fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn reads_application_download_class_counters() {
+        let temp_dir = temp_dir("application-download-class-counter-test");
+        fs::create_dir_all(&temp_dir).unwrap();
+        let tc_script = temp_dir.join("fake-tc");
+        let ip_script = temp_dir.join("fake-ip");
+
+        let entries = vec![application_download_entry(
+            "application-download-proc:steam",
+            "steam",
+            "Steam",
+            2_750_000,
+            Vec::new(),
+        )];
+        let expected_classid = application_download_classifiers(&entries).unwrap()[0]
+            .classid
+            .clone();
+        write_executable_script(
+            &tc_script,
+            format!(
+                "#!/bin/sh\n\
+                 if [ \"$1 $2 $3 $4\" = \"qdisc show dev {}\" ]; then echo 'qdisc htb {} root refcnt 2 r2q 10 default 0x2'; exit 0; fi\n\
+                 if [ \"$1 $2 $3 $4 $5\" = \"-s class show dev {}\" ]; then printf '%s\\n' \\\n\
+                   'class htb {} parent {} prio 0 rate 10Mbit ceil 10Mbit burst 1600b cburst 1600b' \\\n\
+                   ' Sent 65431421 bytes 44957 pkt (dropped 16625, overlimits 39711 requeues 0)' \\\n\
+                   ' backlog 50986b 32p requeues 0' \\\n\
+                   'class htb {} parent {} prio 0 rate 25Mbit ceil 25Mbit burst 1600b cburst 1600b' \\\n\
+                   ' Sent 306466 bytes 1366 pkt (dropped 0, overlimits 50 requeues 0)'; exit 0; fi\n\
+                 exit 0\n",
+                DOWNLOAD_IFB,
+                APP_DOWNLOAD_QDISC_HANDLE,
+                DOWNLOAD_IFB,
+                expected_classid,
+                APP_DOWNLOAD_PARENT_CLASS,
+                APP_DOWNLOAD_DEFAULT_CLASS,
+                APP_DOWNLOAD_PARENT_CLASS,
+            ),
+        );
+        write_executable_script(&ip_script, "#!/bin/sh\nexit 0\n".to_string());
+
+        let tc = TrafficControl {
+            tc_binary: tc_script.to_string_lossy().into_owned(),
+            ip_binary: ip_script.to_string_lossy().into_owned(),
+            nft_binary: "nft".to_string(),
+            bpf_download_enabled: true,
+            bpf_pin_dir: PathBuf::from(DEFAULT_BPF_PIN_DIR),
+        };
+
+        assert_eq!(
+            tc.application_download_class_counters(&entries).unwrap(),
+            vec![ApplicationDownloadClassCounter {
+                rule_id: "application-download-proc:steam".to_string(),
+                classid: expected_classid,
+                bytes: 65_431_421,
+                packets: 44_957,
             }]
         );
 
