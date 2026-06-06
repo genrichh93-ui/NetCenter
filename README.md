@@ -124,7 +124,8 @@ Do not test it over a remote-only connection.
 
 The reviewed product and architecture plan is in
 [`PLAN_REVIEWED_V3.md`](PLAN_REVIEWED_V3.md). Implementation status is tracked
-separately from planned design.
+separately from planned design. The ordered near-term implementation roadmap is
+in [`docs/implementation-roadmap.md`](docs/implementation-roadmap.md).
 
 Manual verification steps for the currently implemented behavior are in
 [`docs/manual-smoke-tests.md`](docs/manual-smoke-tests.md).
