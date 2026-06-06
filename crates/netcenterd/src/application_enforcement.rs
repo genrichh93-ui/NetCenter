@@ -584,7 +584,7 @@ fn matching_application_rule_ids(identity: &AppIdentity, rules: &[Rule]) -> Vec<
 
 fn is_broad_user_app_slice_cgroup(path: &str) -> bool {
     let normalized = path.trim().trim_start_matches('/').trim_end_matches('/');
-    normalized == "app.slice" || normalized.ends_with("/app.slice")
+    normalized.is_empty() || normalized == "app.slice" || normalized.ends_with("/app.slice")
 }
 
 struct ApplicationCgroupPaths {
@@ -1123,6 +1123,27 @@ mod tests {
                 ],
                 flows: Vec::new(),
             }]
+        );
+    }
+
+    #[test]
+    fn excludes_root_cgroup_from_application_download_plan() {
+        let identity = AppIdentity::DesktopId("org.example.App".to_string());
+        let mut application = application_snapshot(identity.clone());
+        application.cgroup_path = "/".to_string();
+        let rules = vec![application_rule(
+            "application-download-desktop://org.example.App",
+            identity,
+            Direction::Download,
+            2048,
+        )];
+
+        let plan = CgroupApplicationEnforcer.download_plan(&[application], &[], &rules);
+
+        assert!(plan.entries.is_empty());
+        assert_eq!(
+            plan.skipped[0].reason,
+            ApplicationDownloadPlanSkipReason::NoMatchingFlows
         );
     }
 

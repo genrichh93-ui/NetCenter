@@ -770,15 +770,48 @@ fn parse_parent_pid_from_stat(stat: &str) -> Option<u32> {
 }
 
 fn read_cgroup_path(process_path: &Path) -> Option<String> {
-    fs::read_to_string(process_path.join("cgroup"))
-        .ok()?
-        .lines()
-        .find_map(|line| line.splitn(3, ':').nth(2).map(ToOwned::to_owned))
+    let contents = fs::read_to_string(process_path.join("cgroup")).ok()?;
+    parse_cgroup_path(&contents)
+}
+
+fn parse_cgroup_path(contents: &str) -> Option<String> {
+    let mut fallback = None;
+    for line in contents.lines() {
+        let mut fields = line.splitn(3, ':');
+        let (Some(hierarchy), Some(controllers), Some(path)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if hierarchy == "0" && controllers.is_empty() {
+            return Some(path.to_string());
+        }
+        fallback.get_or_insert_with(|| path.to_string());
+    }
+    fallback
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefers_cgroup_v2_path_over_legacy_controller_path() {
+        let contents = "1:net_cls:/\n0::/user.slice/user-1000.slice/app.scope\n";
+
+        assert_eq!(
+            parse_cgroup_path(contents).as_deref(),
+            Some("/user.slice/user-1000.slice/app.scope")
+        );
+    }
+
+    #[test]
+    fn falls_back_to_legacy_cgroup_path_without_v2_entry() {
+        assert_eq!(
+            parse_cgroup_path("2:cpu:/legacy.slice/app.scope\n").as_deref(),
+            Some("/legacy.slice/app.scope")
+        );
+    }
 
     #[test]
     fn parses_proc_net_socket_inodes() {

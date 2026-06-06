@@ -19,6 +19,8 @@ pub const APP_UPLOAD_FILTER_PREF: &str = "49160";
 pub const APP_DOWNLOAD_FW_FILTER_PREF: &str = "49169";
 pub const APP_DOWNLOAD_FILTER_PREF: &str = "49170";
 const APP_DOWNLOAD_STAGING_FILTER_PREF: &str = "49171";
+const APP_DOWNLOAD_IPV6_FILTER_PREF: &str = "49172";
+const APP_DOWNLOAD_IPV6_STAGING_FILTER_PREF: &str = "49173";
 const APP_UPLOAD_QDISC_HANDLE: &str = "4e43:";
 const APP_UPLOAD_CLASS_MAJOR: &str = "4e43";
 const APP_UPLOAD_DEFAULT_CLASS: &str = "4e43:1";
@@ -272,6 +274,45 @@ impl TrafficControl {
         self.run_tc(&["qdisc", "del", "dev", DOWNLOAD_IFB, "root"])?;
         self.run_ip(&["link", "del", DOWNLOAD_IFB])?;
         Ok(Some(interface))
+    }
+
+    pub fn remove_download_redirect_from_interface(&self, interface: &str) -> Result<bool, String> {
+        let filter_present = match self.has_netcenter_redirect_filter(interface) {
+            Ok(present) => present,
+            Err(error) if is_absent_tc_error(&error) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if !filter_present {
+            return Ok(false);
+        }
+
+        if let Err(error) = self.run_tc(&[
+            "filter",
+            "del",
+            "dev",
+            interface,
+            "parent",
+            "ffff:",
+            "pref",
+            DOWNLOAD_FILTER_PREF,
+        ]) && !is_absent_tc_error(&error)
+        {
+            return Err(error);
+        }
+
+        match self.has_ingress_filters(interface) {
+            Ok(false) => {
+                if let Err(error) = self.run_tc(&["qdisc", "del", "dev", interface, "ingress"])
+                    && !is_absent_tc_error(&error)
+                {
+                    return Err(error);
+                }
+            }
+            Ok(true) => {}
+            Err(error) if is_absent_tc_error(&error) => {}
+            Err(error) => return Err(error),
+        }
+        Ok(true)
     }
 
     pub fn diagnostics(&self) -> ServiceDiagnostics {
@@ -750,16 +791,8 @@ impl TrafficControl {
             "ceil",
             &parent_bits_per_second,
         ])?;
-        let _ = self.run_tc(&[
-            "filter",
-            "del",
-            "dev",
-            DOWNLOAD_IFB,
-            "parent",
-            APP_DOWNLOAD_QDISC_HANDLE,
-            "pref",
-            APP_DOWNLOAD_FILTER_PREF,
-        ]);
+        let _ = self.delete_application_download_filters(APP_DOWNLOAD_STAGING_FILTER_PREF);
+        let _ = self.delete_application_download_filters(APP_DOWNLOAD_FILTER_PREF);
         let _ = self.delete_application_download_fw_filters();
 
         for classifier in classifiers {
@@ -962,16 +995,24 @@ impl TrafficControl {
     }
 
     fn delete_application_download_filters(&self, filter_pref: &str) -> Result<(), String> {
-        self.run_tc(&[
-            "filter",
-            "del",
-            "dev",
-            DOWNLOAD_IFB,
-            "parent",
-            APP_DOWNLOAD_QDISC_HANDLE,
-            "pref",
-            filter_pref,
-        ])
+        let mut first_error = None;
+        for family_pref in application_download_filter_pref_pair(filter_pref)? {
+            if let Err(error) = self.run_tc(&[
+                "filter",
+                "del",
+                "dev",
+                DOWNLOAD_IFB,
+                "parent",
+                APP_DOWNLOAD_QDISC_HANDLE,
+                "pref",
+                family_pref,
+            ]) && !is_absent_tc_error(&error)
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
     }
 
     fn active_application_download_filter_pref(&self) -> Result<Option<&'static str>, String> {
@@ -983,9 +1024,13 @@ impl TrafficControl {
             "parent",
             APP_DOWNLOAD_QDISC_HANDLE,
         ])?;
-        if has_application_download_filter_pref(&output, APP_DOWNLOAD_FILTER_PREF) {
+        if has_application_download_filter_pref(&output, APP_DOWNLOAD_FILTER_PREF)
+            || has_application_download_filter_pref(&output, APP_DOWNLOAD_IPV6_FILTER_PREF)
+        {
             Ok(Some(APP_DOWNLOAD_FILTER_PREF))
-        } else if has_application_download_filter_pref(&output, APP_DOWNLOAD_STAGING_FILTER_PREF) {
+        } else if has_application_download_filter_pref(&output, APP_DOWNLOAD_STAGING_FILTER_PREF)
+            || has_application_download_filter_pref(&output, APP_DOWNLOAD_IPV6_STAGING_FILTER_PREF)
+        {
             Ok(Some(APP_DOWNLOAD_STAGING_FILTER_PREF))
         } else {
             Ok(None)
@@ -1012,6 +1057,7 @@ impl TrafficControl {
                 );
             }
         };
+        let filter_pref = application_download_filter_pref(filter_pref, eth_protocol)?;
         let local_addr = flow.local_addr.to_string();
         let local_port = flow.local_port.to_string();
         let remote_addr = flow.remote_addr.to_string();
@@ -1237,6 +1283,33 @@ fn has_application_download_filter_pref(output: &str, filter_pref: &str) -> bool
     })
 }
 
+fn application_download_filter_pref_pair(filter_pref: &str) -> Result<[&'static str; 2], String> {
+    match filter_pref {
+        APP_DOWNLOAD_FILTER_PREF => Ok([APP_DOWNLOAD_FILTER_PREF, APP_DOWNLOAD_IPV6_FILTER_PREF]),
+        APP_DOWNLOAD_STAGING_FILTER_PREF => Ok([
+            APP_DOWNLOAD_STAGING_FILTER_PREF,
+            APP_DOWNLOAD_IPV6_STAGING_FILTER_PREF,
+        ]),
+        _ => Err(format!(
+            "unsupported application download flower filter preference {filter_pref}"
+        )),
+    }
+}
+
+fn application_download_filter_pref(
+    filter_pref: &str,
+    eth_protocol: &str,
+) -> Result<&'static str, String> {
+    let [ipv4_pref, ipv6_pref] = application_download_filter_pref_pair(filter_pref)?;
+    match eth_protocol {
+        "ip" => Ok(ipv4_pref),
+        "ipv6" => Ok(ipv6_pref),
+        _ => Err(format!(
+            "unsupported application download flower protocol {eth_protocol}"
+        )),
+    }
+}
+
 fn application_rule_class_minor(
     rule_id: &str,
     min_minor: u16,
@@ -1403,6 +1476,22 @@ fn command_error(binary: &str, args: &[&str], output: &std::process::Output) -> 
         .collect::<Vec<_>>()
         .join(" ");
     format!("{command} failed: {}", stderr.trim())
+}
+
+fn is_absent_tc_error(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    [
+        "cannot find device",
+        "no such device",
+        "parent qdisc doesn't exists",
+        "invalid handle",
+        "no such file or directory",
+        "cannot find specified filter chain",
+        "cannot find filter",
+        "filter with specified priority/protocol not found",
+    ]
+    .iter()
+    .any(|needle| error.contains(needle))
 }
 
 fn command_output_with_retry(binary: &str, args: &[&str]) -> Result<Output, String> {
@@ -1576,6 +1665,51 @@ mod tests {
         assert!(tc_log.contains(&format!(
             "class add dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_PARENT_CLASS} classid {APP_DOWNLOAD_DEFAULT_CLASS} htb rate 8192bit ceil 8192bit"
         )));
+
+        fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn removes_stale_download_redirect_after_interface_change() {
+        let temp_dir = temp_dir("remove-stale-download-redirect-test");
+        fs::create_dir_all(&temp_dir).unwrap();
+        let tc_script = temp_dir.join("fake-tc");
+        let tc_args = temp_dir.join("tc-args");
+        let deleted_marker = temp_dir.join("redirect-deleted");
+
+        write_executable_script(
+            &tc_script,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{}'\n\
+                 if [ \"$*\" = \"filter show dev wlan0 parent ffff:\" ] && [ ! -f '{}' ]; then\n\
+                   echo 'filter protocol all pref {} u32 action mirred Egress Redirect to device {}'\n\
+                 fi\n\
+                 if [ \"$*\" = \"filter del dev wlan0 parent ffff: pref {}\" ]; then touch '{}'; fi\n\
+                 exit 0\n",
+                tc_args.display(),
+                deleted_marker.display(),
+                DOWNLOAD_FILTER_PREF,
+                DOWNLOAD_IFB,
+                DOWNLOAD_FILTER_PREF,
+                deleted_marker.display(),
+            ),
+        );
+
+        let tc = TrafficControl {
+            tc_binary: tc_script.to_string_lossy().into_owned(),
+            ip_binary: "ip".to_string(),
+            nft_binary: "nft".to_string(),
+            experimental_bpf_download: false,
+            bpf_pin_dir: PathBuf::from(DEFAULT_BPF_PIN_DIR),
+        };
+
+        assert!(tc.remove_download_redirect_from_interface("wlan0").unwrap());
+        let tc_log = fs::read_to_string(tc_args).unwrap();
+        assert!(tc_log.contains(&format!(
+            "filter del dev wlan0 parent ffff: pref {DOWNLOAD_FILTER_PREF}"
+        )));
+        assert!(tc_log.contains("qdisc del dev wlan0 ingress"));
 
         fs::remove_dir_all(temp_dir).unwrap();
     }
@@ -1791,6 +1925,29 @@ mod tests {
     }
 
     #[test]
+    fn uses_distinct_ipv4_and_ipv6_flower_preferences() {
+        assert_eq!(
+            application_download_filter_pref(APP_DOWNLOAD_FILTER_PREF, "ip").unwrap(),
+            APP_DOWNLOAD_FILTER_PREF
+        );
+        assert_eq!(
+            application_download_filter_pref(APP_DOWNLOAD_FILTER_PREF, "ipv6").unwrap(),
+            APP_DOWNLOAD_IPV6_FILTER_PREF
+        );
+        assert_eq!(
+            application_download_filter_pref(APP_DOWNLOAD_STAGING_FILTER_PREF, "ipv6").unwrap(),
+            APP_DOWNLOAD_IPV6_STAGING_FILTER_PREF
+        );
+    }
+
+    #[test]
+    fn treats_missing_filter_priority_as_absent() {
+        assert!(is_absent_tc_error(
+            "tc filter del failed: Error: Filter with specified priority/protocol not found."
+        ));
+    }
+
+    #[test]
     fn applies_application_download_with_ifb_htb_and_flower_filters() {
         let temp_dir = temp_dir("application-download-test");
         fs::create_dir_all(&temp_dir).unwrap();
@@ -1876,7 +2033,7 @@ mod tests {
             "filter add dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_QDISC_HANDLE} protocol ip pref {APP_DOWNLOAD_FILTER_PREF} flower ip_proto tcp dst_ip 192.168.1.2 dst_port 40000 src_ip 203.0.113.1 src_port 443 classid {expected_classid}"
         )));
         assert!(tc_log.contains(&format!(
-            "filter add dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_QDISC_HANDLE} protocol ipv6 pref {APP_DOWNLOAD_FILTER_PREF} flower ip_proto tcp dst_ip 2001:db8::2 dst_port 40001 src_ip 2001:db8::1 src_port 443 classid {expected_classid}"
+            "filter add dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_QDISC_HANDLE} protocol ipv6 pref {APP_DOWNLOAD_IPV6_FILTER_PREF} flower ip_proto tcp dst_ip 2001:db8::2 dst_port 40001 src_ip 2001:db8::1 src_port 443 classid {expected_classid}"
         )));
         assert!(tc_log.contains(&format!(
             "filter add dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_QDISC_HANDLE} protocol ip pref {APP_DOWNLOAD_FILTER_PREF} flower ip_proto udp dst_port 50000 classid {expected_classid}"

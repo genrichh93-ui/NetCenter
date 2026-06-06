@@ -29,6 +29,11 @@ static __always_inline int is_netcenter_mark(__u32 mark) {
     return (mark & NETCENTER_MARK_MASK) == NETCENTER_MARK_BASE;
 }
 
+static __always_inline int has_ip_version(void *network, void *data_end, __u8 version) {
+    __u8 *version_ihl = network;
+    return (void *)(version_ihl + 1) <= data_end && (*version_ihl >> 4) == version;
+}
+
 SEC("cgroup/sock_create")
 int netcenter_mark_socket(struct bpf_sock *sock) {
     if (sock->family != NETCENTER_AF_INET && sock->family != NETCENTER_AF_INET6)
@@ -57,12 +62,11 @@ static __always_inline int classify_socket_mark(struct __sk_buff *skb, struct bp
     return TC_ACT_PIPE;
 }
 
-static __always_inline int classify_ipv4(struct __sk_buff *skb, void *data, void *data_end) {
-    struct ethhdr *eth = data;
-    struct iphdr *ip = (void *)(eth + 1);
+static __always_inline int classify_ipv4(struct __sk_buff *skb, void *network, void *data_end) {
+    struct iphdr *ip = network;
     if ((void *)(ip + 1) > data_end)
         return TC_ACT_PIPE;
-    if (ip->ihl < 5)
+    if (ip->version != 4 || ip->ihl < 5)
         return TC_ACT_PIPE;
 
     void *transport = (void *)ip + ip->ihl * 4;
@@ -100,10 +104,11 @@ static __always_inline int classify_ipv4(struct __sk_buff *skb, void *data, void
     return TC_ACT_PIPE;
 }
 
-static __always_inline int classify_ipv6(struct __sk_buff *skb, void *data, void *data_end) {
-    struct ethhdr *eth = data;
-    struct ipv6hdr *ip = (void *)(eth + 1);
+static __always_inline int classify_ipv6(struct __sk_buff *skb, void *network, void *data_end) {
+    struct ipv6hdr *ip = network;
     if ((void *)(ip + 1) > data_end)
+        return TC_ACT_PIPE;
+    if (ip->version != 6)
         return TC_ACT_PIPE;
 
     void *transport = ip + 1;
@@ -147,12 +152,24 @@ int netcenter_ingress_action(struct __sk_buff *skb) {
     void *data_end = (void *)(long)skb->data_end;
     struct ethhdr *eth = data;
 
-    if ((void *)(eth + 1) > data_end)
-        return TC_ACT_PIPE;
+    if ((void *)(eth + 1) <= data_end) {
+        void *network = eth + 1;
 
-    if (eth->h_proto == bpf_htons(ETH_P_IP))
+        if (eth->h_proto == bpf_htons(ETH_P_IP) &&
+            has_ip_version(network, data_end, 4))
+            return classify_ipv4(skb, network, data_end);
+        if (eth->h_proto == bpf_htons(ETH_P_IPV6) &&
+            has_ip_version(network, data_end, 6))
+            return classify_ipv6(skb, network, data_end);
+    }
+
+    /*
+     * TUN interfaces expose raw L3 packets at tc ingress. Their skb protocol
+     * still identifies IPv4/IPv6, but no Ethernet header precedes the packet.
+     */
+    if (skb->protocol == bpf_htons(ETH_P_IP) && has_ip_version(data, data_end, 4))
         return classify_ipv4(skb, data, data_end);
-    if (eth->h_proto == bpf_htons(ETH_P_IPV6))
+    if (skb->protocol == bpf_htons(ETH_P_IPV6) && has_ip_version(data, data_end, 6))
         return classify_ipv6(skb, data, data_end);
 
     return TC_ACT_PIPE;

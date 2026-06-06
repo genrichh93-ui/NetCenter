@@ -25,9 +25,15 @@ const APPLICATION_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(1);
 type ApplicationUploadSignatureCache =
     Arc<std::sync::Mutex<Option<Vec<ApplicationUploadPlanEntry>>>>;
 type ApplicationDownloadSignatureCache =
-    Arc<std::sync::Mutex<Option<Vec<ApplicationDownloadPlanEntry>>>>;
+    Arc<std::sync::Mutex<Option<ApplicationDownloadSignature>>>;
 type SharedApplicationSnapshotCache = Arc<std::sync::Mutex<ApplicationSnapshotCache>>;
 type SharedTrafficSampler = Arc<std::sync::Mutex<ApplicationTrafficSampler>>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ApplicationDownloadSignature {
+    interface: Option<String>,
+    entries: Vec<ApplicationDownloadPlanEntry>,
+}
 
 fn authorize_rule_change(header: &Header<'_>) -> Result<(), zbus::fdo::Error> {
     let sender = header
@@ -112,8 +118,15 @@ pub(crate) fn application_upload_signature(
 
 pub(crate) fn application_download_signature(
     entries: &[ApplicationDownloadPlanEntry],
-) -> Vec<ApplicationDownloadPlanEntry> {
-    entries
+) -> ApplicationDownloadSignature {
+    application_download_signature_for_interface(entries, default_interface().ok())
+}
+
+fn application_download_signature_for_interface(
+    entries: &[ApplicationDownloadPlanEntry],
+    interface: Option<String>,
+) -> ApplicationDownloadSignature {
+    let entries = entries
         .iter()
         .map(|entry| ApplicationDownloadPlanEntry {
             rule_id: entry.rule_id.clone(),
@@ -123,7 +136,49 @@ pub(crate) fn application_download_signature(
             cgroup_paths: entry.cgroup_paths.clone(),
             flows: entry.flows.clone(),
         })
-        .collect()
+        .collect();
+    ApplicationDownloadSignature { interface, entries }
+}
+
+fn stale_application_download_interface(
+    previous: Option<&ApplicationDownloadSignature>,
+    current: &ApplicationDownloadSignature,
+) -> Option<String> {
+    previous
+        .and_then(|signature| signature.interface.as_ref())
+        .filter(|interface| Some(interface.as_str()) != current.interface.as_deref())
+        .cloned()
+}
+
+fn application_download_bpf_marks_changed(
+    previous: Option<&ApplicationDownloadSignature>,
+    entries: &[ApplicationDownloadPlanEntry],
+) -> Result<bool, String> {
+    let current_marks = application_download_cgroup_marks(entries)?;
+    let Some(previous) = previous else {
+        return Ok(true);
+    };
+    Ok(application_download_cgroup_marks(&previous.entries)? != current_marks)
+}
+
+fn retire_stale_application_download_redirect(
+    traffic_control: &TrafficControl,
+    interface: Option<String>,
+) {
+    let Some(interface) = interface else {
+        return;
+    };
+    match traffic_control.remove_download_redirect_from_interface(&interface) {
+        Ok(true) => {
+            println!("netcenterd: removed stale download redirect from {interface}");
+        }
+        Ok(false) => {}
+        Err(error) => {
+            eprintln!(
+                "netcenterd: could not remove stale download redirect from {interface}: {error}"
+            );
+        }
+    }
 }
 
 fn has_active_global_rule(rules: &[netcenter_core::Rule], direction: Direction) -> bool {
@@ -260,12 +315,15 @@ fn store_application_upload_signature(
 fn store_application_download_signature(
     cache: &ApplicationDownloadSignatureCache,
     entries: &[ApplicationDownloadPlanEntry],
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
+    let signature = application_download_signature(entries);
     let mut cached_signature = cache
         .lock()
         .map_err(|_| "application download signature lock poisoned".to_string())?;
-    *cached_signature = Some(application_download_signature(entries));
-    Ok(())
+    let stale_interface =
+        stale_application_download_interface(cached_signature.as_ref(), &signature);
+    *cached_signature = Some(signature);
+    Ok(stale_interface)
 }
 
 fn reconcile_application_upload(
@@ -307,6 +365,10 @@ fn reconcile_application_download(
     let mut cached_signature = application_download_signature_cache
         .lock()
         .map_err(|_| "application download signature lock poisoned".to_string())?;
+    let stale_interface =
+        stale_application_download_interface(cached_signature.as_ref(), &signature);
+    let bpf_marks_changed =
+        application_download_bpf_marks_changed(cached_signature.as_ref(), &plan.entries)?;
     let global_download_limit = active_global_limit(rules, Direction::Download);
     if cached_signature.as_ref() == Some(&signature) {
         return Ok(());
@@ -317,11 +379,16 @@ fn reconcile_application_download(
             Some(limit) => traffic_control.apply_global_download(limit).map(|_| ())?,
             None => traffic_control.clear_application_download().map(|_| ())?,
         }
-        sync_application_download_bpf(bpf_download_backend, &[])?;
+        if bpf_marks_changed {
+            sync_application_download_bpf(bpf_download_backend, &[])?;
+        }
     } else {
         traffic_control.refresh_application_download(&plan, global_download_limit)?;
-        sync_application_download_bpf(bpf_download_backend, &plan.entries)?;
+        if bpf_marks_changed {
+            sync_application_download_bpf(bpf_download_backend, &plan.entries)?;
+        }
     }
+    retire_stale_application_download_redirect(traffic_control, stale_interface);
     *cached_signature = Some(signature);
     Ok(())
 }
@@ -365,8 +432,11 @@ impl NetCenterManager {
         &self,
         entries: &[ApplicationDownloadPlanEntry],
     ) -> Result<(), zbus::fdo::Error> {
-        store_application_download_signature(&self.application_download_signature, entries)
-            .map_err(zbus::fdo::Error::Failed)
+        let stale_interface =
+            store_application_download_signature(&self.application_download_signature, entries)
+                .map_err(zbus::fdo::Error::Failed)?;
+        retire_stale_application_download_redirect(&self.traffic_control, stale_interface);
+        Ok(())
     }
 }
 
@@ -865,6 +935,16 @@ mod tests {
             application_upload_signature(&[left]),
             application_upload_signature(&[right])
         );
+    }
+
+    #[test]
+    fn application_download_signature_changes_with_default_interface() {
+        let wlan_signature =
+            application_download_signature_for_interface(&[], Some("wlan0".to_string()));
+        let tun_signature =
+            application_download_signature_for_interface(&[], Some("tun0".to_string()));
+
+        assert_ne!(wlan_signature, tun_signature);
     }
 
     fn application_upload_entry() -> ApplicationUploadPlanEntry {

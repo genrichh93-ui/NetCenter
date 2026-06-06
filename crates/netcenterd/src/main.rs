@@ -182,7 +182,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             "netcenterd: could not clear application download eBPF marks: {error}"
                         );
                     }
-                    initial_application_download_signature = Some(Vec::new());
+                    initial_application_download_signature =
+                        Some(application_download_signature(&[]));
                 }
                 Err(error) => {
                     eprintln!(
