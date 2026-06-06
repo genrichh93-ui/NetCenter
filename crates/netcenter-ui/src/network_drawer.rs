@@ -111,9 +111,9 @@ pub(crate) fn create_network_drawer() -> NetworkDrawer {
     global_row.append(&global_header);
 
     let global_drawing_area = gtk::DrawingArea::builder()
-        .height_request(72)
+        .height_request(120)
         .content_width(200)
-        .content_height(72)
+        .content_height(120)
         .build();
     global_row.append(&global_drawing_area);
 
@@ -424,9 +424,9 @@ impl NetworkDrawer {
                 row_box.append(&header_box);
 
                 let drawing_area = gtk::DrawingArea::builder()
-                    .height_request(56)
+                    .height_request(120)
                     .content_width(200)
-                    .content_height(56)
+                    .content_height(120)
                     .build();
 
                 let download_limit =

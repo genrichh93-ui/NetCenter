@@ -35,6 +35,22 @@ pub(crate) struct ApplicationRow {
     upload_dropdown: gtk::DropDown,
 }
 
+fn enable_row_subtitle_markup(row: &adw::ExpanderRow) {
+    fn traverse(widget: &gtk::Widget) {
+        if let Some(label) = widget.downcast_ref::<gtk::Label>()
+            && label.has_css_class("subtitle")
+        {
+            label.set_use_markup(true);
+        }
+        let mut child = widget.first_child();
+        while let Some(c) = child {
+            traverse(&c);
+            child = c.next_sibling();
+        }
+    }
+    traverse(row.upcast_ref::<gtk::Widget>());
+}
+
 pub(crate) fn create_application_rows(
     list_box: &gtk::ListBox,
     count: usize,
@@ -47,6 +63,7 @@ pub(crate) fn create_application_rows(
                 .subtitle("")
                 .expanded(false)
                 .build();
+            enable_row_subtitle_markup(&row);
             let icon = gtk::Image::from_icon_name("application-x-executable-symbolic");
             icon.set_pixel_size(24);
             row.add_prefix(&icon);
@@ -258,7 +275,17 @@ fn update_rule_controls(
 fn format_application_subtitle(application: &ApplicationSnapshot) -> String {
     let traffic = format_traffic_rates(application.download_rate_bps, application.upload_rate_bps);
     match application_rule_status_text(application) {
-        Some(status) => format!("{status} • {traffic}"),
+        Some(status) => {
+            let color = match application.state {
+                RuleState::Active => "#26a269", // Success Green
+                RuleState::Inactive | RuleState::Pending | RuleState::Degraded => "#c09553", // Warning Yellow
+                RuleState::Failed | RuleState::Unsupported | RuleState::Stale => "#c01c1c", // Error Red
+            };
+            format!(
+                "<span foreground='{}'>{}</span> • {}",
+                color, status, traffic
+            )
+        }
         None => traffic,
     }
 }
@@ -838,7 +865,11 @@ mod tests {
 
         let subtitle = format_application_subtitle(&application);
 
-        assert!(subtitle.starts_with("Rule saved, enforcement pending • "));
+        assert!(
+            subtitle.starts_with(
+                "<span foreground='#c09553'>Rule saved, enforcement pending</span> • "
+            )
+        );
         assert!(subtitle.contains('↓'));
         assert!(subtitle.contains('↑'));
     }
@@ -851,7 +882,7 @@ mod tests {
 
         let subtitle = format_application_subtitle(&application);
 
-        assert!(subtitle.starts_with("Rule failed • "));
+        assert!(subtitle.starts_with("<span foreground='#c01c1c'>Rule failed</span> • "));
     }
 
     #[test]
@@ -865,7 +896,9 @@ mod tests {
 
         let subtitle = format_application_subtitle(&application);
 
-        assert!(subtitle.starts_with("Rule partially supported • "));
+        assert!(
+            subtitle.starts_with("<span foreground='#c09553'>Rule partially supported</span> • ")
+        );
     }
 
     #[test]

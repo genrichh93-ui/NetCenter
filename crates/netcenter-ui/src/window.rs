@@ -17,6 +17,7 @@ use std::time::Duration;
 pub(crate) fn build_ui(app: &adw::Application) {
     let main_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
+        .height_request(650)
         .build();
 
     let header = adw::HeaderBar::builder()
@@ -111,10 +112,7 @@ pub(crate) fn build_ui(app: &adw::Application) {
         .build();
     overview.add(&shaping_status_row);
 
-    let rules_group = adw::PreferencesGroup::builder()
-        .title("Rules")
-        .description("Enable a rule and expand it to edit traffic limits.")
-        .build();
+    let rules_group = adw::PreferencesGroup::builder().title("Rules").build();
     content.append(&rules_group);
 
     let global_row = adw::ActionRow::builder()
@@ -239,13 +237,7 @@ pub(crate) fn build_ui(app: &adw::Application) {
     popover.set_child(Some(&popover_box));
     detail_button.set_popover(Some(&popover));
 
-    let applications_group = adw::PreferencesGroup::builder()
-        .title("Applications")
-        .description(
-            "Processes with active network sockets. Live rates cover active non-loopback TCP sockets.",
-        )
-        .vexpand(true)
-        .build();
+    let applications_group = adw::PreferencesGroup::builder().vexpand(true).build();
     content.append(&applications_group);
 
     let application_filter_row = gtk::Box::builder()
@@ -296,7 +288,7 @@ pub(crate) fn build_ui(app: &adw::Application) {
     let application_rows = create_application_rows(&application_list, 64, sender.clone());
 
     let feedback = gtk::Label::builder()
-        .label("Application rules can be saved now. Per-application kernel enforcement is next.")
+        .label("")
         .wrap(true)
         .xalign(0.0)
         .css_classes(["dim-label"])
@@ -307,8 +299,9 @@ pub(crate) fn build_ui(app: &adw::Application) {
         .application(app)
         .content(&main_box)
         .default_width(900)
-        .default_height(460)
+        .default_height(650)
         .build();
+    window.set_size_request(375, 650);
 
     let sv_notify = split_view.clone();
     window.connect_default_width_notify(move |win| {
