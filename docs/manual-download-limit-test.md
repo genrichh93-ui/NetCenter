@@ -33,8 +33,12 @@ automatically.
 If the service is installed via `just install-runtime-files`, start it with:
 
 ```bash
+just install-runtime-files
 sudo systemctl start netcenterd
 ```
+
+Run the install recipe without `sudo`; it requests privileges only for the
+installation steps after building with the current user's Rust toolchain.
 
 The service uses `NETCENTER_DOWNLOAD_BACKEND=auto` and
 `NETCENTER_BPF_OBJECT=/usr/lib/netcenter/netcenter_mark.bpf.o` by default.

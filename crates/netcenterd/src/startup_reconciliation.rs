@@ -35,20 +35,23 @@ impl ReconciliationReport {
     }
 }
 
-/// Removes stale NetCenter-owned runtime artifacts before persisted rules are
-/// reapplied. Foreign ingress filters and qdiscs are preserved.
-pub fn clean_stale_startup_artifacts(
+/// Removes stale NetCenter-owned runtime artifacts during startup or pause.
+/// Foreign ingress filters and qdiscs are preserved.
+pub fn clean_stale_runtime_artifacts(
     traffic_control: &TrafficControl,
     current_interface: &str,
 ) -> ReconciliationReport {
     let mut report = ReconciliationReport::default();
     let mut interfaces = BTreeSet::from([current_interface.to_string()]);
+    let mut redirect_cleanup_failed = false;
     match traffic_control.interface_names() {
         Ok(names) => interfaces.extend(names),
-        Err(error) => report.add_error(format!("could not enumerate network interfaces: {error}")),
+        Err(error) => {
+            redirect_cleanup_failed = true;
+            report.add_error(format!("could not enumerate network interfaces: {error}"));
+        }
     }
 
-    let mut redirect_cleanup_failed = false;
     for interface in interfaces {
         match traffic_control.remove_download_redirect_from_interface(&interface) {
             Ok(true) => report.removed_download_redirects.push(interface),
@@ -167,7 +170,7 @@ mod tests {
             absent_nft_script(),
         );
 
-        let report = clean_stale_startup_artifacts(&tc, "eth0");
+        let report = clean_stale_runtime_artifacts(&tc, "eth0");
 
         assert_eq!(report, ReconciliationReport::default());
         fs::remove_dir_all(temp_dir).unwrap();
@@ -214,7 +217,7 @@ mod tests {
             ),
         );
 
-        let report = clean_stale_startup_artifacts(&tc, "tun0");
+        let report = clean_stale_runtime_artifacts(&tc, "tun0");
 
         assert_eq!(report.removed_download_redirects, vec!["wlan0"]);
         assert!(report.stale_ifb_link_removed);
@@ -245,7 +248,7 @@ mod tests {
             absent_nft_script(),
         );
 
-        let report = clean_stale_startup_artifacts(&tc, "eth0");
+        let report = clean_stale_runtime_artifacts(&tc, "eth0");
 
         assert!(report.removed_download_redirects.is_empty());
         assert!(!fs::read_to_string(tc_log).unwrap().contains("filter del"));
@@ -271,7 +274,35 @@ mod tests {
             absent_nft_script(),
         );
 
-        let report = clean_stale_startup_artifacts(&tc, "wlan0");
+        let report = clean_stale_runtime_artifacts(&tc, "wlan0");
+
+        assert!(report.has_errors());
+        assert!(!report.stale_ifb_link_removed);
+        assert!(
+            !fs::read_to_string(ip_log)
+                .unwrap()
+                .contains("link del ifb-netcenter")
+        );
+        fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn interface_enumeration_failure_preserves_ifb() {
+        let temp_dir = temp_dir("enumeration-failure");
+        let ip_log = temp_dir.join("ip-log");
+        let tc = traffic_control(
+            &temp_dir,
+            "#!/bin/sh\nexit 0\n".to_string(),
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
+                 if [ \"$*\" = \"-o link show\" ]; then echo 'permission denied' >&2; exit 2; fi\n\
+                 exit 0\n",
+                ip_log.display()
+            ),
+            absent_nft_script(),
+        );
+
+        let report = clean_stale_runtime_artifacts(&tc, "eth0");
 
         assert!(report.has_errors());
         assert!(!report.stale_ifb_link_removed);
@@ -319,8 +350,8 @@ mod tests {
             ),
         );
 
-        let first = clean_stale_startup_artifacts(&tc, "eth0");
-        let second = clean_stale_startup_artifacts(&tc, "eth0");
+        let first = clean_stale_runtime_artifacts(&tc, "eth0");
+        let second = clean_stale_runtime_artifacts(&tc, "eth0");
 
         assert_eq!(first.removed_download_redirects, vec!["eth0"]);
         assert!(first.stale_ifb_link_removed);

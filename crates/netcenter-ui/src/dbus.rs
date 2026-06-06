@@ -3,6 +3,7 @@ use netcenter_core::{
     RuleTarget, ServiceDiagnostics,
 };
 use std::sync::mpsc;
+use std::time::Duration;
 use zbus::proxy;
 
 pub(crate) const GLOBAL_UPLOAD_RULE_ID: &str = "global-upload";
@@ -22,6 +23,8 @@ trait NetCenterManager {
     fn get_download_backend_status(&self) -> zbus::Result<String>;
     fn set_rule(&self, rule_json: &str) -> zbus::Result<bool>;
     fn remove_rule(&self, rule_id: &str) -> zbus::Result<bool>;
+    fn get_enforcement_paused(&self) -> zbus::Result<bool>;
+    fn set_enforcement_paused(&self, paused: bool) -> zbus::Result<()>;
 }
 
 pub(crate) struct ServiceSnapshot {
@@ -33,11 +36,13 @@ pub(crate) struct ServiceSnapshot {
     pub rules: Vec<Rule>,
     pub applications: Vec<ApplicationSnapshot>,
     pub download_backend_status: Option<DownloadBackendStatus>,
+    pub enforcement_paused: bool,
 }
 
 pub(crate) enum UiMessage {
     Snapshot(Box<Result<ServiceSnapshot, String>>),
     Mutation(Result<String, String>),
+    ExitPauseFinished(Result<(), String>),
 }
 
 pub(crate) fn request_snapshot(sender: mpsc::Sender<UiMessage>) {
@@ -145,6 +150,10 @@ async fn fetch_snapshot() -> Result<ServiceSnapshot, String> {
         Ok(json) => serde_json::from_str(&json).ok(),
         Err(_) => None,
     };
+    let enforcement_paused = proxy
+        .get_enforcement_paused()
+        .await
+        .map_err(|error| error.to_string())?;
     let upload_limit = rules
         .iter()
         .find(|rule| rule.id == GLOBAL_UPLOAD_RULE_ID)
@@ -173,6 +182,7 @@ async fn fetch_snapshot() -> Result<ServiceSnapshot, String> {
         rules,
         applications,
         download_backend_status,
+        enforcement_paused,
     })
 }
 
@@ -354,4 +364,89 @@ pub(crate) fn application_rule_id(identity: &AppIdentity, direction: Direction) 
         },
         identity
     )
+}
+
+pub(crate) fn resume_enforcement(sender: mpsc::Sender<UiMessage>) {
+    run_async(sender, |runtime| {
+        UiMessage::Mutation(runtime.block_on(set_paused_state(false)))
+    });
+}
+
+pub(crate) fn pause_enforcement_for_exit(sender: mpsc::Sender<UiMessage>) {
+    run_async(sender, |runtime| {
+        let result = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), set_paused_state(true))
+                .await
+                .map_err(|_| "Timed out while pausing limits on exit.".to_string())?
+                .map(|_| ())
+        });
+        UiMessage::ExitPauseFinished(result)
+    });
+}
+
+async fn set_paused_state(paused: bool) -> Result<String, String> {
+    let proxy = manager_proxy().await?;
+    proxy
+        .set_enforcement_paused(paused)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(if paused {
+        "Paused all limits.".to_string()
+    } else {
+        "Resumed limits.".to_string()
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum ExitAction {
+    KeepActive,
+    PauseAll,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct UiConfig {
+    pub(crate) exit_action: ExitAction,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            exit_action: ExitAction::KeepActive,
+        }
+    }
+}
+
+impl UiConfig {
+    pub(crate) fn load() -> Self {
+        let path = Self::path();
+        std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|content| serde_json::from_str::<UiConfig>(&content).ok())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn save(&self) {
+        let path = Self::path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(content) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(&path, content);
+        }
+    }
+
+    fn path() -> std::path::PathBuf {
+        glib::user_config_dir().join("netcenter-ui.json")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ui_config_defaults_to_keep_active() {
+        let default_config = UiConfig::default();
+        assert_eq!(default_config.exit_action, ExitAction::KeepActive);
+    }
 }

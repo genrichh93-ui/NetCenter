@@ -43,6 +43,13 @@ pub(crate) fn build_ui(app: &adw::Application) {
     header.pack_end(&settings_button);
     main_box.append(&header);
 
+    let banner = adw::Banner::builder()
+        .title("All limits are paused")
+        .button_label("Resume limits")
+        .revealed(false)
+        .build();
+    main_box.append(&banner);
+
     let network_drawer = Rc::new(crate::network_drawer::create_network_drawer());
 
     let content = gtk::Box::builder()
@@ -283,6 +290,11 @@ pub(crate) fn build_ui(app: &adw::Application) {
     let (sender, receiver) = mpsc::channel::<crate::dbus::UiMessage>();
     crate::dbus::request_snapshot(sender.clone());
 
+    let banner_sender = sender.clone();
+    banner.connect_button_clicked(move |_| {
+        crate::dbus::resume_enforcement(banner_sender.clone());
+    });
+
     let latest_settings_view = Rc::new(RefCell::new(None::<crate::settings_view::SettingsView>));
 
     let application_rows = create_application_rows(&application_list, 64, sender.clone());
@@ -302,6 +314,25 @@ pub(crate) fn build_ui(app: &adw::Application) {
         .default_height(650)
         .build();
     window.set_size_request(375, 650);
+
+    let exit_pause_in_progress = Rc::new(Cell::new(false));
+    let exit_allowed = Rc::new(Cell::new(false));
+    let close_pause_in_progress = exit_pause_in_progress.clone();
+    let close_exit_allowed = exit_allowed.clone();
+    let close_sender = sender.clone();
+    window.connect_close_request(move |_| {
+        if close_exit_allowed.get() {
+            return glib::Propagation::Proceed;
+        }
+        let config = crate::dbus::UiConfig::load();
+        if config.exit_action == crate::dbus::ExitAction::KeepActive {
+            return glib::Propagation::Proceed;
+        }
+        if !close_pause_in_progress.replace(true) {
+            crate::dbus::pause_enforcement_for_exit(close_sender.clone());
+        }
+        glib::Propagation::Stop
+    });
 
     let sv_notify = split_view.clone();
     window.connect_default_width_notify(move |win| {
@@ -462,11 +493,15 @@ pub(crate) fn build_ui(app: &adw::Application) {
     let popover_for_snapshot = popover.clone();
     let timeout_settings_view = latest_settings_view.clone();
     let timeout_drawer = network_drawer.clone();
+    let timeout_banner = banner.clone();
+    let timeout_window = window.clone();
+    let timeout_exit_allowed = exit_allowed.clone();
     glib::timeout_add_local(Duration::from_millis(200), move || {
         while let Ok(message) = receiver.try_recv() {
             match message {
                 crate::dbus::UiMessage::Snapshot(snapshot) => match *snapshot {
                     Ok(snapshot) => {
+                        timeout_banner.set_revealed(snapshot.enforcement_paused);
                         if let Some(ref view) = *timeout_settings_view.borrow() {
                             view.update(&snapshot);
                         }
@@ -536,6 +571,7 @@ pub(crate) fn build_ui(app: &adw::Application) {
                         );
                     }
                     Err(error) => {
+                        timeout_banner.set_revealed(false);
                         if let Some(ref view) = *timeout_settings_view.borrow() {
                             view.clear();
                         }
@@ -572,6 +608,13 @@ pub(crate) fn build_ui(app: &adw::Application) {
                 crate::dbus::UiMessage::Mutation(Err(error)) => {
                     feedback.set_text(&error);
                     feedback.set_css_classes(&["error"]);
+                }
+                crate::dbus::UiMessage::ExitPauseFinished(result) => {
+                    if let Err(error) = result {
+                        eprintln!("Failed to pause enforcement on exit: {error}");
+                    }
+                    timeout_exit_allowed.set(true);
+                    timeout_window.close();
                 }
             }
         }

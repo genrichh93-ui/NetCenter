@@ -51,6 +51,9 @@ just install-runtime-files
 sudo systemctl enable --now netcenterd
 ```
 
+Run the recipe as your regular user, not through `sudo`; it builds with the
+user's Rust toolchain and elevates only the installation steps internally.
+
 The installed service uses `NETCENTER_DOWNLOAD_BACKEND=auto` and loads the BPF
 object from `/usr/lib/netcenter/netcenter_mark.bpf.o`. The install recipe builds
 the BPF object and release daemon/CLI, installs the systemd unit, and installs

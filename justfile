@@ -21,6 +21,7 @@ fmt:
 # Build the eBPF download-marking spike object
 build-bpf-mark:
     mkdir -p target/bpf
+    rm -f target/bpf/netcenter_mark.bpf.o
     clang -O2 -g -target bpf -c bpf/netcenter_mark.bpf.c -o target/bpf/netcenter_mark.bpf.o
     llvm-objdump -h target/bpf/netcenter_mark.bpf.o
 
@@ -42,6 +43,7 @@ run-daemon-dev:
 
 # Install runtime files for the production service
 install-runtime-files:
+    [ "$(id -u)" -ne 0 ] || { echo "ERROR: run 'just install-runtime-files' without sudo; the recipe elevates only install steps." >&2; exit 1; }
     just build-bpf-mark
     cargo build --release -p netcenterd -p netcenterctl -p netcenter-ui
     sudo mkdir -p /usr/lib/netcenter

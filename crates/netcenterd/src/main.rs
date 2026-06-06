@@ -11,7 +11,7 @@ use crate::application_enforcement::CgroupApplicationEnforcer;
 use crate::applications::collect_application_state;
 use crate::daemon::{
     ApplicationSnapshotCache, NetCenterManager, application_download_signature,
-    application_upload_signature, spawn_application_snapshot_sampler,
+    application_upload_signature, clear_enforcement, spawn_application_snapshot_sampler,
     sync_application_download_bpf,
 };
 use crate::state::{DaemonState, state_path};
@@ -56,7 +56,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         download_backend_status.resolved_backend == netcenter_core::ResolvedBackend::Ebpf,
     );
 
-    let reconciliation_report = startup_reconciliation::clean_stale_startup_artifacts(
+    let reconciliation_report = startup_reconciliation::clean_stale_runtime_artifacts(
         &traffic_control,
         &default_interface()?,
     );
@@ -68,107 +68,126 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut initial_application_download_signature = None;
     {
         let state_guard = state.lock().await;
-        reapply_persisted_rules(&state_guard, &traffic_control)?;
-        let collected = collect_application_state(&state_guard.rules, &application_enforcer)?;
-        let application_upload_plan =
-            application_enforcer.upload_plan(&collected.applications, &state_guard.rules);
-        if !application_upload_plan.entries.is_empty() {
-            match traffic_control.apply_application_upload(&application_upload_plan) {
-                Ok(result) => {
-                    initial_application_upload_signature = Some(application_upload_signature(
-                        &application_upload_plan.entries,
-                    ));
-                    println!(
-                        "netcenterd: restored application upload limits on {}",
-                        result.interface
-                    );
-                }
-                Err(error) => {
-                    eprintln!("netcenterd: could not restore application upload limits: {error}");
-                }
+        if state_guard.enforcement_paused {
+            clear_enforcement(&traffic_control, bpf_download_backend.as_ref())?;
+            initial_application_upload_signature = Some(Vec::new());
+            initial_application_download_signature = Some(application_download_signature(&[]));
+
+            let collected = collect_application_state(&state_guard.rules, &application_enforcer)?;
+            let mut initial_applications = collected.applications.clone();
+            if let Ok(mut telemetry) = telemetry.lock() {
+                telemetry.enrich(&mut initial_applications);
+            }
+            if let Ok(mut cache) = application_cache.lock() {
+                cache.store_success(initial_applications);
             }
         } else {
-            match traffic_control.clear_application_upload() {
-                Ok(_) => initial_application_upload_signature = Some(Vec::new()),
-                Err(error) => {
-                    eprintln!(
-                        "netcenterd: could not clear stale application upload limits: {error}"
-                    );
-                }
-            }
-        }
-
-        let application_download_plan = application_enforcer.download_plan(
-            &collected.applications,
-            &collected.download_flows,
-            &state_guard.rules,
-        );
-        let global_download_limit = state_guard
-            .rules
-            .iter()
-            .find(|rule| {
-                rule.enabled
-                    && matches!(rule.target, RuleTarget::Global)
-                    && rule.direction == Direction::Download
-            })
-            .and_then(|rule| match rule.limit {
-                netcenter_core::LimitMode::Rate {
-                    bytes_per_second, ..
-                } => Some(bytes_per_second),
-                netcenter_core::LimitMode::Unlimited => None,
-            });
-        if !application_download_plan.entries.is_empty() {
-            match traffic_control
-                .apply_application_download(&application_download_plan, global_download_limit)
-            {
-                Ok(result) => {
-                    if let Err(error) = sync_application_download_bpf(
-                        bpf_download_backend.as_ref(),
-                        &application_download_plan.entries,
-                    ) {
-                        eprintln!(
-                            "netcenterd: could not restore application download eBPF marks: {error}"
+            reapply_persisted_rules(&state_guard, &traffic_control)?;
+            let collected = collect_application_state(&state_guard.rules, &application_enforcer)?;
+            let application_upload_plan =
+                application_enforcer.upload_plan(&collected.applications, &state_guard.rules);
+            if !application_upload_plan.entries.is_empty() {
+                match traffic_control.apply_application_upload(&application_upload_plan) {
+                    Ok(result) => {
+                        initial_application_upload_signature = Some(application_upload_signature(
+                            &application_upload_plan.entries,
+                        ));
+                        println!(
+                            "netcenterd: restored application upload limits on {}",
+                            result.interface
                         );
                     }
-                    initial_application_download_signature = Some(application_download_signature(
-                        &application_download_plan.entries,
-                    ));
-                    println!(
-                        "netcenterd: restored/applied application download limits on {}",
-                        result.interface
-                    );
-                }
-                Err(error) => {
-                    eprintln!("netcenterd: could not restore application download limits: {error}");
-                }
-            }
-        } else if global_download_limit.is_none() {
-            match traffic_control.clear_application_download() {
-                Ok(_) => {
-                    if let Err(error) =
-                        sync_application_download_bpf(bpf_download_backend.as_ref(), &[])
-                    {
+                    Err(error) => {
                         eprintln!(
-                            "netcenterd: could not clear application download eBPF marks: {error}"
+                            "netcenterd: could not restore application upload limits: {error}"
                         );
                     }
-                    initial_application_download_signature =
-                        Some(application_download_signature(&[]));
                 }
-                Err(error) => {
-                    eprintln!(
-                        "netcenterd: could not clear stale application download limits: {error}"
-                    );
+            } else {
+                match traffic_control.clear_application_upload() {
+                    Ok(_) => initial_application_upload_signature = Some(Vec::new()),
+                    Err(error) => {
+                        eprintln!(
+                            "netcenterd: could not clear stale application upload limits: {error}"
+                        );
+                    }
                 }
             }
-        }
 
-        let mut initial_applications = collected.applications.clone();
-        if let Ok(mut telemetry) = telemetry.lock() {
-            telemetry.enrich(&mut initial_applications);
-        }
-        if let Ok(mut cache) = application_cache.lock() {
-            cache.store_success(initial_applications);
+            let application_download_plan = application_enforcer.download_plan(
+                &collected.applications,
+                &collected.download_flows,
+                &state_guard.rules,
+            );
+            let global_download_limit = state_guard
+                .rules
+                .iter()
+                .find(|rule| {
+                    rule.enabled
+                        && matches!(rule.target, RuleTarget::Global)
+                        && rule.direction == Direction::Download
+                })
+                .and_then(|rule| match rule.limit {
+                    netcenter_core::LimitMode::Rate {
+                        bytes_per_second, ..
+                    } => Some(bytes_per_second),
+                    netcenter_core::LimitMode::Unlimited => None,
+                });
+            if !application_download_plan.entries.is_empty() {
+                match traffic_control
+                    .apply_application_download(&application_download_plan, global_download_limit)
+                {
+                    Ok(result) => {
+                        if let Err(error) = sync_application_download_bpf(
+                            bpf_download_backend.as_ref(),
+                            &application_download_plan.entries,
+                        ) {
+                            eprintln!(
+                                "netcenterd: could not restore application download eBPF marks: {error}"
+                            );
+                        }
+                        initial_application_download_signature = Some(
+                            application_download_signature(&application_download_plan.entries),
+                        );
+                        println!(
+                            "netcenterd: restored/applied application download limits on {}",
+                            result.interface
+                        );
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "netcenterd: could not restore application download limits: {error}"
+                        );
+                    }
+                }
+            } else if global_download_limit.is_none() {
+                match traffic_control.clear_application_download() {
+                    Ok(_) => {
+                        if let Err(error) =
+                            sync_application_download_bpf(bpf_download_backend.as_ref(), &[])
+                        {
+                            eprintln!(
+                                "netcenterd: could not clear application download eBPF marks: {error}"
+                            );
+                        }
+                        initial_application_download_signature =
+                            Some(application_download_signature(&[]));
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "netcenterd: could not clear stale application download limits: {error}"
+                        );
+                    }
+                }
+            }
+
+            let mut initial_applications = collected.applications.clone();
+            if let Ok(mut telemetry) = telemetry.lock() {
+                telemetry.enrich(&mut initial_applications);
+            }
+            if let Ok(mut cache) = application_cache.lock() {
+                cache.store_success(initial_applications);
+            }
         }
     }
 

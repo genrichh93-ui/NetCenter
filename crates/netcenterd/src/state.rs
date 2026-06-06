@@ -6,24 +6,41 @@ use std::path::PathBuf;
 pub const GLOBAL_UPLOAD_RULE_ID: &str = "global-upload";
 pub const GLOBAL_DOWNLOAD_RULE_ID: &str = "global-download";
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct PersistentState {
+    pub rules: Vec<Rule>,
+    #[serde(default)]
+    pub enforcement_paused: bool,
+}
+
 pub struct DaemonState {
     pub rules: Vec<Rule>,
+    pub enforcement_paused: bool,
     pub rules_path: PathBuf,
 }
 
 impl DaemonState {
     pub fn load(path: PathBuf) -> Result<Self, String> {
-        let rules = if path.exists() {
+        let (rules, enforcement_paused) = if path.exists() {
             let content = fs::read_to_string(&path)
                 .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-            serde_json::from_str(&content)
-                .map_err(|e| format!("failed to parse {}: {e}", path.display()))?
+            let trimmed = content.trim();
+            if trimmed.starts_with('[') {
+                let rules: Vec<Rule> = serde_json::from_str(trimmed)
+                    .map_err(|e| format!("failed to parse legacy rules {}: {e}", path.display()))?;
+                (rules, false)
+            } else {
+                let state: PersistentState = serde_json::from_str(trimmed)
+                    .map_err(|e| format!("failed to parse state {}: {e}", path.display()))?;
+                (state.rules, state.enforcement_paused)
+            }
         } else {
-            Vec::new()
+            (Vec::new(), false)
         };
 
         Ok(Self {
             rules,
+            enforcement_paused,
             rules_path: path,
         })
     }
@@ -36,8 +53,12 @@ impl DaemonState {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
 
-        let json = serde_json::to_vec_pretty(&self.rules)
-            .map_err(|e| format!("failed to serialize rules: {e}"))?;
+        let state = PersistentState {
+            rules: self.rules.clone(),
+            enforcement_paused: self.enforcement_paused,
+        };
+        let json = serde_json::to_vec_pretty(&state)
+            .map_err(|e| format!("failed to serialize state: {e}"))?;
         let temp_path = self.rules_path.with_extension("tmp");
         let mut temp = File::create(&temp_path)
             .map_err(|e| format!("failed to create {}: {e}", temp_path.display()))?;
@@ -211,5 +232,102 @@ mod tests {
         };
 
         assert!(validate_supported_rule(&rule).is_err());
+    }
+
+    #[test]
+    fn test_legacy_migration_and_paused_persistence() {
+        let temp_dir = std::env::temp_dir().join(format!("netcenter-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let path = temp_dir.join("rules_test.json");
+
+        // 1. Write legacy format (JSON array of rules)
+        let legacy_json = r#"[
+            {
+                "id": "global-upload",
+                "target": "Global",
+                "direction": "Upload",
+                "limit": {
+                    "Rate": {
+                        "bytes_per_second": 1000,
+                        "burst_bytes": null
+                    }
+                },
+                "priority": 100,
+                "enabled": true
+            }
+        ]"#;
+        std::fs::write(&path, legacy_json).unwrap();
+
+        // Load legacy format
+        let state = DaemonState::load(path.clone()).unwrap();
+        assert_eq!(state.rules.len(), 1);
+        assert_eq!(state.rules[0].id, "global-upload");
+        assert!(!state.enforcement_paused); // defaults to false
+
+        // 2. Modify to paused and save
+        let mut state = state;
+        state.enforcement_paused = true;
+        state.save().unwrap();
+
+        // Load again and check that paused state survived
+        let state2 = DaemonState::load(path.clone()).unwrap();
+        assert_eq!(state2.rules.len(), 1);
+        assert!(state2.enforcement_paused);
+
+        // Clean up
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_pause_does_not_modify_rules() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("netcenter-test-rules-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let path = temp_dir.join("rules_test_intact.json");
+
+        let rule = Rule {
+            id: "global-upload".to_string(),
+            target: RuleTarget::Global,
+            direction: Direction::Upload,
+            limit: LimitMode::Rate {
+                bytes_per_second: 1000,
+                burst_bytes: None,
+            },
+            priority: 100,
+            enabled: true,
+        };
+
+        let state = DaemonState {
+            rules: vec![rule.clone()],
+            enforcement_paused: false,
+            rules_path: path.clone(),
+        };
+        state.save().unwrap();
+
+        // 1. Pause
+        let mut state = DaemonState::load(path.clone()).unwrap();
+        assert_eq!(state.rules.len(), 1);
+        assert_eq!(state.rules[0].id, "global-upload");
+        state.enforcement_paused = true;
+        state.save().unwrap();
+
+        // Check that rules are intact after pausing
+        let state2 = DaemonState::load(path.clone()).unwrap();
+        assert_eq!(state2.rules.len(), 1);
+        assert_eq!(state2.rules[0].id, "global-upload");
+        assert!(state2.enforcement_paused);
+
+        // 2. Resume
+        let mut state2 = state2;
+        state2.enforcement_paused = false;
+        state2.save().unwrap();
+
+        // Check that rules are intact after resuming
+        let state3 = DaemonState::load(path.clone()).unwrap();
+        assert_eq!(state3.rules.len(), 1);
+        assert_eq!(state3.rules[0].id, "global-upload");
+        assert!(!state3.enforcement_paused);
+
+        let _ = std::fs::remove_dir_all(temp_dir);
     }
 }

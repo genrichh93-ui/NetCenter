@@ -4,13 +4,14 @@ use crate::application_enforcement::{
 };
 use crate::applications::collect_application_state;
 use crate::bpf_backend::{BpfBackend, BpfCgroupMarkEntry};
+use crate::startup_reconciliation::clean_stale_runtime_artifacts;
 use crate::state::{
     DaemonState, GLOBAL_DOWNLOAD_RULE_ID, GLOBAL_UPLOAD_RULE_ID, validate_supported_rule,
 };
 use crate::telemetry::ApplicationTrafficSampler;
 use crate::traffic_control::{
     ApplicationDownloadClassCounter, TrafficControl, application_download_cgroup_marks,
-    default_interface,
+    default_interface, reapply_persisted_rules,
 };
 use netcenter_core::{ApplicationSnapshot, Direction, DownloadBackendStatus, Rule, RuleTarget};
 use std::collections::BTreeMap;
@@ -219,9 +220,9 @@ pub(crate) fn spawn_application_snapshot_sampler(
 
         loop {
             interval.tick().await;
-            let rules = {
+            let (rules, enforcement_paused) = {
                 let state = state.lock().await;
-                state.rules.clone()
+                (state.rules.clone(), state.enforcement_paused)
             };
 
             let traffic_control = traffic_control.clone();
@@ -237,6 +238,7 @@ pub(crate) fn spawn_application_snapshot_sampler(
                     application_upload_signature_cache,
                     application_download_signature_cache,
                     telemetry,
+                    enforcement_paused,
                 )
             })
             .await;
@@ -271,36 +273,40 @@ fn sample_application_snapshot(
     application_upload_signature_cache: ApplicationUploadSignatureCache,
     application_download_signature_cache: ApplicationDownloadSignatureCache,
     telemetry: SharedTrafficSampler,
+    enforcement_paused: bool,
 ) -> Result<Vec<ApplicationSnapshot>, String> {
     let enforcer = CgroupApplicationEnforcer;
     let collected = collect_application_state(&rules, &enforcer)?;
     let mut applications = collected.applications;
 
-    if let Err(error) = reconcile_application_upload(
-        &enforcer,
-        &traffic_control,
-        &application_upload_signature_cache,
-        &applications,
-        &rules,
-    ) {
-        eprintln!("netcenterd: could not reconcile application upload limits: {error}");
-    }
-    let download_plan = enforcer.download_plan(&applications, &collected.download_flows, &rules);
-    if let Err(error) = reconcile_application_download(
-        &traffic_control,
-        bpf_download_backend.as_ref(),
-        &application_download_signature_cache,
-        &download_plan,
-        &rules,
-    ) {
-        eprintln!("netcenterd: could not reconcile application download limits: {error}");
-    }
-    if let Err(error) = enrich_application_download_class_telemetry(
-        &traffic_control,
-        &download_plan.entries,
-        &mut applications,
-    ) {
-        eprintln!("netcenterd: could not read application download class counters: {error}");
+    if !enforcement_paused {
+        if let Err(error) = reconcile_application_upload(
+            &enforcer,
+            &traffic_control,
+            &application_upload_signature_cache,
+            &applications,
+            &rules,
+        ) {
+            eprintln!("netcenterd: could not reconcile application upload limits: {error}");
+        }
+        let download_plan =
+            enforcer.download_plan(&applications, &collected.download_flows, &rules);
+        if let Err(error) = reconcile_application_download(
+            &traffic_control,
+            bpf_download_backend.as_ref(),
+            &application_download_signature_cache,
+            &download_plan,
+            &rules,
+        ) {
+            eprintln!("netcenterd: could not reconcile application download limits: {error}");
+        }
+        if let Err(error) = enrich_application_download_class_telemetry(
+            &traffic_control,
+            &download_plan.entries,
+            &mut applications,
+        ) {
+            eprintln!("netcenterd: could not read application download class counters: {error}");
+        }
     }
 
     telemetry
@@ -462,6 +468,48 @@ pub(crate) fn sync_application_download_bpf(
     Ok(())
 }
 
+pub(crate) fn clear_enforcement(
+    traffic_control: &TrafficControl,
+    bpf_download_backend: Option<&BpfBackend>,
+) -> Result<(), String> {
+    let mut errors = Vec::new();
+    for (description, result) in [
+        (
+            "global upload limit",
+            traffic_control.clear_global_upload().map(|_| ()),
+        ),
+        (
+            "application upload limits",
+            traffic_control.clear_application_upload().map(|_| ()),
+        ),
+        (
+            "application download eBPF marks",
+            sync_application_download_bpf(bpf_download_backend, &[]),
+        ),
+    ] {
+        if let Err(error) = result {
+            errors.push(format!("{description}: {error}"));
+        }
+    }
+
+    match default_interface() {
+        Ok(interface) => {
+            let report = clean_stale_runtime_artifacts(traffic_control, &interface);
+            errors.extend(report.errors);
+        }
+        Err(error) => errors.push(format!("download limits: {error}")),
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "could not fully pause enforcement: {}",
+            errors.join("; ")
+        ))
+    }
+}
+
 impl NetCenterManager {
     fn remember_application_upload_signature(
         &self,
@@ -478,6 +526,76 @@ impl NetCenterManager {
         let stale_interface =
             store_application_download_signature(&self.application_download_signature, entries)
                 .map_err(zbus::fdo::Error::Failed)?;
+        retire_stale_application_download_redirect(&self.traffic_control, stale_interface);
+        Ok(())
+    }
+
+    fn reset_application_signatures(&self) -> Result<(), String> {
+        *self
+            .application_upload_signature
+            .lock()
+            .map_err(|_| "application upload signature lock poisoned".to_string())? = None;
+        *self
+            .application_download_signature
+            .lock()
+            .map_err(|_| "application download signature lock poisoned".to_string())? = None;
+        Ok(())
+    }
+
+    fn restore_enforcement(&self, state: &DaemonState) -> Result<(), String> {
+        let collected = collect_application_state(&state.rules, &self.application_enforcer)?;
+        let upload_plan = self
+            .application_enforcer
+            .upload_plan(&collected.applications, &state.rules);
+        let download_plan = self.application_enforcer.download_plan(
+            &collected.applications,
+            &collected.download_flows,
+            &state.rules,
+        );
+
+        if !upload_plan.entries.is_empty()
+            && has_active_global_rule(&state.rules, Direction::Upload)
+        {
+            return Err(
+                "application upload limits cannot be enabled while a global upload limit is active"
+                    .to_string(),
+            );
+        }
+
+        reapply_persisted_rules(state, &self.traffic_control)?;
+
+        if upload_plan.entries.is_empty() {
+            self.traffic_control.clear_application_upload()?;
+        } else {
+            self.traffic_control
+                .apply_application_upload(&upload_plan)?;
+        }
+        store_application_upload_signature(
+            &self.application_upload_signature,
+            &upload_plan.entries,
+        )?;
+
+        let global_download_limit = active_global_limit(&state.rules, Direction::Download);
+        if download_plan.entries.is_empty() {
+            match global_download_limit {
+                Some(limit) => self
+                    .traffic_control
+                    .apply_global_download(limit)
+                    .map(|_| ())?,
+                None => self
+                    .traffic_control
+                    .clear_application_download()
+                    .map(|_| ())?,
+            }
+        } else {
+            self.traffic_control
+                .apply_application_download(&download_plan, global_download_limit)?;
+        }
+        sync_application_download_bpf(self.bpf_download_backend.as_ref(), &download_plan.entries)?;
+        let stale_interface = store_application_download_signature(
+            &self.application_download_signature,
+            &download_plan.entries,
+        )?;
         retire_stale_application_download_redirect(&self.traffic_control, stale_interface);
         Ok(())
     }
@@ -523,6 +641,68 @@ impl NetCenterManager {
             .map_err(|e| zbus::fdo::Error::Failed(format!("failed to serialize applications: {e}")))
     }
 
+    async fn get_enforcement_paused(&self) -> bool {
+        let state = self.state.lock().await;
+        state.enforcement_paused
+    }
+
+    async fn set_enforcement_paused(
+        &self,
+        paused: bool,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<(), zbus::fdo::Error> {
+        authorize_rule_change(&header)?;
+        let mut state = self.state.lock().await;
+
+        if paused {
+            if !state.enforcement_paused {
+                state.enforcement_paused = true;
+                state.save().map_err(zbus::fdo::Error::Failed)?;
+            }
+            let clear_result =
+                clear_enforcement(&self.traffic_control, self.bpf_download_backend.as_ref());
+            let signature_result = self.reset_application_signatures();
+            if let Err(error) = clear_result.and(signature_result) {
+                return Err(zbus::fdo::Error::Failed(error));
+            }
+            return Ok(());
+        }
+
+        if !state.enforcement_paused {
+            return Ok(());
+        }
+
+        if let Err(error) = self.restore_enforcement(&state) {
+            let cleanup_error =
+                clear_enforcement(&self.traffic_control, self.bpf_download_backend.as_ref()).err();
+            let _ = self.reset_application_signatures();
+            let error = match cleanup_error {
+                Some(cleanup_error) => {
+                    format!("{error}; additionally failed to roll back resume: {cleanup_error}")
+                }
+                None => error,
+            };
+            return Err(zbus::fdo::Error::Failed(error));
+        }
+
+        state.enforcement_paused = false;
+        if let Err(error) = state.save() {
+            state.enforcement_paused = true;
+            let cleanup_error =
+                clear_enforcement(&self.traffic_control, self.bpf_download_backend.as_ref()).err();
+            let _ = self.reset_application_signatures();
+            let error = match cleanup_error {
+                Some(cleanup_error) => {
+                    format!("{error}; additionally failed to roll back resume: {cleanup_error}")
+                }
+                None => error,
+            };
+            return Err(zbus::fdo::Error::Failed(error));
+        }
+
+        Ok(())
+    }
+
     async fn set_rule(
         &self,
         rule_json: String,
@@ -541,6 +721,25 @@ impl NetCenterManager {
         state.rules.retain(|existing| existing.id != rule.id);
         state.rules.push(rule);
         state.save().map_err(zbus::fdo::Error::Failed)?;
+
+        if state.enforcement_paused {
+            let collected = collect_application_state(&state.rules, &self.application_enforcer)
+                .map_err(zbus::fdo::Error::Failed)?;
+            let upload_plan = self
+                .application_enforcer
+                .upload_plan(&collected.applications, &state.rules);
+            if !upload_plan.entries.is_empty()
+                && has_active_global_rule(&state.rules, Direction::Upload)
+            {
+                state.rules = previous_rules;
+                state.save().map_err(zbus::fdo::Error::Failed)?;
+                return Err(zbus::fdo::Error::Failed(
+                    "application upload limits cannot be enabled while a global upload limit is active"
+                        .to_string(),
+                ));
+            }
+            return Ok(true);
+        }
 
         let Some(bytes_per_second) = active_global_rule_limit else {
             let rules = state.rules.clone();
@@ -781,6 +980,10 @@ impl NetCenterManager {
 
         let removed_rule = state.rules.remove(position);
         state.save().map_err(zbus::fdo::Error::Failed)?;
+
+        if state.enforcement_paused {
+            return Ok(true);
+        }
 
         if !matches!(removed_rule.target, RuleTarget::Global) {
             let rules = state.rules.clone();
@@ -1082,5 +1285,88 @@ mod tests {
             error_message: None,
             processes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn test_reconciliation_respects_paused_state() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("netcenter-test-tc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let fake_tc = temp_dir.join("fake-tc");
+        let fake_ip = temp_dir.join("fake-ip");
+        let fake_nft = temp_dir.join("fake-nft");
+        let command_log = temp_dir.join("commands.log");
+
+        for (path, name) in [(&fake_tc, "tc"), (&fake_ip, "ip"), (&fake_nft, "nft")] {
+            std::fs::write(
+                path,
+                format!(
+                    "#!/bin/sh\nprintf '{name} %s\\n' \"$*\" >> '{}'\nexit 0\n",
+                    command_log.display()
+                ),
+            )
+            .unwrap();
+        }
+
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&fake_tc).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_tc, perms.clone()).unwrap();
+        std::fs::set_permissions(&fake_ip, perms.clone()).unwrap();
+        std::fs::set_permissions(&fake_nft, perms).unwrap();
+
+        let rules = vec![Rule {
+            id: "global-upload".to_string(),
+            target: RuleTarget::Global,
+            direction: Direction::Upload,
+            limit: netcenter_core::LimitMode::Rate {
+                bytes_per_second: 1000,
+                burst_bytes: None,
+            },
+            priority: 100,
+            enabled: true,
+        }];
+        let tc = TrafficControl {
+            tc_binary: fake_tc.to_string_lossy().into_owned(),
+            ip_binary: fake_ip.to_string_lossy().into_owned(),
+            nft_binary: fake_nft.to_string_lossy().into_owned(),
+            bpf_download_enabled: false,
+            bpf_pin_dir: temp_dir.join("bpf_pin"),
+        };
+        let upload_sig = Arc::new(std::sync::Mutex::new(None));
+        let download_sig = Arc::new(std::sync::Mutex::new(None));
+        let telemetry = Arc::new(std::sync::Mutex::new(ApplicationTrafficSampler::default()));
+
+        let res = sample_application_snapshot(
+            rules.clone(),
+            tc.clone(),
+            None,
+            upload_sig.clone(),
+            download_sig.clone(),
+            telemetry.clone(),
+            true, // enforcement_paused = true
+        );
+
+        assert!(res.is_ok());
+        assert!(upload_sig.lock().unwrap().is_none());
+        assert!(download_sig.lock().unwrap().is_none());
+        assert!(!command_log.exists());
+
+        let _ = sample_application_snapshot(
+            rules,
+            tc,
+            None,
+            upload_sig.clone(),
+            download_sig.clone(),
+            telemetry,
+            false, // enforcement_paused = false
+        );
+
+        assert!(upload_sig.lock().unwrap().is_some());
+        assert!(download_sig.lock().unwrap().is_some());
+        assert!(command_log.exists());
+
+        let _ = std::fs::remove_dir_all(temp_dir);
     }
 }
