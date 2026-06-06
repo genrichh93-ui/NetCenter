@@ -1,7 +1,7 @@
 [Unit]
-Description=NetCenter bandwidth control prototype
-After=network.target dbus.service
-Wants=network.target
+Description=NetCenter bandwidth control service
+After=network-online.target dbus.service
+Wants=network-online.target
 
 [Service]
 Type=simple
@@ -9,15 +9,16 @@ ExecStart=/usr/bin/netcenterd
 Restart=on-failure
 RestartSec=3
 StateDirectory=netcenter
-CapabilityBoundingSet=CAP_NET_ADMIN
-AmbientCapabilities=CAP_NET_ADMIN
+Environment=NETCENTER_DOWNLOAD_BACKEND=auto
+Environment=NETCENTER_BPF_OBJECT=/usr/lib/netcenter/netcenter_mark.bpf.o
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_BPF CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+AmbientCapabilities=CAP_NET_ADMIN CAP_BPF CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
 RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
 LockPersonality=yes
-MemoryDenyWriteExecute=yes
 
 [Install]
 WantedBy=multi-user.target

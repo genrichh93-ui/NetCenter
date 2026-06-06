@@ -36,8 +36,23 @@ install-dev-policy:
 
 # Run the privileged service in the foreground after `just install-dev-policy`
 run-daemon-dev:
+    just build-bpf-mark
     cargo build -p netcenterd
-    sudo env NETCENTER_STATE_DIR=/var/tmp/netcenter-dev ./target/debug/netcenterd
+    sudo env NETCENTER_STATE_DIR=/var/tmp/netcenter-dev NETCENTER_DOWNLOAD_BACKEND=auto NETCENTER_BPF_OBJECT=target/bpf/netcenter_mark.bpf.o ./target/debug/netcenterd
+
+# Install runtime files for the production service
+install-runtime-files:
+    just build-bpf-mark
+    cargo build --release -p netcenterd -p netcenterctl
+    sudo mkdir -p /usr/lib/netcenter
+    sudo install -Dm644 target/bpf/netcenter_mark.bpf.o /usr/lib/netcenter/netcenter_mark.bpf.o
+    sudo install -Dm644 packaging/netcenterd.service /usr/lib/systemd/system/netcenterd.service
+    sudo install -Dm755 target/release/netcenterd /usr/bin/netcenterd
+    sudo install -Dm755 target/release/netcenterctl /usr/bin/netcenterctl
+    sudo install -Dm644 packaging/io.github.netcenter.NetCenter1.conf /etc/dbus-1/system.d/io.github.netcenter.NetCenter1.conf
+    sudo install -Dm644 packaging/io.github.netcenter.policy /usr/share/polkit-1/actions/io.github.netcenter.policy
+    sudo systemctl daemon-reload
+    sudo busctl call org.freedesktop.DBus / org.freedesktop.DBus ReloadConfig
 
 # Run the root-only CLI control tool
 run-ctl *args:

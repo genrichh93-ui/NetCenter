@@ -41,7 +41,20 @@ the desktop UI. Mutating calls are authorized server-side with polkit.
 - `netcenterd`: privileged system-bus daemon and traffic-control application
 - `netcenterctl`: root-only CLI for the supported daemon operation
 - `netcenter-ui`: native status UI and global upload-limit control
-- `bpf/`: eBPF experiments retained for backend integration
+- `bpf/`: eBPF download-marking program (`netcenter_mark.bpf.c`)
+- `packaging/`: systemd service unit, D-Bus policy, polkit, desktop entry
+
+## Installation
+
+```bash
+just install-runtime-files
+sudo systemctl enable --now netcenterd
+```
+
+The installed service uses `NETCENTER_DOWNLOAD_BACKEND=auto` and loads the BPF
+object from `/usr/lib/netcenter/netcenter_mark.bpf.o`. The install recipe builds
+the BPF object and release daemon/CLI, installs the systemd unit, and installs
+the D-Bus and polkit policy files needed by the system service.
 
 ## Development
 

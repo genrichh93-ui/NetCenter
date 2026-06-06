@@ -1197,6 +1197,21 @@ mod tests {
             Ok(DownloadBackendMode::Auto)
         );
     }
+
+    #[test]
+    fn download_backend_status_accepts_legacy_json_without_bpf_fields() {
+        let status: super::DownloadBackendStatus = serde_json::from_str(
+            r#"{"configured_mode":"Auto","resolved_backend":"Legacy","fallback_reason":null}"#,
+        )
+        .unwrap();
+
+        assert_eq!(status.configured_mode, super::DownloadBackendMode::Auto);
+        assert_eq!(status.resolved_backend, super::ResolvedBackend::Legacy);
+        assert_eq!(status.fallback_reason, None);
+        assert_eq!(status.bpf_object_path, "");
+        assert!(!status.bpf_object_exists);
+        assert!(!status.bpf_object_loaded);
+    }
 }
 
 /// Selection for the download backend to use.
@@ -1278,4 +1293,10 @@ pub struct DownloadBackendStatus {
     pub configured_mode: DownloadBackendMode,
     pub resolved_backend: ResolvedBackend,
     pub fallback_reason: Option<String>,
+    #[serde(default)]
+    pub bpf_object_path: String,
+    #[serde(default)]
+    pub bpf_object_exists: bool,
+    #[serde(default)]
+    pub bpf_object_loaded: bool,
 }

@@ -8,7 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 const DEFAULT_BPFTOOL: &str = "bpftool";
-const DEFAULT_OBJECT_PATH: &str = "target/bpf/netcenter_mark.bpf.o";
+pub const DEFAULT_OBJECT_PATH: &str = "/usr/lib/netcenter/netcenter_mark.bpf.o";
 const DEFAULT_CGROUP_ROOT: &str = "/sys/fs/cgroup";
 pub const DEFAULT_PIN_DIR: &str = "/sys/fs/bpf/netcenter";
 
@@ -577,6 +577,9 @@ pub fn initialize_download_backend(
                     configured_mode: mode,
                     resolved_backend: ResolvedBackend::Legacy,
                     fallback_reason: None,
+                    bpf_object_path: backend.object_path.display().to_string(),
+                    bpf_object_exists: backend.object_path.is_file(),
+                    bpf_object_loaded: false,
                 },
             ))
         }
@@ -628,6 +631,9 @@ pub fn initialize_download_backend(
                     configured_mode: mode,
                     resolved_backend: ResolvedBackend::Ebpf,
                     fallback_reason: None,
+                    bpf_object_path: backend.object_path.display().to_string(),
+                    bpf_object_exists: backend.object_path.is_file(),
+                    bpf_object_loaded: true,
                 },
             ))
         }
@@ -643,6 +649,9 @@ pub fn initialize_download_backend(
                                     configured_mode: mode,
                                     resolved_backend: ResolvedBackend::Ebpf,
                                     fallback_reason: None,
+                                    bpf_object_path: backend.object_path.display().to_string(),
+                                    bpf_object_exists: backend.object_path.is_file(),
+                                    bpf_object_loaded: true,
                                 },
                             ));
                         }
@@ -669,6 +678,9 @@ pub fn initialize_download_backend(
                     configured_mode: mode,
                     resolved_backend: ResolvedBackend::Legacy,
                     fallback_reason: Some(fallback_reason),
+                    bpf_object_path: backend.object_path.display().to_string(),
+                    bpf_object_exists: backend.object_path.is_file(),
+                    bpf_object_loaded: false,
                 },
             ))
         }
@@ -1089,6 +1101,36 @@ mod tests {
         let mut permissions = fs::metadata(path).unwrap().permissions();
         permissions.set_mode(0o755);
         fs::set_permissions(path, permissions).unwrap();
+    }
+
+    #[test]
+    fn default_backend_uses_installed_bpf_object_path_and_allows_env_override() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap();
+        let previous = std::env::var_os("NETCENTER_BPF_OBJECT");
+
+        unsafe {
+            std::env::remove_var("NETCENTER_BPF_OBJECT");
+        }
+        assert_eq!(
+            BpfBackend::from_environment().object_path,
+            PathBuf::from(DEFAULT_OBJECT_PATH)
+        );
+
+        unsafe {
+            std::env::set_var("NETCENTER_BPF_OBJECT", "/tmp/netcenter-test.bpf.o");
+        }
+        assert_eq!(
+            BpfBackend::from_environment().object_path,
+            PathBuf::from("/tmp/netcenter-test.bpf.o")
+        );
+
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("NETCENTER_BPF_OBJECT", value),
+                None => std::env::remove_var("NETCENTER_BPF_OBJECT"),
+            }
+        }
     }
 
     #[test]

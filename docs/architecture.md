@@ -16,7 +16,7 @@ netcenter-ui                         sudo netcenterctl
        | tc, nft, ip
        v
  CAKE root qdisc on the default IPv4 interface
- IFB redirect + CAKE qdisc for experimental download shaping
+ IFB redirect + HTB/eBPF/flower download shaping
  nft cgroupv2 marks + HTB classes for application upload shaping
 ```
 
@@ -51,11 +51,17 @@ daemon selects the backend through `NETCENTER_DOWNLOAD_BACKEND=auto|ebpf|legacy`
 Auto is the default and falls back to legacy flower filters only after any
 partially initialized eBPF state has been removed. The eBPF action remains
 paired with flower filters so existing sockets are also classified.
+Installed services load the object from
+`/usr/lib/netcenter/netcenter_mark.bpf.o`; development runs override this with
+`NETCENTER_BPF_OBJECT=target/bpf/netcenter_mark.bpf.o`.
+The systemd service grants `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH` because
+application telemetry maps socket inodes back to user processes through
+`/proc/<pid>/fd` and `/proc/<pid>/exe`.
 
 ## Not Proven Yet
 
-- packaging and installed-service discovery of the BPF object
 - broader per-application download testing across applications and VPN types
+- automatic recovery of partial BPF state after daemon crash
 
 These features must be accompanied by reproducible tests before the UI presents
 them as production-ready.

@@ -12,16 +12,35 @@ just build-bpf-mark
 cargo build -p netcenterd -p netcenterctl
 ```
 
-## 2. Start the Daemon
+## 2. Start the Daemon (Dev)
 
-Start the daemon with the eBPF download backend explicitly required:
+Start the daemon from the repo with the eBPF download backend explicitly required:
 
 ```bash
 sudo env \
   NETCENTER_STATE_DIR=/var/tmp/netcenter-dev \
   NETCENTER_DOWNLOAD_BACKEND=ebpf \
+  NETCENTER_BPF_OBJECT=target/bpf/netcenter_mark.bpf.o \
   ./target/debug/netcenterd
 ```
+
+Or use the convenience recipe (`just run-daemon-dev`), which builds the BPF
+object and sets `NETCENTER_BPF_OBJECT=target/bpf/netcenter_mark.bpf.o`
+automatically.
+
+### Installed Service
+
+If the service is installed via `just install-runtime-files`, start it with:
+
+```bash
+sudo systemctl start netcenterd
+```
+
+The service uses `NETCENTER_DOWNLOAD_BACKEND=auto` and
+`NETCENTER_BPF_OBJECT=/usr/lib/netcenter/netcenter_mark.bpf.o` by default.
+It also needs the packaged process-inspection capabilities from
+`packaging/netcenterd.service`; after service-file changes, reinstall runtime
+files and restart the unit.
 
 ## 3. Expected Daemon Logs
 
@@ -43,6 +62,10 @@ sudo ./target/debug/netcenterctl doctor --verbose
 - **Backend status** reports: `OK   Backend: eBPF action + fw filters`
 - Verbose summary reports `configured mode: ebpf` and
   `daemon resolved backend: eBPF action + fw filters`
+- If eBPF is active: `BPF object: /usr/lib/netcenter/netcenter_mark.bpf.o (exists)`
+  (or `target/bpf/netcenter_mark.bpf.o` in dev with `NETCENTER_BPF_OBJECT`)
+- If the object is missing: `BPF object: <path> (missing)`
+- The daemon-reported object load state is shown as `BPF object loaded: yes/no`.
 - Ingress filter redirect rules on the default interface show `bpf` action before `mirred`:
   - `action bpf object-pinned .../netcenter_ingress_action`
   - followed by `action mirred egress redirect dev ifb-netcenter`
@@ -94,4 +117,5 @@ sudo env \
 
 The daemon should start in legacy mode and report the exact fallback reason.
 `doctor --verbose` must report `configured mode: auto`, the daemon-resolved
-legacy backend, and the same fallback reason through D-Bus.
+legacy backend, `BPF object: /tmp/nonexistent-netcenter-bpf.o (missing)`,
+and the same fallback reason through D-Bus.

@@ -11,8 +11,13 @@ because NetCenter changes the default interface qdisc.
 
 ```bash
 just install-dev-policy
+just build-bpf-mark
 cargo build -p netcenterd -p netcenterctl -p netcenter-ui
-sudo env NETCENTER_STATE_DIR=/var/tmp/netcenter-dev ./target/debug/netcenterd
+sudo env \
+  NETCENTER_STATE_DIR=/var/tmp/netcenter-dev \
+  NETCENTER_DOWNLOAD_BACKEND=auto \
+  NETCENTER_BPF_OBJECT=target/bpf/netcenter_mark.bpf.o \
+  ./target/debug/netcenterd
 ```
 
 In another terminal:

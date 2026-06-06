@@ -7,8 +7,8 @@ pkgdesc="Early Linux bandwidth control prototype"
 arch=('x86_64')
 url="https://github.com/netcenter/netcenter"
 license=('GPL-3.0-or-later')
-depends=('gtk4' 'libadwaita' 'iproute2' 'dbus' 'polkit')
-makedepends=('cargo' 'git')
+depends=('gtk4' 'libadwaita' 'iproute2' 'nftables' 'dbus' 'polkit' 'bpftool')
+makedepends=('cargo' 'git' 'clang')
 source=("netcenter::git+file:///home/genrich/Projekte/NetCenter")
 sha256sums=('SKIP')
 
@@ -19,6 +19,9 @@ prepare() {
 
 build() {
   cd "$srcdir/$_pkgname"
+  mkdir -p target/bpf
+  clang -O2 -g -target bpf -c bpf/netcenter_mark.bpf.c \
+    -o target/bpf/netcenter_mark.bpf.o
   cargo build --release --locked --workspace
 }
 
@@ -27,6 +30,8 @@ package() {
   install -Dm755 target/release/netcenterd "$pkgdir/usr/bin/netcenterd"
   install -Dm755 target/release/netcenterctl "$pkgdir/usr/bin/netcenterctl"
   install -Dm755 target/release/netcenter-ui "$pkgdir/usr/bin/netcenter-ui"
+  install -Dm644 target/bpf/netcenter_mark.bpf.o \
+    "$pkgdir/usr/lib/netcenter/netcenter_mark.bpf.o"
   install -Dm644 packaging/netcenterd.service \
     "$pkgdir/usr/lib/systemd/system/netcenterd.service"
   install -Dm644 packaging/io.github.netcenter.NetCenter1.conf \

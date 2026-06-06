@@ -12,7 +12,11 @@ sudo pacman -S --needed \
     gtk4 \
     libadwaita \
     pkg-config \
+    iproute2 \
+    nftables \
+    dbus \
     clang \
+    llvm \
     bpftool \
     libbpf \
     just \

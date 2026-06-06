@@ -596,6 +596,19 @@ fn print_application_download_summary(
             if let Some(reason) = &status.fallback_reason {
                 println!("     auto-fallback reason: {reason}");
             }
+            if !status.bpf_object_path.is_empty() {
+                if status.bpf_object_exists {
+                    println!("     BPF object: {} (exists)", status.bpf_object_path);
+                } else {
+                    println!("     BPF object: {} (missing)", status.bpf_object_path);
+                }
+                let loaded = if status.bpf_object_loaded {
+                    "yes"
+                } else {
+                    "no"
+                };
+                println!("     BPF object loaded: {loaded}");
+            }
         } else {
             println!("     configured mode: unavailable (netcenterd did not report it)");
         }

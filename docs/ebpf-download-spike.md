@@ -54,12 +54,13 @@ required:
 sudo env \
   NETCENTER_STATE_DIR=/var/tmp/netcenter-dev \
   NETCENTER_DOWNLOAD_BACKEND=ebpf \
+  NETCENTER_BPF_OBJECT=target/bpf/netcenter_mark.bpf.o \
   ./target/debug/netcenterd
 ```
 
 Defaults:
 
-- object: `target/bpf/netcenter_mark.bpf.o`
+- object: `/usr/lib/netcenter/netcenter_mark.bpf.o`
 - pin directory: `/sys/fs/bpf/netcenter`
 - cgroup root: `/sys/fs/cgroup`
 - bpftool binary: `bpftool`
