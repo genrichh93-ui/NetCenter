@@ -17,4 +17,16 @@
       <allow_active>auth_admin_keep</allow_active>
     </defaults>
   </action>
+
+  <action id="io.github.netcenter.modify-download-backend">
+    <description>Change the download traffic shaping backend</description>
+    <description xml:lang="de">Download-Traffic-Shaping-Backend ändern</description>
+    <message>Authentication is required to change the download backend</message>
+    <message xml:lang="de">Legitimierung ist erforderlich, um das Download-Backend zu ändern</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
 </policyconfig>

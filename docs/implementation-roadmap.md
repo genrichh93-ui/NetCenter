@@ -177,6 +177,7 @@ The initial rule editor supports:
 - protocol: TCP, UDP, or Both
 - address: IPv4, IPv6, or CIDR
 - optional port or port range
+- interface: current active, wlan0, lan0, tun0
 - enabled state
 
 ### Explicit First-Version Boundaries

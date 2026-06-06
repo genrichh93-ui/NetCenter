@@ -32,17 +32,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let state = Arc::new(Mutex::new(DaemonState::load(state_path())?));
-    let backend_mode = match netcenter_core::DownloadBackendMode::from_environment() {
-        Ok(mode) => mode,
-        Err(error) => {
-            eprintln!("netcenterd: {error}");
-            return Err(error.into());
+
+    let env_override_active = std::env::var("NETCENTER_DOWNLOAD_BACKEND").is_ok()
+        || std::env::var("NETCENTER_EXPERIMENTAL_BPF_DOWNLOAD").is_ok();
+
+    let env_mode = if env_override_active {
+        Some(
+            match netcenter_core::DownloadBackendMode::from_environment() {
+                Ok(mode) => mode,
+                Err(error) => {
+                    eprintln!("netcenterd: {error}");
+                    return Err(error.into());
+                }
+            },
+        )
+    } else {
+        None
+    };
+
+    let startup_effective_mode = {
+        let state_guard = state.lock().await;
+        if env_override_active {
+            env_mode.unwrap()
+        } else {
+            state_guard.download_backend_mode
         }
     };
 
     let bpf_backend = bpf_backend::BpfBackend::from_environment();
-    let (bpf_download_backend, download_backend_status) =
-        match bpf_backend::initialize_download_backend(backend_mode, &bpf_backend, || {
+    let (bpf_download_backend, mut download_backend_status) =
+        match bpf_backend::initialize_download_backend(startup_effective_mode, &bpf_backend, || {
             default_interface().map_err(|e| e.to_string())
         }) {
             Ok(res) => res,
@@ -50,6 +69,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err(error.into());
             }
         };
+
+    {
+        let state_guard = state.lock().await;
+        download_backend_status.restart_required =
+            state_guard.download_backend_mode != startup_effective_mode;
+        download_backend_status.environment_override_active = env_override_active;
+    }
 
     let mut traffic_control = TrafficControl::from_environment();
     traffic_control.set_bpf_download_enabled(
@@ -217,6 +243,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         traffic_control,
         bpf_download_backend,
         download_backend_status,
+        startup_effective_mode,
     };
     let _connection = zbus::connection::Builder::system()?
         .name("io.github.netcenter.NetCenter1")?

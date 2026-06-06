@@ -616,6 +616,12 @@ pub(crate) fn build_ui(app: &adw::Application) {
                     timeout_exit_allowed.set(true);
                     timeout_window.close();
                 }
+                crate::dbus::UiMessage::BackendModeSaved(result) => {
+                    if let Some(ref view) = *timeout_settings_view.borrow() {
+                        view.handle_backend_save_result(result);
+                    }
+                    crate::dbus::request_snapshot(status_sender.clone());
+                }
             }
         }
         glib::ControlFlow::Continue
@@ -632,7 +638,8 @@ pub(crate) fn build_ui(app: &adw::Application) {
     settings_button.connect_clicked(move |_| {
         let view = crate::settings_view::SettingsView::new(&window_ref);
 
-        // Request snapshot refresh immediately on open to get fresh status
+        view.set_sender(settings_sender.clone());
+
         crate::dbus::request_snapshot(settings_sender.clone());
 
         let view_cleanup = settings_view_ref.clone();

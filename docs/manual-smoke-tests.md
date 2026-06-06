@@ -63,7 +63,7 @@ Expected:
 - `ifb-netcenter` exists
 - ingress qdisc is present on the default interface
 - NetCenter IFB redirect filter is present
-- root CAKE qdisc is present on `ifb-netcenter`
+- root HTB qdisc and global/default classes are present on `ifb-netcenter`
 - an external download test is capped near the configured rate
 
 ## Global Upload Limit
@@ -152,11 +152,12 @@ Expected:
 
 ## Known Limits
 
-- Per-application download limits are saved but unsupported.
-- Per-application upload requires a cgroup-backed identity. Fallback
-  `ProcessName` and `ExePath` identities are not enforced.
+- Per-application upload and download require a cgroup-backed identity.
+  Fallback `ProcessName` and `ExePath` identities are not enforced.
 - Broad `app.slice` matches are skipped intentionally to avoid limiting
   unrelated applications.
-- Download shaping is experimental and best effort, especially for UDP and QUIC.
-- Interface-change reconciliation is not implemented yet; restart the daemon
-  after changing the active default route.
+- TCP download shaping has passed end-to-end tests. Reproducible UDP/QUIC,
+  broader VPN, and IPv6 measurements remain pending.
+- Default-route interface changes are reconciled automatically. Split-tunnel
+  VPN behavior depends on which interface receives the traffic.
+- See `docs/network-verification-matrix.md` for the full status and commands.

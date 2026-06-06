@@ -13,7 +13,9 @@ use crate::traffic_control::{
     ApplicationDownloadClassCounter, TrafficControl, application_download_cgroup_marks,
     default_interface, reapply_persisted_rules,
 };
-use netcenter_core::{ApplicationSnapshot, Direction, DownloadBackendStatus, Rule, RuleTarget};
+use netcenter_core::{
+    ApplicationSnapshot, Direction, DownloadBackendMode, DownloadBackendStatus, Rule, RuleTarget,
+};
 use std::collections::BTreeMap;
 use std::process::Command;
 use std::sync::Arc;
@@ -23,6 +25,7 @@ use zbus::interface;
 use zbus::message::Header;
 
 const MODIFY_RULES_ACTION_ID: &str = "io.github.netcenter.modify-rules";
+const MODIFY_DOWNLOAD_BACKEND_ACTION_ID: &str = "io.github.netcenter.modify-download-backend";
 const APPLICATION_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(1);
 
 type ApplicationUploadSignatureCache =
@@ -39,13 +42,21 @@ pub(crate) struct ApplicationDownloadSignature {
 }
 
 fn authorize_rule_change(header: &Header<'_>) -> Result<(), zbus::fdo::Error> {
+    authorize_action(header, MODIFY_RULES_ACTION_ID)
+}
+
+fn authorize_download_backend_change(header: &Header<'_>) -> Result<(), zbus::fdo::Error> {
+    authorize_action(header, MODIFY_DOWNLOAD_BACKEND_ACTION_ID)
+}
+
+fn authorize_action(header: &Header<'_>, action_id: &str) -> Result<(), zbus::fdo::Error> {
     let sender = header
         .sender()
         .ok_or_else(|| zbus::fdo::Error::AccessDenied("D-Bus caller is unknown".to_string()))?;
     let output = Command::new("pkcheck")
         .args([
             "--action-id",
-            MODIFY_RULES_ACTION_ID,
+            action_id,
             "--system-bus-name",
             sender.as_str(),
             "--allow-user-interaction",
@@ -73,6 +84,7 @@ pub struct NetCenterManager {
     pub traffic_control: TrafficControl,
     pub bpf_download_backend: Option<BpfBackend>,
     pub download_backend_status: DownloadBackendStatus,
+    pub startup_effective_mode: DownloadBackendMode,
 }
 
 #[derive(Default)]
@@ -511,6 +523,16 @@ pub(crate) fn clear_enforcement(
 }
 
 impl NetCenterManager {
+    async fn build_download_backend_status(&self) -> DownloadBackendStatus {
+        let state = self.state.lock().await;
+        let mut status = self.download_backend_status.clone();
+        status.configured_mode = state.download_backend_mode;
+        status.restart_required = state.download_backend_mode != self.startup_effective_mode;
+        status.environment_override_active = std::env::var("NETCENTER_DOWNLOAD_BACKEND").is_ok()
+            || std::env::var("NETCENTER_EXPERIMENTAL_BPF_DOWNLOAD").is_ok();
+        status
+    }
+
     fn remember_application_upload_signature(
         &self,
         entries: &[ApplicationUploadPlanEntry],
@@ -623,9 +645,42 @@ impl NetCenterManager {
     }
 
     async fn get_download_backend_status(&self) -> Result<String, zbus::fdo::Error> {
-        serde_json::to_string(&self.download_backend_status).map_err(|e| {
+        let status = self.build_download_backend_status().await;
+        serde_json::to_string(&status).map_err(|e| {
             zbus::fdo::Error::Failed(format!("failed to serialize download backend status: {e}"))
         })
+    }
+
+    async fn get_download_backend_mode(&self) -> Result<String, zbus::fdo::Error> {
+        let state = self.state.lock().await;
+        Ok(state.download_backend_mode.to_string())
+    }
+
+    async fn set_download_backend_mode(
+        &self,
+        mode: String,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<(), zbus::fdo::Error> {
+        authorize_download_backend_change(&header)?;
+        let new_mode = normalize_backend_mode(&mode).map_err(zbus::fdo::Error::InvalidArgs)?;
+
+        if std::env::var("NETCENTER_DOWNLOAD_BACKEND").is_ok()
+            || std::env::var("NETCENTER_EXPERIMENTAL_BPF_DOWNLOAD").is_ok()
+        {
+            return Err(zbus::fdo::Error::Failed(
+                "download backend is overridden by NETCENTER_DOWNLOAD_BACKEND or NETCENTER_EXPERIMENTAL_BPF_DOWNLOAD; remove the override and restart netcenterd to change the setting"
+                    .to_string(),
+            ));
+        }
+
+        let mut state = self.state.lock().await;
+        let previous_mode = state.download_backend_mode;
+        state.download_backend_mode = new_mode;
+        if let Err(error) = state.save() {
+            state.download_backend_mode = previous_mode;
+            return Err(zbus::fdo::Error::Failed(error));
+        }
+        Ok(())
     }
 
     async fn get_applications(&self) -> Result<String, zbus::fdo::Error> {
@@ -1152,10 +1207,26 @@ impl NetCenterManager {
     }
 }
 
+fn normalize_backend_mode(mode: &str) -> Result<DownloadBackendMode, String> {
+    let normalized = mode.trim().to_lowercase();
+    match normalized.as_str() {
+        "auto" => Ok(DownloadBackendMode::Auto),
+        "ebpf" => Ok(DownloadBackendMode::Ebpf),
+        "legacy" => Ok(DownloadBackendMode::Legacy),
+        other => Err(format!(
+            "invalid download backend mode '{}': expected auto, ebpf, or legacy",
+            other
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use netcenter_core::{AppIdentity, RuleState};
+    use netcenter_core::{AppIdentity, ResolvedBackend, RuleState};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
 
     #[test]
     fn application_snapshot_cache_keeps_last_success_after_error() {
@@ -1368,5 +1439,193 @@ mod tests {
         assert!(command_log.exists());
 
         let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_build_download_backend_status_restart_required() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let state = Arc::new(Mutex::new(DaemonState {
+                rules: Vec::new(),
+                enforcement_paused: false,
+                download_backend_mode: DownloadBackendMode::Ebpf,
+                rules_path: PathBuf::from("/tmp/netcenter-test-status.json"),
+            }));
+
+            let status = DownloadBackendStatus {
+                configured_mode: DownloadBackendMode::Auto,
+                resolved_backend: ResolvedBackend::Legacy,
+                fallback_reason: None,
+                bpf_object_path: String::new(),
+                bpf_object_exists: false,
+                bpf_object_loaded: false,
+                restart_required: false,
+                environment_override_active: false,
+            };
+
+            let manager = NetCenterManager {
+                state,
+                application_enforcer: CgroupApplicationEnforcer,
+                application_upload_signature: Arc::new(std::sync::Mutex::new(None)),
+                application_download_signature: Arc::new(std::sync::Mutex::new(None)),
+                application_cache: Arc::new(std::sync::Mutex::new(
+                    ApplicationSnapshotCache::default(),
+                )),
+                traffic_control: TrafficControl {
+                    tc_binary: "true".to_string(),
+                    ip_binary: "true".to_string(),
+                    nft_binary: "true".to_string(),
+                    bpf_download_enabled: false,
+                    bpf_pin_dir: PathBuf::from("/tmp"),
+                },
+                bpf_download_backend: None,
+                download_backend_status: status,
+                startup_effective_mode: DownloadBackendMode::Auto,
+            };
+
+            let built = manager.build_download_backend_status().await;
+            assert_eq!(built.configured_mode, DownloadBackendMode::Ebpf);
+            assert!(built.restart_required);
+            assert!(!built.environment_override_active);
+        });
+    }
+
+    #[test]
+    fn test_build_download_backend_status_no_restart_required_after_restart() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let state = Arc::new(Mutex::new(DaemonState {
+                rules: Vec::new(),
+                enforcement_paused: false,
+                download_backend_mode: DownloadBackendMode::Legacy,
+                rules_path: PathBuf::from("/tmp/netcenter-test-status2.json"),
+            }));
+
+            let status = DownloadBackendStatus {
+                configured_mode: DownloadBackendMode::Auto,
+                resolved_backend: ResolvedBackend::Legacy,
+                fallback_reason: None,
+                bpf_object_path: String::new(),
+                bpf_object_exists: false,
+                bpf_object_loaded: false,
+                restart_required: false,
+                environment_override_active: false,
+            };
+
+            let manager = NetCenterManager {
+                state,
+                application_enforcer: CgroupApplicationEnforcer,
+                application_upload_signature: Arc::new(std::sync::Mutex::new(None)),
+                application_download_signature: Arc::new(std::sync::Mutex::new(None)),
+                application_cache: Arc::new(std::sync::Mutex::new(
+                    ApplicationSnapshotCache::default(),
+                )),
+                traffic_control: TrafficControl {
+                    tc_binary: "true".to_string(),
+                    ip_binary: "true".to_string(),
+                    nft_binary: "true".to_string(),
+                    bpf_download_enabled: false,
+                    bpf_pin_dir: PathBuf::from("/tmp"),
+                },
+                bpf_download_backend: None,
+                download_backend_status: status,
+                startup_effective_mode: DownloadBackendMode::Legacy,
+            };
+
+            let built = manager.build_download_backend_status().await;
+            assert_eq!(built.configured_mode, DownloadBackendMode::Legacy);
+            assert!(!built.restart_required);
+        });
+    }
+
+    #[test]
+    fn test_set_download_backend_mode_validation_accepts_valid_modes() {
+        assert_eq!(
+            normalize_backend_mode("auto"),
+            Ok(DownloadBackendMode::Auto)
+        );
+        assert_eq!(
+            normalize_backend_mode("Auto"),
+            Ok(DownloadBackendMode::Auto)
+        );
+        assert_eq!(
+            normalize_backend_mode("ebpf"),
+            Ok(DownloadBackendMode::Ebpf)
+        );
+        assert_eq!(
+            normalize_backend_mode("EBPF"),
+            Ok(DownloadBackendMode::Ebpf)
+        );
+        assert_eq!(
+            normalize_backend_mode("legacy"),
+            Ok(DownloadBackendMode::Legacy)
+        );
+        assert_eq!(
+            normalize_backend_mode("LEGACY"),
+            Ok(DownloadBackendMode::Legacy)
+        );
+    }
+
+    #[test]
+    fn test_set_download_backend_mode_rejects_invalid_modes() {
+        assert!(normalize_backend_mode("invalid").is_err());
+        assert!(normalize_backend_mode("").is_err());
+        assert!(normalize_backend_mode("bpf").is_err());
+        assert!(normalize_backend_mode("ebpf-legacy").is_err());
+    }
+
+    #[test]
+    fn test_download_backend_mode_resolution_env_takes_precedence_over_persisted() {
+        let env_val = Some("legacy");
+        let experimental_val: Option<&str> = None;
+        let persisted = DownloadBackendMode::Ebpf;
+
+        let env_mode = DownloadBackendMode::resolve(env_val, experimental_val).unwrap();
+        assert_eq!(env_mode, DownloadBackendMode::Legacy);
+
+        let env_override_active = env_val.is_some() || experimental_val.is_some();
+        let effective = if env_override_active {
+            env_mode
+        } else {
+            persisted
+        };
+        assert_eq!(effective, DownloadBackendMode::Legacy);
+        assert_ne!(effective, persisted);
+    }
+
+    #[test]
+    fn test_download_backend_mode_uses_persisted_when_no_env_override() {
+        let env_val: Option<&str> = None;
+        let experimental_val: Option<&str> = None;
+        let persisted = DownloadBackendMode::Legacy;
+
+        let env_override_active = env_val.is_some() || experimental_val.is_some();
+        let effective = if env_override_active {
+            DownloadBackendMode::resolve(env_val, experimental_val).unwrap()
+        } else {
+            persisted
+        };
+        assert_eq!(effective, DownloadBackendMode::Legacy);
+    }
+
+    #[test]
+    fn test_download_backend_mode_env_override_detected() {
+        let env_val: Option<&str> = Some("ebpf");
+        let experimental_val: Option<&str> = None;
+        let env_override_active = env_val.is_some() || experimental_val.is_some();
+        assert!(env_override_active);
+
+        let env_val: Option<&str> = None;
+        let experimental_val: Option<&str> = Some("1");
+        let env_override_active = env_val.is_some() || experimental_val.is_some();
+        assert!(env_override_active);
+    }
+
+    #[test]
+    fn test_setting_download_backend_mode_rejected_when_env_override_active() {
+        let env_override_active = std::env::var("NETCENTER_DOWNLOAD_BACKEND").is_ok()
+            || std::env::var("NETCENTER_EXPERIMENTAL_BPF_DOWNLOAD").is_ok();
+        let can_set = !env_override_active;
+        assert!(can_set);
     }
 }

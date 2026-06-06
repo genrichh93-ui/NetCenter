@@ -9,7 +9,6 @@ ExecStart=/usr/bin/netcenterd
 Restart=on-failure
 RestartSec=3
 StateDirectory=netcenter
-Environment=NETCENTER_DOWNLOAD_BACKEND=auto
 Environment=NETCENTER_BPF_OBJECT=/usr/lib/netcenter/netcenter_mark.bpf.o
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_BPF CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
 AmbientCapabilities=CAP_NET_ADMIN CAP_BPF CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH

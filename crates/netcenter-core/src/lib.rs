@@ -1211,12 +1211,15 @@ mod tests {
         assert_eq!(status.bpf_object_path, "");
         assert!(!status.bpf_object_exists);
         assert!(!status.bpf_object_loaded);
+        assert!(!status.restart_required);
+        assert!(!status.environment_override_active);
     }
 }
 
 /// Selection for the download backend to use.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum DownloadBackendMode {
+    #[default]
     Auto,
     Ebpf,
     Legacy,
@@ -1299,4 +1302,8 @@ pub struct DownloadBackendStatus {
     pub bpf_object_exists: bool,
     #[serde(default)]
     pub bpf_object_loaded: bool,
+    #[serde(default)]
+    pub restart_required: bool,
+    #[serde(default)]
+    pub environment_override_active: bool,
 }

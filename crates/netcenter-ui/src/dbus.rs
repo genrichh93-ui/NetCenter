@@ -21,6 +21,8 @@ trait NetCenterManager {
     fn get_diagnostics(&self) -> zbus::Result<String>;
     fn get_applications(&self) -> zbus::Result<String>;
     fn get_download_backend_status(&self) -> zbus::Result<String>;
+    fn get_download_backend_mode(&self) -> zbus::Result<String>;
+    fn set_download_backend_mode(&self, mode: &str) -> zbus::Result<()>;
     fn set_rule(&self, rule_json: &str) -> zbus::Result<bool>;
     fn remove_rule(&self, rule_id: &str) -> zbus::Result<bool>;
     fn get_enforcement_paused(&self) -> zbus::Result<bool>;
@@ -43,6 +45,7 @@ pub(crate) enum UiMessage {
     Snapshot(Box<Result<ServiceSnapshot, String>>),
     Mutation(Result<String, String>),
     ExitPauseFinished(Result<(), String>),
+    BackendModeSaved(Result<(), String>),
 }
 
 pub(crate) fn request_snapshot(sender: mpsc::Sender<UiMessage>) {
@@ -370,6 +373,20 @@ pub(crate) fn resume_enforcement(sender: mpsc::Sender<UiMessage>) {
     run_async(sender, |runtime| {
         UiMessage::Mutation(runtime.block_on(set_paused_state(false)))
     });
+}
+
+pub(crate) fn set_download_backend_mode(sender: mpsc::Sender<UiMessage>, mode: String) {
+    run_async(sender, move |runtime| {
+        UiMessage::BackendModeSaved(runtime.block_on(set_backend_mode(mode)))
+    });
+}
+
+async fn set_backend_mode(mode: String) -> Result<(), String> {
+    let proxy = manager_proxy().await?;
+    proxy
+        .set_download_backend_mode(&mode)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 pub(crate) fn pause_enforcement_for_exit(sender: mpsc::Sender<UiMessage>) {

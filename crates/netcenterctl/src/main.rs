@@ -109,6 +109,8 @@ trait NetCenterManager {
     fn get_rules(&self) -> zbus::Result<String>;
     fn get_applications(&self) -> zbus::Result<String>;
     fn get_download_backend_status(&self) -> zbus::Result<String>;
+    fn get_download_backend_mode(&self) -> zbus::Result<String>;
+    fn set_download_backend_mode(&self, mode: &str) -> zbus::Result<()>;
     fn set_rule(&self, rule_json: &str) -> zbus::Result<bool>;
     fn remove_rule(&self, rule_id: &str) -> zbus::Result<bool>;
 }
@@ -204,6 +206,36 @@ async fn run_doctor(verbose: bool) {
     print_daemon_status().await;
     let download_backend_status = daemon_download_backend_status().await;
     println!();
+
+    if verbose {
+        if let Some(ref status) = download_backend_status {
+            println!("Application download backend");
+            println!("     Configured mode: {}", status.configured_mode);
+            println!("     Active backend: {}", status.resolved_backend);
+            println!(
+                "     Environment override: {}",
+                if status.environment_override_active {
+                    "yes"
+                } else {
+                    "no"
+                }
+            );
+            println!(
+                "     Restart required: {}",
+                if status.restart_required { "yes" } else { "no" }
+            );
+            let fallback = status.fallback_reason.as_deref().unwrap_or("none");
+            println!("     Fallback reason: {fallback}");
+        } else {
+            println!("Application download backend");
+            println!("     Configured mode: unavailable");
+            println!("     Active backend: unavailable");
+            println!("     Environment override: unavailable");
+            println!("     Restart required: unavailable");
+            println!("     Fallback reason: unavailable");
+        }
+        println!();
+    }
 
     println!("Default route");
     let interface = match default_interface() {

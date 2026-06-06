@@ -1,4 +1,4 @@
-use netcenter_core::{Direction, LimitMode, Rule, RuleTarget};
+use netcenter_core::{Direction, DownloadBackendMode, LimitMode, Rule, RuleTarget};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::PathBuf;
@@ -11,36 +11,44 @@ pub struct PersistentState {
     pub rules: Vec<Rule>,
     #[serde(default)]
     pub enforcement_paused: bool,
+    #[serde(default)]
+    pub download_backend_mode: DownloadBackendMode,
 }
 
 pub struct DaemonState {
     pub rules: Vec<Rule>,
     pub enforcement_paused: bool,
+    pub download_backend_mode: DownloadBackendMode,
     pub rules_path: PathBuf,
 }
 
 impl DaemonState {
     pub fn load(path: PathBuf) -> Result<Self, String> {
-        let (rules, enforcement_paused) = if path.exists() {
+        let (rules, enforcement_paused, download_backend_mode) = if path.exists() {
             let content = fs::read_to_string(&path)
                 .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
             let trimmed = content.trim();
             if trimmed.starts_with('[') {
                 let rules: Vec<Rule> = serde_json::from_str(trimmed)
                     .map_err(|e| format!("failed to parse legacy rules {}: {e}", path.display()))?;
-                (rules, false)
+                (rules, false, DownloadBackendMode::Auto)
             } else {
                 let state: PersistentState = serde_json::from_str(trimmed)
                     .map_err(|e| format!("failed to parse state {}: {e}", path.display()))?;
-                (state.rules, state.enforcement_paused)
+                (
+                    state.rules,
+                    state.enforcement_paused,
+                    state.download_backend_mode,
+                )
             }
         } else {
-            (Vec::new(), false)
+            (Vec::new(), false, DownloadBackendMode::Auto)
         };
 
         Ok(Self {
             rules,
             enforcement_paused,
+            download_backend_mode,
             rules_path: path,
         })
     }
@@ -56,6 +64,7 @@ impl DaemonState {
         let state = PersistentState {
             rules: self.rules.clone(),
             enforcement_paused: self.enforcement_paused,
+            download_backend_mode: self.download_backend_mode,
         };
         let json = serde_json::to_vec_pretty(&state)
             .map_err(|e| format!("failed to serialize state: {e}"))?;
@@ -300,6 +309,7 @@ mod tests {
         let state = DaemonState {
             rules: vec![rule.clone()],
             enforcement_paused: false,
+            download_backend_mode: DownloadBackendMode::Auto,
             rules_path: path.clone(),
         };
         state.save().unwrap();
@@ -327,6 +337,120 @@ mod tests {
         assert_eq!(state3.rules.len(), 1);
         assert_eq!(state3.rules[0].id, "global-upload");
         assert!(!state3.enforcement_paused);
+
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_legacy_state_file_migrates_download_backend_mode_to_auto() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("netcenter-test-legacy-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let path = temp_dir.join("rules_test.json");
+
+        let legacy_json = r#"[
+            {
+                "id": "global-upload",
+                "target": "Global",
+                "direction": "Upload",
+                "limit": {
+                    "Rate": {
+                        "bytes_per_second": 1000,
+                        "burst_bytes": null
+                    }
+                },
+                "priority": 100,
+                "enabled": true
+            }
+        ]"#;
+        std::fs::write(&path, legacy_json).unwrap();
+
+        let state = DaemonState::load(path.clone()).unwrap();
+        assert_eq!(state.download_backend_mode, DownloadBackendMode::Auto);
+        assert_eq!(state.rules.len(), 1);
+        assert!(!state.enforcement_paused);
+
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_backend_mode_is_persisted() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("netcenter-test-mode-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let path = temp_dir.join("rules_test.json");
+
+        let state = DaemonState {
+            rules: Vec::new(),
+            enforcement_paused: false,
+            download_backend_mode: DownloadBackendMode::Legacy,
+            rules_path: path.clone(),
+        };
+        state.save().unwrap();
+
+        let loaded = DaemonState::load(path.clone()).unwrap();
+        assert_eq!(loaded.download_backend_mode, DownloadBackendMode::Legacy);
+
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_legacy_state_without_backend_mode_defaults_to_auto() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("netcenter-test-no-mode-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let path = temp_dir.join("rules_test.json");
+
+        let state_without_mode = r#"{"rules":[],"enforcement_paused":false}"#;
+        std::fs::write(&path, state_without_mode).unwrap();
+
+        let state = DaemonState::load(path.clone()).unwrap();
+        assert_eq!(state.download_backend_mode, DownloadBackendMode::Auto);
+
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_backend_mode_change_preserves_rules_and_pause_state() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("netcenter-test-preserve-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let path = temp_dir.join("rules_test.json");
+
+        let rule = Rule {
+            id: "global-upload".to_string(),
+            target: RuleTarget::Global,
+            direction: Direction::Upload,
+            limit: LimitMode::Rate {
+                bytes_per_second: 1000,
+                burst_bytes: None,
+            },
+            priority: 100,
+            enabled: true,
+        };
+
+        let state = DaemonState {
+            rules: vec![rule.clone()],
+            enforcement_paused: true,
+            download_backend_mode: DownloadBackendMode::Auto,
+            rules_path: path.clone(),
+        };
+        state.save().unwrap();
+
+        let mut loaded = DaemonState::load(path.clone()).unwrap();
+        assert_eq!(loaded.rules.len(), 1);
+        assert_eq!(loaded.rules[0].id, "global-upload");
+        assert!(loaded.enforcement_paused);
+        assert_eq!(loaded.download_backend_mode, DownloadBackendMode::Auto);
+
+        loaded.download_backend_mode = DownloadBackendMode::Ebpf;
+        loaded.save().unwrap();
+
+        let reloaded = DaemonState::load(path.clone()).unwrap();
+        assert_eq!(reloaded.rules.len(), 1);
+        assert_eq!(reloaded.rules[0].id, "global-upload");
+        assert!(reloaded.enforcement_paused);
+        assert_eq!(reloaded.download_backend_mode, DownloadBackendMode::Ebpf);
 
         let _ = std::fs::remove_dir_all(temp_dir);
     }

@@ -580,6 +580,8 @@ pub fn initialize_download_backend(
                     bpf_object_path: backend.object_path.display().to_string(),
                     bpf_object_exists: backend.object_path.is_file(),
                     bpf_object_loaded: false,
+                    restart_required: false,
+                    environment_override_active: false,
                 },
             ))
         }
@@ -634,6 +636,8 @@ pub fn initialize_download_backend(
                     bpf_object_path: backend.object_path.display().to_string(),
                     bpf_object_exists: backend.object_path.is_file(),
                     bpf_object_loaded: true,
+                    restart_required: false,
+                    environment_override_active: false,
                 },
             ))
         }
@@ -652,6 +656,8 @@ pub fn initialize_download_backend(
                                     bpf_object_path: backend.object_path.display().to_string(),
                                     bpf_object_exists: backend.object_path.is_file(),
                                     bpf_object_loaded: true,
+                                    restart_required: false,
+                                    environment_override_active: false,
                                 },
                             ));
                         }
@@ -681,6 +687,8 @@ pub fn initialize_download_backend(
                     bpf_object_path: backend.object_path.display().to_string(),
                     bpf_object_exists: backend.object_path.is_file(),
                     bpf_object_loaded: false,
+                    restart_required: false,
+                    environment_override_active: false,
                 },
             ))
         }
