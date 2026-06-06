@@ -3,7 +3,8 @@ use crate::applications_view::{
     update_application_filter_counts, update_application_rows,
 };
 use crate::global_rules_view::{
-    BANDWIDTH_UNITS, editable_bandwidth, format_rule_summary, limit_from_controls,
+    BANDWIDTH_UNITS, editable_bandwidth, format_rule_summary, global_enabled_for_apply,
+    global_rule_note, global_rule_subtitle, limit_from_controls,
 };
 use adw::prelude::*;
 use netcenter_core::ServiceDiagnostics;
@@ -79,11 +80,7 @@ pub(crate) fn build_ui(app: &adw::Application) {
         .title("Global")
         .subtitle("Waiting for service...")
         .build();
-    let global_enabled = gtk::CheckButton::builder()
-        .tooltip_text("Enable or disable the global traffic rule")
-        .build();
     global_row.add_prefix(&gtk::Image::from_icon_name("network-workgroup-symbolic"));
-    global_row.add_prefix(&global_enabled);
     let rule_summary = gtk::Label::builder()
         .label("Unlimited")
         .css_classes(["dim-label"])
@@ -108,6 +105,13 @@ pub(crate) fn build_ui(app: &adw::Application) {
         .margin_bottom(12)
         .width_request(320)
         .build();
+
+    let global_enabled = gtk::CheckButton::builder()
+        .label("Enabled")
+        .tooltip_text("Enable or disable the global traffic rule")
+        .sensitive(false)
+        .build();
+    popover_box.append(&global_enabled);
 
     let download_title = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
@@ -169,12 +173,28 @@ pub(crate) fn build_ui(app: &adw::Application) {
     upload_controls.append(&upload_dropdown);
     popover_box.append(&upload_controls);
 
+    let global_note = gtk::Label::builder()
+        .label(global_rule_note(false))
+        .wrap(true)
+        .xalign(0.0)
+        .css_classes(["dim-label"])
+        .build();
+    popover_box.append(&global_note);
+
+    let button_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .halign(gtk::Align::End)
+        .build();
+    let remove_button = gtk::Button::builder().label("Remove").build();
+    remove_button.set_sensitive(false);
     let apply_button = gtk::Button::builder()
         .label("Apply")
-        .halign(gtk::Align::End)
         .css_classes(["suggested-action"])
         .build();
-    popover_box.append(&apply_button);
+    button_box.append(&remove_button);
+    button_box.append(&apply_button);
+    popover_box.append(&button_box);
     popover.set_child(Some(&popover_box));
     detail_button.set_popover(Some(&popover));
 
@@ -337,12 +357,28 @@ pub(crate) fn build_ui(app: &adw::Application) {
     let upload_dropdown_for_apply = upload_dropdown.clone();
     let download_entry_for_apply = download_entry.clone();
     let download_dropdown_for_apply = download_dropdown.clone();
+    let apply_global_enabled = global_enabled.clone();
     let popover_for_apply = popover.clone();
     apply_button.connect_clicked(move |_| {
-        let upload = limit_from_controls(&upload_entry_for_apply, &upload_dropdown_for_apply);
-        let download = limit_from_controls(&download_entry_for_apply, &download_dropdown_for_apply);
-        crate::dbus::apply_global_limits(apply_sender.clone(), download, upload);
+        if global_enabled_for_apply(
+            apply_global_enabled.is_sensitive(),
+            apply_global_enabled.is_active(),
+        ) {
+            let upload = limit_from_controls(&upload_entry_for_apply, &upload_dropdown_for_apply);
+            let download =
+                limit_from_controls(&download_entry_for_apply, &download_dropdown_for_apply);
+            crate::dbus::apply_global_limits(apply_sender.clone(), download, upload);
+        } else {
+            crate::dbus::remove_global_limits(apply_sender.clone());
+        }
         popover_for_apply.popdown();
+    });
+
+    let remove_sender = sender.clone();
+    let popover_for_remove = popover.clone();
+    remove_button.connect_clicked(move |_| {
+        crate::dbus::remove_global_limits(remove_sender.clone());
+        popover_for_remove.popdown();
     });
 
     let updating_enabled = Rc::new(Cell::new(false));
@@ -376,6 +412,7 @@ pub(crate) fn build_ui(app: &adw::Application) {
     });
 
     let status_sender = sender.clone();
+    let popover_for_snapshot = popover.clone();
     glib::timeout_add_local(Duration::from_millis(200), move || {
         while let Ok(message) = receiver.try_recv() {
             match message {
@@ -392,20 +429,38 @@ pub(crate) fn build_ui(app: &adw::Application) {
                             ),
                         );
                         global_row.set_sensitive(true);
-                        global_row.set_subtitle("Download and upload limits");
-                        if let Some(limit) = snapshot.upload_limit {
-                            let value = editable_bandwidth(limit, upload_dropdown.selected());
-                            upload_entry.set_text(&value);
+                        let has_global_rule =
+                            snapshot.download_limit.is_some() || snapshot.upload_limit.is_some();
+                        global_row.set_subtitle(global_rule_subtitle(has_global_rule));
+                        if !popover_for_snapshot.is_visible() {
+                            upload_entry.set_text(
+                                &snapshot
+                                    .upload_limit
+                                    .map(|limit| {
+                                        editable_bandwidth(limit, upload_dropdown.selected())
+                                    })
+                                    .unwrap_or_default(),
+                            );
+                            download_entry.set_text(
+                                &snapshot
+                                    .download_limit
+                                    .map(|limit| {
+                                        editable_bandwidth(limit, download_dropdown.selected())
+                                    })
+                                    .unwrap_or_default(),
+                            );
+                            updating_enabled.set(true);
+                            global_enabled.set_sensitive(has_global_rule);
+                            global_enabled.set_active(has_global_rule);
+                            updating_enabled.set(false);
+                            global_note.set_label(global_rule_note(has_global_rule));
                         }
-                        if let Some(limit) = snapshot.download_limit {
-                            let value = editable_bandwidth(limit, download_dropdown.selected());
-                            download_entry.set_text(&value);
-                        }
-                        updating_enabled.set(true);
-                        global_enabled.set_active(
-                            snapshot.download_limit.is_some() || snapshot.upload_limit.is_some(),
-                        );
-                        updating_enabled.set(false);
+                        remove_button.set_sensitive(has_global_rule);
+                        detail_button.set_tooltip_text(Some(if has_global_rule {
+                            "Global rule saved."
+                        } else {
+                            "Edit global traffic rule"
+                        }));
                         rule_summary.set_text(&format_rule_summary(
                             snapshot.download_limit,
                             snapshot.upload_limit,
@@ -433,9 +488,18 @@ pub(crate) fn build_ui(app: &adw::Application) {
                         shaping_status_row.set_subtitle("Diagnostics unavailable");
                         global_row.set_sensitive(false);
                         global_row.set_subtitle("Unavailable while netcenterd is offline");
-                        updating_enabled.set(true);
-                        global_enabled.set_active(false);
-                        updating_enabled.set(false);
+                        if !popover_for_snapshot.is_visible() {
+                            upload_entry.set_text("");
+                            download_entry.set_text("");
+                            updating_enabled.set(true);
+                            global_enabled.set_sensitive(false);
+                            global_enabled.set_active(false);
+                            updating_enabled.set(false);
+                            global_note.set_label(
+                                "Global limits are unavailable while netcenterd is offline.",
+                            );
+                        }
+                        remove_button.set_sensitive(false);
                         rule_summary.set_text("Offline");
                         crate::applications_view::clear_application_rows(&application_rows);
                         latest_applications.borrow_mut().clear();

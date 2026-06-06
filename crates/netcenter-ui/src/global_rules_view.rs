@@ -40,6 +40,26 @@ pub(crate) fn format_rule_summary(
     )
 }
 
+pub(crate) fn global_enabled_for_apply(toggle_sensitive: bool, toggle_active: bool) -> bool {
+    !toggle_sensitive || toggle_active
+}
+
+pub(crate) fn global_rule_subtitle(has_rule: bool) -> &'static str {
+    if has_rule {
+        "Global rule active"
+    } else {
+        "No global rule"
+    }
+}
+
+pub(crate) fn global_rule_note(has_rule: bool) -> &'static str {
+    if has_rule {
+        "Global rule is active."
+    } else {
+        "Global limits apply to all traffic on the default interface."
+    }
+}
+
 fn format_limit_summary(limit: Option<u64>, unit_index: u32) -> String {
     match limit {
         Some(limit) => format!(
@@ -110,6 +130,28 @@ mod tests {
             format_rule_summary(Some(25_000_000), Some(125_000), 3, 3),
             "↓ 200 Mbit/s   ↑ 1 Mbit/s"
         );
+    }
+
+    #[test]
+    fn applies_new_global_rule_enabled_by_default() {
+        assert!(global_enabled_for_apply(false, false));
+    }
+
+    #[test]
+    fn applies_existing_global_rule_with_toggle_state() {
+        assert!(!global_enabled_for_apply(true, false));
+        assert!(global_enabled_for_apply(true, true));
+    }
+
+    #[test]
+    fn describes_global_rule_state() {
+        assert_eq!(global_rule_subtitle(false), "No global rule");
+        assert_eq!(global_rule_subtitle(true), "Global rule active");
+        assert_eq!(
+            global_rule_note(false),
+            "Global limits apply to all traffic on the default interface."
+        );
+        assert_eq!(global_rule_note(true), "Global rule is active.");
     }
 
     #[test]

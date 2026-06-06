@@ -1,7 +1,7 @@
 [Desktop Entry]
 Name=NetCenter
 Comment=Linux bandwidth control prototype
-Exec=netcenter-ui
+Exec=/usr/bin/netcenter-ui
 Icon=io.github.netcenter.NetCenter1
 Terminal=false
 Type=Application

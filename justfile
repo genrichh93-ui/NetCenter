@@ -43,16 +43,22 @@ run-daemon-dev:
 # Install runtime files for the production service
 install-runtime-files:
     just build-bpf-mark
-    cargo build --release -p netcenterd -p netcenterctl
+    cargo build --release -p netcenterd -p netcenterctl -p netcenter-ui
     sudo mkdir -p /usr/lib/netcenter
     sudo install -Dm644 target/bpf/netcenter_mark.bpf.o /usr/lib/netcenter/netcenter_mark.bpf.o
     sudo install -Dm644 packaging/netcenterd.service /usr/lib/systemd/system/netcenterd.service
     sudo install -Dm755 target/release/netcenterd /usr/bin/netcenterd
     sudo install -Dm755 target/release/netcenterctl /usr/bin/netcenterctl
+    sudo install -Dm755 target/release/netcenter-ui /usr/bin/netcenter-ui
+    sudo install -Dm644 packaging/io.github.netcenter.NetCenter1.desktop /usr/share/applications/io.github.netcenter.NetCenter1.desktop
+    sudo install -Dm644 packaging/icons/hicolor/512x512/apps/io.github.netcenter.NetCenter1.png /usr/share/icons/hicolor/512x512/apps/io.github.netcenter.NetCenter1.png
     sudo install -Dm644 packaging/io.github.netcenter.NetCenter1.conf /etc/dbus-1/system.d/io.github.netcenter.NetCenter1.conf
     sudo install -Dm644 packaging/io.github.netcenter.policy /usr/share/polkit-1/actions/io.github.netcenter.policy
     sudo systemctl daemon-reload
     sudo busctl call org.freedesktop.DBus / org.freedesktop.DBus ReloadConfig
+    if command -v update-desktop-database >/dev/null; then sudo update-desktop-database /usr/share/applications; fi
+    if command -v gtk-update-icon-cache >/dev/null; then sudo gtk-update-icon-cache -q /usr/share/icons/hicolor; fi
+    if [ -f "$HOME/.local/share/applications/netcenter.desktop" ]; then echo "WARN stale user desktop entry may shadow the system launcher: $HOME/.local/share/applications/netcenter.desktop"; fi
 
 # Run the root-only CLI control tool
 run-ctl *args:

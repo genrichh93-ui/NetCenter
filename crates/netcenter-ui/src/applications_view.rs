@@ -20,6 +20,7 @@ pub(crate) enum ApplicationFilter {
 #[derive(Clone)]
 pub(crate) struct ApplicationRow {
     pub row: adw::ExpanderRow,
+    pub icon: gtk::Image,
     pub summary: gtk::Label,
     pub process_list: gtk::Box,
     pub identity_key: RefCell<Option<String>>,
@@ -46,9 +47,8 @@ pub(crate) fn create_application_rows(
                 .subtitle("")
                 .expanded(false)
                 .build();
-            row.add_prefix(&gtk::Image::from_icon_name(
-                "application-x-executable-symbolic",
-            ));
+            let icon = gtk::Image::from_icon_name("application-x-executable-symbolic");
+            row.add_prefix(&icon);
             row.set_enable_expansion(false);
             let process_list = gtk::Box::builder()
                 .orientation(gtk::Orientation::Vertical)
@@ -189,6 +189,7 @@ pub(crate) fn create_application_rows(
             list_box.append(&row);
             ApplicationRow {
                 row,
+                icon,
                 summary,
                 process_list,
                 identity_key: RefCell::new(None),
@@ -465,6 +466,9 @@ pub(crate) fn update_application_rows(rows: &[ApplicationRow], update: Applicati
         }
         widgets.row.set_title(&application.display_name);
         widgets
+            .icon
+            .set_icon_name(Some(application_icon_name(application)));
+        widgets
             .row
             .set_subtitle(&format_application_subtitle(application));
         widgets.summary.set_text(&format_application_rule_summary(
@@ -486,6 +490,9 @@ pub(crate) fn update_application_rows(rows: &[ApplicationRow], update: Applicati
     }
     for widgets in rows.iter().skip(filtered_applications.len()) {
         widgets.row.set_title("");
+        widgets
+            .icon
+            .set_icon_name(Some("application-x-executable-symbolic"));
         widgets.row.set_subtitle("");
         widgets.summary.set_text("");
         clear_box(&widgets.process_list);
@@ -514,6 +521,9 @@ pub(crate) fn update_application_filter_counts(
 pub(crate) fn clear_application_rows(rows: &[ApplicationRow]) {
     for widgets in rows {
         widgets.row.set_title("");
+        widgets
+            .icon
+            .set_icon_name(Some("application-x-executable-symbolic"));
         widgets.row.set_subtitle("");
         widgets.summary.set_text("");
         clear_box(&widgets.process_list);
@@ -576,6 +586,14 @@ fn application_matches_search(application: &ApplicationSnapshot, search_query: &
             process.name.to_lowercase().contains(search_query)
                 || process.exe_path.to_lowercase().contains(search_query)
         })
+}
+
+fn application_icon_name(application: &ApplicationSnapshot) -> &str {
+    application
+        .icon_name
+        .as_deref()
+        .filter(|icon| !icon.trim().is_empty())
+        .unwrap_or("application-x-executable-symbolic")
 }
 
 fn update_process_rows(process_list: &gtk::Box, processes: &[ProcessSnapshot]) {
@@ -680,6 +698,35 @@ mod tests {
         assert!(application_matches_search(&application, "app.slice"));
         assert!(application_matches_search(&application, "codex"));
         assert!(!application_matches_search(&application, "steam"));
+    }
+
+    #[test]
+    fn uses_application_icon_when_available() {
+        let mut application = application_snapshot(1000, "/user.slice/user-1000.slice/app.slice");
+        application.icon_name = Some("org.example.App".to_string());
+
+        assert_eq!(application_icon_name(&application), "org.example.App");
+    }
+
+    #[test]
+    fn falls_back_to_placeholder_for_missing_application_icon() {
+        let application = application_snapshot(1000, "/user.slice/user-1000.slice/app.slice");
+
+        assert_eq!(
+            application_icon_name(&application),
+            "application-x-executable-symbolic"
+        );
+    }
+
+    #[test]
+    fn falls_back_to_placeholder_for_blank_application_icon() {
+        let mut application = application_snapshot(1000, "/user.slice/user-1000.slice/app.slice");
+        application.icon_name = Some("  ".to_string());
+
+        assert_eq!(
+            application_icon_name(&application),
+            "application-x-executable-symbolic"
+        );
     }
 
     #[test]
