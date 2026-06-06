@@ -2,7 +2,7 @@
 
 This spike explores a replacement for reactive per-flow download filters.  The
 current `tc flower` backend still remains as a compatibility fallback, but the
-experimental eBPF path can pre-mark sockets from application cgroups so new
+eBPF path can pre-mark sockets from application cgroups so new
 flows do not have to wait for `/proc` polling.
 
 The spike source is `bpf/netcenter_mark.bpf.c`.
@@ -47,12 +47,13 @@ The relevant checks are:
 
 ## Loader Prototype
 
-The daemon can load, pin, and attach the object when explicitly enabled:
+The daemon can load, pin, and attach the object when eBPF is explicitly
+required:
 
 ```bash
 sudo env \
   NETCENTER_STATE_DIR=/var/tmp/netcenter-dev \
-  NETCENTER_EXPERIMENTAL_BPF_DOWNLOAD=1 \
+  NETCENTER_DOWNLOAD_BACKEND=ebpf \
   ./target/debug/netcenterd
 ```
 
@@ -65,6 +66,7 @@ Defaults:
 
 Overrides:
 
+- `NETCENTER_DOWNLOAD_BACKEND=auto|ebpf|legacy`
 - `NETCENTER_BPF_OBJECT=/path/to/netcenter_mark.bpf.o`
 - `NETCENTER_BPF_PIN_DIR=/sys/fs/bpf/netcenter-dev`
 - `NETCENTER_BPF_CGROUP_ROOT=/sys/fs/cgroup`
@@ -102,7 +104,5 @@ still covered by the legacy flower fallback after discovery. The eBPF path is
 intended to improve newly created sockets, especially short-lived TCP and
 UDP/QUIC flows.
 
-The daemon currently keeps the flower fallback active while the eBPF path is
-tested. Removing that fallback should wait until repeated manual tests show
-that cgroup map population and classic tc action marking are reliable across
-Steam, Chrome, and ordinary desktop applications.
+The daemon keeps flower filters active alongside eBPF so sockets that existed
+before the cgroup marker was attached remain classified.

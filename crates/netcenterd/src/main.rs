@@ -31,66 +31,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let state = Arc::new(Mutex::new(DaemonState::load(state_path())?));
-    let traffic_control = TrafficControl::from_environment();
-    let bpf_download_backend = if bpf_backend::experimental_bpf_download_enabled() {
-        let bpf_backend = bpf_backend::BpfBackend::from_environment();
-        match bpf_backend.ensure_loaded() {
-            Ok(report) if report.loaded => {
-                println!(
-                    "netcenterd: loaded experimental eBPF download backend from {} into {}",
-                    report.object_path.display(),
-                    report.pin_dir.display()
-                );
-            }
-            Ok(report) => {
-                println!(
-                    "netcenterd: experimental eBPF download backend already pinned at {}",
-                    report.pin_dir.display()
-                );
-            }
-            Err(error) => {
-                let err_msg = format!("could not load experimental eBPF download backend: {error}");
-                eprintln!("netcenterd: {err_msg}");
-                return Err(err_msg.into());
-            }
+    let backend_mode = match netcenter_core::DownloadBackendMode::from_environment() {
+        Ok(mode) => mode,
+        Err(error) => {
+            eprintln!("netcenterd: {error}");
+            return Err(error.into());
         }
-        let interface = default_interface().map_err(|error| {
-            let err_msg = format!("could not determine default interface: {error}");
-            eprintln!("netcenterd: {err_msg}");
-            err_msg
-        })?;
-        match bpf_backend.ensure_attached(&interface) {
-            Ok(report) => {
-                println!(
-                    "netcenterd: prepared experimental eBPF download backend on {} and {}",
-                    report.cgroup_root.display(),
-                    report.interface
-                );
-                if report.stale_cgroup_detached > 0 {
-                    println!(
-                        "netcenterd: detached {} stale application download cgroup program(s)",
-                        report.stale_cgroup_detached
-                    );
-                }
-                if report.legacy_tcx_detached {
-                    println!(
-                        "netcenterd: detached legacy experimental eBPF TCX ingress hook from {}",
-                        report.interface
-                    );
-                }
-                println!("netcenterd: loaded/prepared experimental eBPF download backend");
-                Some(bpf_backend)
-            }
-            Err(error) => {
-                let err_msg =
-                    format!("could not attach experimental eBPF download backend: {error}");
-                eprintln!("netcenterd: {err_msg}");
-                return Err(err_msg.into());
-            }
-        }
-    } else {
-        None
     };
+
+    let bpf_backend = bpf_backend::BpfBackend::from_environment();
+    let (bpf_download_backend, download_backend_status) =
+        match bpf_backend::initialize_download_backend(backend_mode, &bpf_backend, || {
+            default_interface().map_err(|e| e.to_string())
+        }) {
+            Ok(res) => res,
+            Err(error) => {
+                return Err(error.into());
+            }
+        };
+
+    let mut traffic_control = TrafficControl::from_environment();
+    traffic_control.set_bpf_download_enabled(
+        download_backend_status.resolved_backend == netcenter_core::ResolvedBackend::Ebpf,
+    );
     let application_enforcer = CgroupApplicationEnforcer;
     let application_cache = Arc::new(std::sync::Mutex::new(ApplicationSnapshotCache::default()));
     let telemetry = Arc::new(std::sync::Mutex::new(ApplicationTrafficSampler::default()));
@@ -225,6 +188,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         application_cache,
         traffic_control,
         bpf_download_backend,
+        download_backend_status,
     };
     let _connection = zbus::connection::Builder::system()?
         .name("io.github.netcenter.NetCenter1")?

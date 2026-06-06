@@ -1121,4 +1121,161 @@ mod tests {
             }]
         );
     }
+
+    #[test]
+    fn test_download_backend_mode_resolve() {
+        use super::DownloadBackendMode;
+
+        // The default without environment overrides is auto.
+        assert_eq!(
+            DownloadBackendMode::resolve(None, None),
+            Ok(DownloadBackendMode::Auto)
+        );
+
+        // Explicit modes are parsed case-insensitively.
+        assert_eq!(
+            DownloadBackendMode::resolve(Some("auto"), None),
+            Ok(DownloadBackendMode::Auto)
+        );
+        assert_eq!(
+            DownloadBackendMode::resolve(Some("AUTO"), None),
+            Ok(DownloadBackendMode::Auto)
+        );
+        assert_eq!(
+            DownloadBackendMode::resolve(Some("ebpf"), None),
+            Ok(DownloadBackendMode::Ebpf)
+        );
+        assert_eq!(
+            DownloadBackendMode::resolve(Some("EBPF"), None),
+            Ok(DownloadBackendMode::Ebpf)
+        );
+        assert_eq!(
+            DownloadBackendMode::resolve(Some("legacy"), None),
+            Ok(DownloadBackendMode::Legacy)
+        );
+        assert_eq!(
+            DownloadBackendMode::resolve(Some("LEGACY"), None),
+            Ok(DownloadBackendMode::Legacy)
+        );
+
+        // Invalid explicit modes produce a useful error.
+        assert!(DownloadBackendMode::resolve(Some("invalid"), None).is_err());
+        assert_eq!(
+            DownloadBackendMode::resolve(Some("invalid"), None).unwrap_err(),
+            "invalid NETCENTER_DOWNLOAD_BACKEND value 'invalid': expected auto, ebpf, or legacy"
+        );
+
+        // The legacy environment switch still enables eBPF.
+        assert_eq!(
+            DownloadBackendMode::resolve(None, Some("1")),
+            Ok(DownloadBackendMode::Ebpf)
+        );
+        assert_eq!(
+            DownloadBackendMode::resolve(None, Some("true")),
+            Ok(DownloadBackendMode::Ebpf)
+        );
+        assert_eq!(
+            DownloadBackendMode::resolve(None, Some("yes")),
+            Ok(DownloadBackendMode::Ebpf)
+        );
+        assert_eq!(
+            DownloadBackendMode::resolve(None, Some("On")),
+            Ok(DownloadBackendMode::Ebpf)
+        );
+        assert_eq!(
+            DownloadBackendMode::resolve(None, Some("0")),
+            Ok(DownloadBackendMode::Auto)
+        );
+
+        // The new variable takes precedence over the legacy switch.
+        assert_eq!(
+            DownloadBackendMode::resolve(Some("legacy"), Some("1")),
+            Ok(DownloadBackendMode::Legacy)
+        );
+        assert_eq!(
+            DownloadBackendMode::resolve(Some("auto"), Some("1")),
+            Ok(DownloadBackendMode::Auto)
+        );
+    }
+}
+
+/// Selection for the download backend to use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DownloadBackendMode {
+    Auto,
+    Ebpf,
+    Legacy,
+}
+
+impl fmt::Display for DownloadBackendMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DownloadBackendMode::Auto => write!(f, "auto"),
+            DownloadBackendMode::Ebpf => write!(f, "ebpf"),
+            DownloadBackendMode::Legacy => write!(f, "legacy"),
+        }
+    }
+}
+
+impl DownloadBackendMode {
+    pub fn from_environment() -> Result<Self, String> {
+        let backend_env = std::env::var("NETCENTER_DOWNLOAD_BACKEND").ok();
+        let experimental_env = std::env::var("NETCENTER_EXPERIMENTAL_BPF_DOWNLOAD").ok();
+        Self::resolve(backend_env.as_deref(), experimental_env.as_deref())
+    }
+
+    pub fn resolve(
+        backend_val: Option<&str>,
+        experimental_val: Option<&str>,
+    ) -> Result<Self, String> {
+        if let Some(val) = backend_val {
+            let normalized = val.trim().to_lowercase();
+            match normalized.as_str() {
+                "auto" => Ok(Self::Auto),
+                "ebpf" => Ok(Self::Ebpf),
+                "legacy" => Ok(Self::Legacy),
+                other => Err(format!(
+                    "invalid NETCENTER_DOWNLOAD_BACKEND value '{}': expected auto, ebpf, or legacy",
+                    other
+                )),
+            }
+        } else if let Some(val) = experimental_val {
+            let normalized = val.trim();
+            if normalized == "1"
+                || ["true", "yes", "on"]
+                    .iter()
+                    .any(|enabled| normalized.eq_ignore_ascii_case(enabled))
+            {
+                Ok(Self::Ebpf)
+            } else {
+                Ok(Self::Auto)
+            }
+        } else {
+            Ok(Self::Auto)
+        }
+    }
+}
+
+/// The download backend selected by daemon startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ResolvedBackend {
+    Ebpf,
+    Legacy,
+}
+
+impl fmt::Display for ResolvedBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ResolvedBackend::Ebpf => write!(f, "eBPF action + fw filters"),
+            ResolvedBackend::Legacy => write!(f, "Legacy flower filters"),
+        }
+    }
+}
+
+/// The daemon's configured and resolved download backend state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadBackendStatus {
+    pub configured_mode: DownloadBackendMode,
+    pub resolved_backend: ResolvedBackend,
+    pub fallback_reason: Option<String>,
 }

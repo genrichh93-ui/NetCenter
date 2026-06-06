@@ -1,6 +1,7 @@
 # Manual Regression Test: eBPF Download Limits
 
-This guide details the steps to verify that the experimental eBPF-based download-limiting path works correctly and is properly integrated into the NetCenter system.
+This guide details the steps to verify that the eBPF-based download-limiting
+path works correctly and is properly integrated into NetCenter.
 
 ## 1. Build
 
@@ -13,12 +14,12 @@ cargo build -p netcenterd -p netcenterctl
 
 ## 2. Start the Daemon
 
-Start the daemon with the eBPF download feature explicitly enabled:
+Start the daemon with the eBPF download backend explicitly required:
 
 ```bash
 sudo env \
   NETCENTER_STATE_DIR=/var/tmp/netcenter-dev \
-  NETCENTER_EXPERIMENTAL_BPF_DOWNLOAD=1 \
+  NETCENTER_DOWNLOAD_BACKEND=ebpf \
   ./target/debug/netcenterd
 ```
 
@@ -26,7 +27,7 @@ sudo env \
 
 Upon starting the daemon and restoring any saved download rules, verify the logs show:
 
-- `netcenterd: loaded/prepared experimental eBPF download backend`
+- `netcenterd: application download backend: eBPF`
 - `netcenterd: synced application download eBPF marks`
 - `netcenterd: restored/applied application download limits on <interface>`
 
@@ -40,6 +41,8 @@ sudo ./target/debug/netcenterctl doctor --verbose
 
 ### Expected Doctor Output
 - **Backend status** reports: `OK   Backend: eBPF action + fw filters`
+- Verbose summary reports `configured mode: ebpf` and
+  `daemon resolved backend: eBPF action + fw filters`
 - Ingress filter redirect rules on the default interface show `bpf` action before `mirred`:
   - `action bpf object-pinned .../netcenter_ingress_action`
   - followed by `action mirred egress redirect dev ifb-netcenter`
@@ -76,3 +79,19 @@ sudo ./target/debug/netcenterctl doctor --verbose
 - No BPF pins exist under `/sys/fs/bpf/netcenter`.
 - `bpftool cgroup show /sys/fs/cgroup` shows no attached NetCenter programs.
 - The command is idempotent: running it a second time completes with `Absent` status without errors.
+
+## 7. Backend Selection
+
+Verify the compatibility fallback explicitly:
+
+```bash
+sudo env \
+  NETCENTER_STATE_DIR=/var/tmp/netcenter-dev \
+  NETCENTER_DOWNLOAD_BACKEND=auto \
+  NETCENTER_BPF_OBJECT=/tmp/nonexistent-netcenter-bpf.o \
+  ./target/debug/netcenterd
+```
+
+The daemon should start in legacy mode and report the exact fallback reason.
+`doctor --verbose` must report `configured mode: auto`, the daemon-resolved
+legacy backend, and the same fallback reason through D-Bus.

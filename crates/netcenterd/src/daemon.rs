@@ -11,7 +11,7 @@ use crate::telemetry::ApplicationTrafficSampler;
 use crate::traffic_control::{
     TrafficControl, application_download_cgroup_marks, default_interface,
 };
-use netcenter_core::{ApplicationSnapshot, Direction, Rule, RuleTarget};
+use netcenter_core::{ApplicationSnapshot, Direction, DownloadBackendStatus, Rule, RuleTarget};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -69,6 +69,7 @@ pub struct NetCenterManager {
     pub application_cache: SharedApplicationSnapshotCache,
     pub traffic_control: TrafficControl,
     pub bpf_download_backend: Option<BpfBackend>,
+    pub download_backend_status: DownloadBackendStatus,
 }
 
 #[derive(Default)]
@@ -459,6 +460,12 @@ impl NetCenterManager {
     async fn get_diagnostics(&self) -> Result<String, zbus::fdo::Error> {
         serde_json::to_string(&self.traffic_control.diagnostics())
             .map_err(|e| zbus::fdo::Error::Failed(format!("failed to serialize diagnostics: {e}")))
+    }
+
+    async fn get_download_backend_status(&self) -> Result<String, zbus::fdo::Error> {
+        serde_json::to_string(&self.download_backend_status).map_err(|e| {
+            zbus::fdo::Error::Failed(format!("failed to serialize download backend status: {e}"))
+        })
     }
 
     async fn get_applications(&self) -> Result<String, zbus::fdo::Error> {

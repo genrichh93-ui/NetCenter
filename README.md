@@ -20,12 +20,13 @@ The current vertical prototype supports these real operations:
 - inspect daemon, default route, `tc`, `ip`, qdisc, ingress, and IFB state with
   `netcenterctl doctor`
 
-The daemon rejects unsupported rules. Per-application download limits are
-currently experimental: the daemon can combine cgroup socket marks, a classic
-tc BPF action in the IFB redirect path, HTB classes, and legacy flower filters
-when `NETCENTER_EXPERIMENTAL_BPF_DOWNLOAD=1` is set. Download shaping remains
-labeled experimental while this backend is tested against short-lived flows and
-UDP/QUIC traffic.
+The daemon rejects unsupported rules. Per-application download limits combine
+cgroup socket marks, a classic tc BPF action in the IFB redirect path, HTB
+classes, and legacy flower filters. `NETCENTER_DOWNLOAD_BACKEND=auto` is the
+default: it selects eBPF when initialization succeeds and cleanly falls back to
+legacy flower filters otherwise. Use `ebpf` to require eBPF or `legacy` to
+disable it. The older `NETCENTER_EXPERIMENTAL_BPF_DOWNLOAD=1` switch remains a
+compatibility alias for `ebpf`.
 
 Global upload shaping and per-application upload shaping are mutually exclusive
 because both need to own the default interface root qdisc. Global download

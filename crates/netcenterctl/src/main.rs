@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 use netcenter_core::{
-    ApplicationSnapshot, DiagnosticState, Direction, LimitMode, Rule, RuleTarget,
+    ApplicationSnapshot, DiagnosticState, Direction, DownloadBackendMode, DownloadBackendStatus,
+    LimitMode, ResolvedBackend, Rule, RuleTarget,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -107,6 +108,7 @@ trait NetCenterManager {
     fn get_version(&self) -> zbus::Result<String>;
     fn get_rules(&self) -> zbus::Result<String>;
     fn get_applications(&self) -> zbus::Result<String>;
+    fn get_download_backend_status(&self) -> zbus::Result<String>;
     fn set_rule(&self, rule_json: &str) -> zbus::Result<bool>;
     fn remove_rule(&self, rule_id: &str) -> zbus::Result<bool>;
 }
@@ -182,6 +184,12 @@ async fn print_daemon_status() {
     }
 }
 
+async fn daemon_download_backend_status() -> Option<DownloadBackendStatus> {
+    let proxy = proxy().await.ok()?;
+    let json = proxy.get_download_backend_status().await.ok()?;
+    serde_json::from_str(&json).ok()
+}
+
 async fn run_doctor(verbose: bool) {
     println!("NetCenter doctor");
     println!();
@@ -194,6 +202,7 @@ async fn run_doctor(verbose: bool) {
 
     println!("Daemon");
     print_daemon_status().await;
+    let download_backend_status = daemon_download_backend_status().await;
     println!();
 
     println!("Default route");
@@ -291,7 +300,7 @@ async fn run_doctor(verbose: bool) {
     }
     println!();
 
-    print_application_download_shaping(verbose);
+    print_application_download_shaping(&interface, verbose, download_backend_status.as_ref());
     print_bpf_download_backend(&interface, verbose);
 }
 
@@ -394,7 +403,11 @@ fn print_application_upload_shaping(interface: &str, verbose: bool) {
     }
 }
 
-fn print_application_download_shaping(verbose: bool) {
+fn print_application_download_shaping(
+    interface: &str,
+    verbose: bool,
+    backend_status: Option<&DownloadBackendStatus>,
+) {
     println!("Application download shaping");
 
     let qdisc_output = command_output("tc", &["qdisc", "show", "dev", DOWNLOAD_IFB]);
@@ -446,9 +459,32 @@ fn print_application_download_shaping(verbose: bool) {
 
     let pin_dir = bpf_pin_dir_from_environment();
     let status = bpf_pin_status(&pin_dir);
-    let ebpf_active = matches!(status, BpfPinStatus::Complete);
+    let pins_complete = matches!(status, BpfPinStatus::Complete);
 
-    if experimental_bpf_download_enabled() && !ebpf_active {
+    let redirect_filters = command_output(
+        "tc",
+        &["filter", "show", "dev", interface, "parent", "ffff:"],
+    )
+    .unwrap_or_default();
+    let redirect_has_bpf =
+        redirect_filters.contains("bpf") || redirect_filters.contains("netcenter_ingress_action");
+
+    let cgroup_root = bpf_cgroup_root_from_environment();
+    let cgroup_root_arg = cgroup_root.to_string_lossy();
+    let socket_attached = match command_output("bpftool", &["cgroup", "show", &cgroup_root_arg]) {
+        Ok(output) => bpf_attachment_present(&output, BPF_SOCKET_PROGRAM_NAME),
+        Err(_) => false,
+    };
+
+    let backend_probe = DownloadBackendProbe {
+        pins_complete,
+        redirect_has_bpf,
+        socket_attached,
+    };
+
+    if backend_status.is_some_and(|status| status.configured_mode == DownloadBackendMode::Ebpf)
+        && !backend_probe.pins_complete
+    {
         println!("WARN eBPF environment is expected, but BPF pins are missing or partial");
     }
 
@@ -484,7 +520,13 @@ fn print_application_download_shaping(verbose: bool) {
 
     let active = qdisc_active || class_active || filter_active;
 
-    print_application_download_summary(class_output.as_deref().ok(), ebpf_active, active, verbose);
+    print_application_download_summary(
+        class_output.as_deref().ok(),
+        active,
+        verbose,
+        &backend_probe,
+        backend_status,
+    );
     if verbose {
         print_optional_output_block("download root qdisc", &qdisc_output);
         print_optional_output_block("download HTB classes", &class_output);
@@ -524,14 +566,74 @@ fn get_backend_status(ebpf_active: bool, active: bool) -> &'static str {
     }
 }
 
+struct DownloadBackendProbe {
+    pins_complete: bool,
+    redirect_has_bpf: bool,
+    socket_attached: bool,
+}
+
+impl DownloadBackendProbe {
+    fn ebpf_actually_active(&self) -> bool {
+        self.pins_complete && self.redirect_has_bpf && self.socket_attached
+    }
+}
+
 fn print_application_download_summary(
     class_output: Option<&str>,
-    ebpf_active: bool,
     active: bool,
     verbose: bool,
+    backend_probe: &DownloadBackendProbe,
+    backend_status: Option<&DownloadBackendStatus>,
 ) {
+    let ebpf_actually_active = backend_probe.ebpf_actually_active();
     println!("Application download summary");
-    println!("{}", get_backend_status(ebpf_active, active));
+    println!("{}", get_backend_status(ebpf_actually_active, active));
+
+    if verbose {
+        if let Some(status) = backend_status {
+            println!("     configured mode: {}", status.configured_mode);
+            println!("     daemon resolved backend: {}", status.resolved_backend);
+            if let Some(reason) = &status.fallback_reason {
+                println!("     auto-fallback reason: {reason}");
+            }
+        } else {
+            println!("     configured mode: unavailable (netcenterd did not report it)");
+        }
+        let actual_mode = if !active {
+            "inactive"
+        } else if ebpf_actually_active {
+            "eBPF"
+        } else {
+            "legacy flower"
+        };
+        println!("     actually active mode: {}", actual_mode);
+
+        if backend_status.is_some_and(|status| {
+            status.resolved_backend == ResolvedBackend::Ebpf && !ebpf_actually_active
+        }) {
+            println!("WARN daemon resolved eBPF, but the complete eBPF kernel path is not active");
+        } else if backend_status.is_some_and(|status| {
+            status.resolved_backend == ResolvedBackend::Legacy && ebpf_actually_active
+        }) {
+            println!("WARN daemon resolved legacy flower, but the eBPF kernel path is active");
+        } else if backend_status.is_none() && active && !ebpf_actually_active {
+            let pin_dir = bpf_pin_dir_from_environment();
+            let cgroup_root = bpf_cgroup_root_from_environment();
+            let reason = if !backend_probe.pins_complete {
+                format!("BPF pins are missing or partial at {}", pin_dir.display())
+            } else if !backend_probe.socket_attached {
+                format!(
+                    "eBPF socket program not attached to {}",
+                    cgroup_root.display()
+                )
+            } else if !backend_probe.redirect_has_bpf {
+                "redirect filter does not contain BPF action".to_string()
+            } else {
+                "unknown BPF setup failure".to_string()
+            };
+            println!("     inferred eBPF inactive reason: {reason}");
+        }
+    }
 
     if !active {
         return;
@@ -616,7 +718,7 @@ fn print_bpf_download_backend(interface: &str, verbose: bool) {
 
     if legacy_tcx_present && !verbose {
         println!(
-            "WARN legacy eBPF TCX ingress hook still attached to {interface}; restart netcenterd with NETCENTER_EXPERIMENTAL_BPF_DOWNLOAD=1 to remove it"
+            "WARN legacy eBPF TCX ingress hook still attached to {interface}; restart netcenterd with NETCENTER_DOWNLOAD_BACKEND=ebpf to remove it"
         );
     }
 
@@ -628,7 +730,7 @@ fn print_bpf_download_backend(interface: &str, verbose: bool) {
                 println!("OK   eBPF download pins present at {}", pin_dir.display())
             }
             BpfPinStatus::Absent => println!(
-                "INFO eBPF download backend not loaded; set NETCENTER_EXPERIMENTAL_BPF_DOWNLOAD=1 on netcenterd to test it"
+                "INFO eBPF download backend not loaded; set NETCENTER_DOWNLOAD_BACKEND=ebpf on netcenterd to require it"
             ),
             BpfPinStatus::Partial(missing) => {
                 println!(
@@ -703,7 +805,7 @@ fn print_bpf_attachment_status(interface: &str, verbose: bool) {
     match command_output("bpftool", &["net", "show", "dev", interface]) {
         Ok(output) if bpf_attachment_present(&output, BPF_LEGACY_TCX_PROGRAM_NAME) => {
             println!(
-                "WARN legacy eBPF TCX ingress hook still attached to {interface}; restart netcenterd with NETCENTER_EXPERIMENTAL_BPF_DOWNLOAD=1 to remove it"
+                "WARN legacy eBPF TCX ingress hook still attached to {interface}; restart netcenterd with NETCENTER_DOWNLOAD_BACKEND=ebpf to remove it"
             );
             if verbose {
                 print_output_block(&output);
@@ -750,12 +852,6 @@ fn print_bpf_map_dump(label: &str, path: &Path) {
         }
         Err(error) => println!("WARN could not dump {label}: {error}"),
     }
-}
-
-fn experimental_bpf_download_enabled() -> bool {
-    std::env::var("NETCENTER_EXPERIMENTAL_BPF_DOWNLOAD")
-        .ok()
-        .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "on"))
 }
 
 fn bpf_pin_dir_from_environment() -> PathBuf {

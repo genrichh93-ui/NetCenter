@@ -1,3 +1,4 @@
+use netcenter_core::{DownloadBackendMode, DownloadBackendStatus, ResolvedBackend};
 use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -173,7 +174,7 @@ impl BpfBackend {
     pub fn ensure_attached(&self, interface: &str) -> Result<BpfBackendAttachReport, String> {
         let pins = BpfPins::new(&self.pin_dir);
         if !matches!(pins.state(), BpfPinState::Complete) {
-            return Err("experimental eBPF download backend is not loaded".to_string());
+            return Err("eBPF download backend is not loaded".to_string());
         }
 
         let socket_program = pins.socket_program_pin();
@@ -228,6 +229,45 @@ impl BpfBackend {
         })
     }
 
+    fn rollback_initialization(&self) -> Result<(), String> {
+        if !self.pin_dir.exists() {
+            return Ok(());
+        }
+
+        let mut errors = Vec::new();
+        match self.attached_cgroup_socket_program_ids() {
+            Ok(program_ids) => {
+                for program_id in program_ids {
+                    let program_id_arg = program_id.to_string();
+                    if let Err(error) = self.run_bpftool(&[
+                        "cgroup",
+                        "detach",
+                        path_arg(&self.cgroup_root).as_str(),
+                        "cgroup_inet_sock_create",
+                        "id",
+                        program_id_arg.as_str(),
+                    ]) {
+                        errors.push(error);
+                    }
+                }
+            }
+            Err(error) => errors.push(error),
+        }
+
+        if let Err(error) = fs::remove_dir_all(&self.pin_dir) {
+            errors.push(format!(
+                "failed to remove BPF pin directory {}: {error}",
+                self.pin_dir.display()
+            ));
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
     fn attached_cgroup_socket_program_ids(&self) -> Result<Vec<u32>, String> {
         let output =
             self.bpftool_output(&["cgroup", "show", path_arg(&self.cgroup_root).as_str()])?;
@@ -256,7 +296,7 @@ impl BpfBackend {
     ) -> Result<BpfCgroupMarkSyncReport, String> {
         let pins = BpfPins::new(&self.pin_dir);
         if !matches!(pins.state(), BpfPinState::Complete) {
-            return Err("experimental eBPF download backend is not loaded".to_string());
+            return Err("eBPF download backend is not loaded".to_string());
         }
 
         let map_pin = pins.cgroup_mark_map_pin();
@@ -348,13 +388,6 @@ impl BpfBackend {
         Ok(metadata.ino())
     }
 }
-
-pub fn experimental_bpf_download_enabled() -> bool {
-    std::env::var("NETCENTER_EXPERIMENTAL_BPF_DOWNLOAD")
-        .ok()
-        .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "on"))
-}
-
 fn path_arg(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
@@ -527,6 +560,121 @@ fn command_error(binary: &str, args: &[&str], output: &std::process::Output) -> 
     format!("{command} failed: {}", stderr.trim())
 }
 
+pub fn initialize_download_backend(
+    mode: DownloadBackendMode,
+    backend: &BpfBackend,
+    get_interface: impl FnOnce() -> Result<String, String>,
+) -> Result<(Option<BpfBackend>, DownloadBackendStatus), String> {
+    match mode {
+        DownloadBackendMode::Legacy => {
+            backend.rollback_initialization().map_err(|error| {
+                format!("could not disable existing eBPF download backend for legacy mode: {error}")
+            })?;
+            println!("netcenterd: application download backend: legacy flower");
+            Ok((
+                None,
+                DownloadBackendStatus {
+                    configured_mode: mode,
+                    resolved_backend: ResolvedBackend::Legacy,
+                    fallback_reason: None,
+                },
+            ))
+        }
+        DownloadBackendMode::Ebpf => {
+            if let Err(error) = backend.ensure_loaded() {
+                let cleanup = backend
+                    .rollback_initialization()
+                    .err()
+                    .map(|cleanup| {
+                        format!("; additionally failed to roll back eBPF state: {cleanup}")
+                    })
+                    .unwrap_or_default();
+                let err_msg = format!("could not load eBPF download backend: {error}{cleanup}");
+                eprintln!("netcenterd: {err_msg}");
+                return Err(err_msg);
+            }
+            let interface = match get_interface() {
+                Ok(interface) => interface,
+                Err(error) => {
+                    let cleanup = backend
+                        .rollback_initialization()
+                        .err()
+                        .map(|cleanup| {
+                            format!("; additionally failed to roll back eBPF state: {cleanup}")
+                        })
+                        .unwrap_or_default();
+                    let err_msg =
+                        format!("could not determine default interface: {error}{cleanup}");
+                    eprintln!("netcenterd: {err_msg}");
+                    return Err(err_msg);
+                }
+            };
+            if let Err(error) = backend.ensure_attached(&interface) {
+                let cleanup = backend
+                    .rollback_initialization()
+                    .err()
+                    .map(|cleanup| {
+                        format!("; additionally failed to roll back eBPF state: {cleanup}")
+                    })
+                    .unwrap_or_default();
+                let err_msg = format!("could not attach eBPF download backend: {error}{cleanup}");
+                eprintln!("netcenterd: {err_msg}");
+                return Err(err_msg);
+            }
+            println!("netcenterd: application download backend: eBPF");
+            Ok((
+                Some(backend.clone()),
+                DownloadBackendStatus {
+                    configured_mode: mode,
+                    resolved_backend: ResolvedBackend::Ebpf,
+                    fallback_reason: None,
+                },
+            ))
+        }
+        DownloadBackendMode::Auto => {
+            let fallback_reason = match backend.ensure_loaded() {
+                Ok(_) => match get_interface() {
+                    Ok(interface) => match backend.ensure_attached(&interface) {
+                        Ok(_) => {
+                            println!("netcenterd: application download backend: eBPF");
+                            return Ok((
+                                Some(backend.clone()),
+                                DownloadBackendStatus {
+                                    configured_mode: mode,
+                                    resolved_backend: ResolvedBackend::Ebpf,
+                                    fallback_reason: None,
+                                },
+                            ));
+                        }
+                        Err(error) => format!("attach failed: {error}"),
+                    },
+                    Err(error) => format!("default interface detection failed: {error}"),
+                },
+                Err(error) => format!("load failed: {error}"),
+            };
+
+            if let Err(error) = backend.rollback_initialization() {
+                let error = format!(
+                    "could not safely fall back to legacy after {fallback_reason}: {error}"
+                );
+                eprintln!("netcenterd: {error}");
+                return Err(error);
+            }
+            eprintln!(
+                "netcenterd: eBPF unavailable in auto mode; using legacy flower: {fallback_reason}"
+            );
+            Ok((
+                None,
+                DownloadBackendStatus {
+                    configured_mode: mode,
+                    resolved_backend: ResolvedBackend::Legacy,
+                    fallback_reason: Some(fallback_reason),
+                },
+            ))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -652,14 +800,6 @@ mod tests {
             }
         );
         fs::remove_dir_all(temp_dir).unwrap();
-    }
-
-    #[test]
-    fn disabled_by_default() {
-        unsafe {
-            std::env::remove_var("NETCENTER_EXPERIMENTAL_BPF_DOWNLOAD");
-        }
-        assert!(!experimental_bpf_download_enabled());
     }
 
     #[test]
@@ -949,6 +1089,189 @@ mod tests {
         let mut permissions = fs::metadata(path).unwrap().permissions();
         permissions.set_mode(0o755);
         fs::set_permissions(path, permissions).unwrap();
+    }
+
+    #[test]
+    fn test_initialize_backend_legacy() {
+        let temp_dir = temp_dir("backend-legacy-test");
+        let log_path = temp_dir.join("bpftool-args");
+        let script_path = temp_dir.join("fake-bpftool");
+        write_executable_script(
+            &script_path,
+            &format!("echo hello >> '{}'", log_path.display()),
+        );
+
+        let backend = BpfBackend::new(
+            script_path.to_string_lossy().into_owned(),
+            temp_dir.join("nonexistent.o"),
+            temp_dir.join("pins"),
+            temp_dir.join("cgroup"),
+        );
+
+        let res = initialize_download_backend(DownloadBackendMode::Legacy, &backend, || {
+            Ok("wlan0".to_string())
+        });
+
+        assert!(res.is_ok());
+        let (opt, status) = res.unwrap();
+        assert!(opt.is_none());
+        assert_eq!(status.configured_mode, DownloadBackendMode::Legacy);
+        assert_eq!(status.resolved_backend, ResolvedBackend::Legacy);
+        assert_eq!(status.fallback_reason, None);
+
+        // Legacy mode should not run BPF load/attach commands
+        assert!(!log_path.exists());
+
+        fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn test_initialize_backend_ebpf_loud_fail() {
+        let temp_dir = temp_dir("backend-ebpf-test");
+        let script_path = temp_dir.join("fake-bpftool");
+        write_executable_script(&script_path, "exit 1");
+
+        let backend = BpfBackend::new(
+            script_path.to_string_lossy().into_owned(),
+            temp_dir.join("nonexistent.o"),
+            temp_dir.join("pins"),
+            temp_dir.join("cgroup"),
+        );
+
+        let res = initialize_download_backend(DownloadBackendMode::Ebpf, &backend, || {
+            Ok("wlan0".to_string())
+        });
+
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("BPF object not found"));
+
+        fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn test_initialize_backend_auto_fallback() {
+        let temp_dir = temp_dir("backend-auto-test");
+        let script_path = temp_dir.join("fake-bpftool");
+        write_executable_script(&script_path, "exit 1");
+
+        let backend = BpfBackend::new(
+            script_path.to_string_lossy().into_owned(),
+            temp_dir.join("nonexistent.o"),
+            temp_dir.join("pins"),
+            temp_dir.join("cgroup"),
+        );
+
+        let res = initialize_download_backend(DownloadBackendMode::Auto, &backend, || {
+            Ok("wlan0".to_string())
+        });
+
+        assert!(res.is_ok());
+        let (opt, status) = res.unwrap();
+        assert!(opt.is_none());
+        assert_eq!(status.configured_mode, DownloadBackendMode::Auto);
+        assert_eq!(status.resolved_backend, ResolvedBackend::Legacy);
+        assert!(
+            status
+                .fallback_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("BPF object not found"))
+        );
+
+        fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn auto_fallback_removes_pins_and_detaches_socket_program() {
+        let temp_dir = temp_dir("backend-auto-rollback");
+        let object_path = temp_dir.join("netcenter_mark.bpf.o");
+        let pin_dir = temp_dir.join("pins");
+        let cgroup_root = temp_dir.join("cgroup");
+        let log_path = temp_dir.join("bpftool-args");
+        let script_path = temp_dir.join("fake-bpftool");
+        fs::write(&object_path, "object").unwrap();
+        fs::create_dir_all(&cgroup_root).unwrap();
+        write_executable_script(
+            &script_path,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$*\" in\n  prog\\ loadall*) mkdir -p '{}/programs' '{}/maps'; touch '{}/programs/{}' '{}/programs/{}' '{}/maps/{}' ;;\n  prog\\ show\\ pinned*) echo '42: cgroup_sock name {}' ;;\n  cgroup\\ show*) echo '42 cgroup_inet_sock_create multi {}' ;;\n  net\\ show*) exit 1 ;;\nesac\nexit 0\n",
+                log_path.display(),
+                pin_dir.display(),
+                pin_dir.display(),
+                pin_dir.display(),
+                SOCKET_PROGRAM_NAME,
+                pin_dir.display(),
+                INGRESS_ACTION_PROGRAM_NAME,
+                pin_dir.display(),
+                CGROUP_MARK_MAP_NAME,
+                SOCKET_PROGRAM_NAME,
+                SOCKET_PROGRAM_NAME,
+            ),
+        );
+
+        let backend = BpfBackend::new(
+            script_path.to_string_lossy().into_owned(),
+            object_path,
+            pin_dir.clone(),
+            cgroup_root.clone(),
+        );
+
+        let (_, status) = initialize_download_backend(DownloadBackendMode::Auto, &backend, || {
+            Ok("wlan0".to_string())
+        })
+        .unwrap();
+
+        assert_eq!(status.resolved_backend, ResolvedBackend::Legacy);
+        assert!(!pin_dir.exists());
+        let log = fs::read_to_string(log_path).unwrap();
+        assert!(log.contains(&format!(
+            "cgroup detach {} cgroup_inet_sock_create id 42",
+            cgroup_root.display()
+        )));
+
+        fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn auto_mode_fails_when_partial_state_cannot_be_safely_rolled_back() {
+        let temp_dir = temp_dir("backend-auto-rollback-failure");
+        let object_path = temp_dir.join("netcenter_mark.bpf.o");
+        let pin_dir = temp_dir.join("pins");
+        let cgroup_root = temp_dir.join("cgroup");
+        let script_path = temp_dir.join("fake-bpftool");
+        fs::write(&object_path, "object").unwrap();
+        fs::create_dir_all(&cgroup_root).unwrap();
+        write_executable_script(
+            &script_path,
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in\n  prog\\ loadall*) mkdir -p '{}/programs' '{}/maps'; touch '{}/programs/{}' '{}/programs/{}' '{}/maps/{}'; exit 0 ;;\n  prog\\ show\\ pinned*) echo '42: cgroup_sock name {}'; exit 0 ;;\n  cgroup\\ show*) exit 1 ;;\nesac\nexit 0\n",
+                pin_dir.display(),
+                pin_dir.display(),
+                pin_dir.display(),
+                SOCKET_PROGRAM_NAME,
+                pin_dir.display(),
+                INGRESS_ACTION_PROGRAM_NAME,
+                pin_dir.display(),
+                CGROUP_MARK_MAP_NAME,
+                SOCKET_PROGRAM_NAME,
+            ),
+        );
+
+        let backend = BpfBackend::new(
+            script_path.to_string_lossy().into_owned(),
+            object_path,
+            pin_dir.clone(),
+            cgroup_root,
+        );
+
+        let error = initialize_download_backend(DownloadBackendMode::Auto, &backend, || {
+            Ok("wlan0".to_string())
+        })
+        .unwrap_err();
+
+        assert!(error.contains("could not safely fall back to legacy"));
+        assert!(!pin_dir.exists());
+
+        fs::remove_dir_all(temp_dir).unwrap();
     }
 
     fn temp_dir(name: &str) -> PathBuf {

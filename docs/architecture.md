@@ -44,17 +44,18 @@ exclusive, because both need to own the default interface root qdisc. Global
 download shaping uses ingress plus IFB and can coexist with per-application
 upload shaping.
 
-## Retained Experiment
+## Download Backend
 
-`bpf/netcenter_mark.bpf.c` contains the current experimental cgroup/socket
-download marker. It is loaded only when `NETCENTER_EXPERIMENTAL_BPF_DOWNLOAD=1`
-is set and is still paired with legacy flower filters while accuracy is tested.
+`bpf/netcenter_mark.bpf.c` contains the cgroup/socket download marker. The
+daemon selects the backend through `NETCENTER_DOWNLOAD_BACKEND=auto|ebpf|legacy`.
+Auto is the default and falls back to legacy flower filters only after any
+partially initialized eBPF state has been removed. The eBPF action remains
+paired with flower filters so existing sockets are also classified.
 
 ## Not Proven Yet
 
-- per-application download accuracy across common applications
-- BPF map pinning and stale-attachment adoption
-- interface-change reconciliation
+- packaging and installed-service discovery of the BPF object
+- broader per-application download testing across applications and VPN types
 
 These features must be accompanied by reproducible tests before the UI presents
 them as production-ready.

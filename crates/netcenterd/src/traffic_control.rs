@@ -79,21 +79,21 @@ pub struct TrafficControl {
     tc_binary: String,
     ip_binary: String,
     nft_binary: String,
-    experimental_bpf_download: bool,
+    bpf_download_enabled: bool,
     bpf_pin_dir: PathBuf,
 }
 
 impl TrafficControl {
+    pub fn set_bpf_download_enabled(&mut self, enabled: bool) {
+        self.bpf_download_enabled = enabled;
+    }
+
     pub fn from_environment() -> Self {
         Self {
             tc_binary: std::env::var("NETCENTER_TC").unwrap_or_else(|_| "tc".to_string()),
             ip_binary: std::env::var("NETCENTER_IP").unwrap_or_else(|_| "ip".to_string()),
             nft_binary: std::env::var("NETCENTER_NFT").unwrap_or_else(|_| "nft".to_string()),
-            experimental_bpf_download: std::env::var("NETCENTER_EXPERIMENTAL_BPF_DOWNLOAD")
-                .ok()
-                .is_some_and(|value| {
-                    matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "on")
-                }),
+            bpf_download_enabled: false,
             bpf_pin_dir: std::env::var("NETCENTER_BPF_PIN_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|_| PathBuf::from(DEFAULT_BPF_PIN_DIR)),
@@ -526,7 +526,7 @@ impl TrafficControl {
     }
 
     fn download_ingress_action_program_pin(&self) -> Option<PathBuf> {
-        if !self.experimental_bpf_download {
+        if !self.bpf_download_enabled {
             return None;
         }
         let program_pin = self
@@ -820,7 +820,7 @@ impl TrafficControl {
                 "quantum",
                 APP_DOWNLOAD_CLASS_QUANTUM_BYTES,
             ])?;
-            if self.experimental_bpf_download {
+            if self.bpf_download_enabled {
                 self.add_application_download_fw_filter(classifier)?;
             }
         }
@@ -869,7 +869,7 @@ impl TrafficControl {
         for classifier in classifiers {
             self.replace_application_download_class(classifier)?;
         }
-        if self.experimental_bpf_download {
+        if self.bpf_download_enabled {
             self.replace_application_download_fw_filters(classifiers)?;
         } else {
             let _ = self.delete_application_download_fw_filters();
@@ -1596,7 +1596,7 @@ mod tests {
             tc_binary: script_path.to_string_lossy().into_owned(),
             ip_binary: "ip".to_string(),
             nft_binary: "nft".to_string(),
-            experimental_bpf_download: false,
+            bpf_download_enabled: false,
             bpf_pin_dir: PathBuf::from(DEFAULT_BPF_PIN_DIR),
         };
         let interface = tc.apply_global_upload(1024).unwrap();
@@ -1640,7 +1640,7 @@ mod tests {
             tc_binary: tc_script.to_string_lossy().into_owned(),
             ip_binary: ip_script.to_string_lossy().into_owned(),
             nft_binary: "nft".to_string(),
-            experimental_bpf_download: false,
+            bpf_download_enabled: false,
             bpf_pin_dir: PathBuf::from(DEFAULT_BPF_PIN_DIR),
         };
         let interface = tc.apply_global_download(1024).unwrap();
@@ -1700,7 +1700,7 @@ mod tests {
             tc_binary: tc_script.to_string_lossy().into_owned(),
             ip_binary: "ip".to_string(),
             nft_binary: "nft".to_string(),
-            experimental_bpf_download: false,
+            bpf_download_enabled: false,
             bpf_pin_dir: PathBuf::from(DEFAULT_BPF_PIN_DIR),
         };
 
@@ -1751,7 +1751,7 @@ mod tests {
             tc_binary: tc_script.to_string_lossy().into_owned(),
             ip_binary: ip_script.to_string_lossy().into_owned(),
             nft_binary: "nft".to_string(),
-            experimental_bpf_download: true,
+            bpf_download_enabled: true,
             bpf_pin_dir,
         };
         let interface = tc.apply_global_download(1024).unwrap();
@@ -1801,7 +1801,7 @@ mod tests {
             tc_binary: tc_script.to_string_lossy().into_owned(),
             ip_binary: "ip".to_string(),
             nft_binary: nft_script.to_string_lossy().into_owned(),
-            experimental_bpf_download: false,
+            bpf_download_enabled: false,
             bpf_pin_dir: PathBuf::from(DEFAULT_BPF_PIN_DIR),
         };
         let entries = vec![
@@ -1980,7 +1980,7 @@ mod tests {
             tc_binary: tc_script.to_string_lossy().into_owned(),
             ip_binary: ip_script.to_string_lossy().into_owned(),
             nft_binary: "nft".to_string(),
-            experimental_bpf_download: false,
+            bpf_download_enabled: false,
             bpf_pin_dir: PathBuf::from(DEFAULT_BPF_PIN_DIR),
         };
         let entries = vec![application_download_entry(
@@ -2112,7 +2112,7 @@ mod tests {
             tc_binary: tc_script.to_string_lossy().into_owned(),
             ip_binary: ip_script.to_string_lossy().into_owned(),
             nft_binary: "nft".to_string(),
-            experimental_bpf_download: false,
+            bpf_download_enabled: false,
             bpf_pin_dir: PathBuf::from(DEFAULT_BPF_PIN_DIR),
         };
         let entries = vec![application_download_entry(
@@ -2182,7 +2182,7 @@ mod tests {
             tc_binary: tc_script.to_string_lossy().into_owned(),
             ip_binary: ip_script.to_string_lossy().into_owned(),
             nft_binary: "nft".to_string(),
-            experimental_bpf_download: true,
+            bpf_download_enabled: true,
             bpf_pin_dir: PathBuf::from(DEFAULT_BPF_PIN_DIR),
         };
         let entries = vec![application_download_entry(
@@ -2269,7 +2269,7 @@ mod tests {
             tc_binary: tc_script.to_string_lossy().into_owned(),
             ip_binary: ip_script.to_string_lossy().into_owned(),
             nft_binary: "nft".to_string(),
-            experimental_bpf_download: false,
+            bpf_download_enabled: false,
             bpf_pin_dir: PathBuf::from(DEFAULT_BPF_PIN_DIR),
         };
         let entries = vec![application_download_entry(
