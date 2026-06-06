@@ -1,7 +1,7 @@
 use crate::application_enforcement::{
     ApplicationEnforcer, ApplicationFlowSnapshot, ApplicationSocketFlow, TransportProtocol,
 };
-use netcenter_core::{AppIdentity, ApplicationSnapshot, ProcessSnapshot, Rule};
+use netcenter_core::{AppIdentity, ApplicationSnapshot, ProcessSnapshot, Rule, RuleState};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -245,15 +245,30 @@ fn collect_applications_from_proc(
     }
     enforcer.enrich(&mut snapshots, &download_flows, rules);
     snapshots.sort_by(|left, right| {
-        left.display_name
-            .to_lowercase()
-            .cmp(&right.display_name.to_lowercase())
+        sort_group(left)
+            .cmp(&sort_group(right))
+            .then_with(|| {
+                left.display_name
+                    .to_lowercase()
+                    .cmp(&right.display_name.to_lowercase())
+            })
             .then_with(|| left.primary_exe_path.cmp(&right.primary_exe_path))
+            .then_with(|| left.identity.to_string().cmp(&right.identity.to_string()))
     });
     Ok(CollectedApplications {
         applications: snapshots,
         download_flows,
     })
+}
+
+fn sort_group(application: &ApplicationSnapshot) -> u8 {
+    if application.matched_rule_ids.is_empty() {
+        2
+    } else if application.state == RuleState::Active {
+        0
+    } else {
+        1
+    }
 }
 
 struct NetworkProcess {
@@ -1132,5 +1147,120 @@ ESTAB 0 0 127.0.0.1:12345 127.0.0.1:54321 uid:1000 ino:98765 sk:1 <->
         assert_eq!(group.pids, vec![42]);
         assert!(claimed.contains(&42));
         assert!(claimed.contains(&43));
+    }
+
+    fn snapshot(
+        display_name: &str,
+        path: &str,
+        state: RuleState,
+        matched_rule_ids: Vec<String>,
+    ) -> ApplicationSnapshot {
+        ApplicationSnapshot {
+            identity: AppIdentity::DesktopId(display_name.to_string()),
+            display_name: display_name.to_string(),
+            icon_name: None,
+            primary_exe_path: path.to_string(),
+            uid: 1000,
+            cgroup_path: "/user.slice/test.scope".to_string(),
+            pids: vec![],
+            upload_bytes_total: 0,
+            download_bytes_total: 0,
+            upload_rate_bps: 0,
+            download_rate_bps: 0,
+            matched_rule_ids,
+            state,
+            error_message: None,
+            processes: vec![],
+        }
+    }
+
+    #[test]
+    fn sorts_active_rules_above_inactive_and_no_rules() {
+        let mut apps = [
+            snapshot("NoRule", "/a", RuleState::Active, vec![]),
+            snapshot("PendingApp", "/c", RuleState::Pending, vec!["r".into()]),
+            snapshot("ActiveApp", "/b", RuleState::Active, vec!["r".into()]),
+        ];
+        apps.sort_by(|a, b| {
+            sort_group(a)
+                .cmp(&sort_group(b))
+                .then_with(|| {
+                    a.display_name
+                        .to_lowercase()
+                        .cmp(&b.display_name.to_lowercase())
+                })
+                .then_with(|| a.primary_exe_path.cmp(&b.primary_exe_path))
+                .then_with(|| a.identity.to_string().cmp(&b.identity.to_string()))
+        });
+        assert_eq!(apps[0].display_name, "ActiveApp");
+        assert_eq!(apps[1].display_name, "PendingApp");
+        assert_eq!(apps[2].display_name, "NoRule");
+    }
+
+    #[test]
+    fn sorts_inactive_rules_above_no_rules() {
+        let mut apps = [
+            snapshot("NoRuleApp", "/a", RuleState::Active, vec![]),
+            snapshot("StaleApp", "/c", RuleState::Stale, vec!["r".into()]),
+            snapshot("FailedApp", "/b", RuleState::Failed, vec!["r".into()]),
+        ];
+        apps.sort_by(|a, b| {
+            sort_group(a)
+                .cmp(&sort_group(b))
+                .then_with(|| {
+                    a.display_name
+                        .to_lowercase()
+                        .cmp(&b.display_name.to_lowercase())
+                })
+                .then_with(|| a.primary_exe_path.cmp(&b.primary_exe_path))
+                .then_with(|| a.identity.to_string().cmp(&b.identity.to_string()))
+        });
+        assert_eq!(apps[0].display_name, "FailedApp");
+        assert_eq!(apps[1].display_name, "StaleApp");
+        assert_eq!(apps[2].display_name, "NoRuleApp");
+    }
+
+    #[test]
+    fn sorts_alphabetically_within_active_group() {
+        let mut apps = [
+            snapshot("Zebra", "/a", RuleState::Active, vec!["r".into()]),
+            snapshot("apple", "/b", RuleState::Active, vec!["r".into()]),
+            snapshot("Beta", "/c", RuleState::Active, vec!["r".into()]),
+        ];
+        apps.sort_by(|a, b| {
+            sort_group(a)
+                .cmp(&sort_group(b))
+                .then_with(|| {
+                    a.display_name
+                        .to_lowercase()
+                        .cmp(&b.display_name.to_lowercase())
+                })
+                .then_with(|| a.primary_exe_path.cmp(&b.primary_exe_path))
+                .then_with(|| a.identity.to_string().cmp(&b.identity.to_string()))
+        });
+        assert_eq!(apps[0].display_name, "apple");
+        assert_eq!(apps[1].display_name, "Beta");
+        assert_eq!(apps[2].display_name, "Zebra");
+    }
+
+    #[test]
+    fn tie_breaker_uses_path_and_identity() {
+        let mut apps = [
+            snapshot("App", "/b", RuleState::Active, vec!["r".into()]),
+            snapshot("App", "/a", RuleState::Active, vec!["r".into()]),
+        ];
+        apps.sort_by(|a, b| {
+            sort_group(a)
+                .cmp(&sort_group(b))
+                .then_with(|| {
+                    a.display_name
+                        .to_lowercase()
+                        .cmp(&b.display_name.to_lowercase())
+                })
+                .then_with(|| a.primary_exe_path.cmp(&b.primary_exe_path))
+                .then_with(|| a.identity.to_string().cmp(&b.identity.to_string()))
+        });
+        assert_eq!(apps[0].primary_exe_path, "/a");
+        assert_eq!(apps[1].primary_exe_path, "/b");
     }
 }

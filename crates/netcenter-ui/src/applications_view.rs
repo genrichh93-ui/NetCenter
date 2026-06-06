@@ -48,6 +48,7 @@ pub(crate) fn create_application_rows(
                 .expanded(false)
                 .build();
             let icon = gtk::Image::from_icon_name("application-x-executable-symbolic");
+            icon.set_pixel_size(24);
             row.add_prefix(&icon);
             row.set_enable_expansion(false);
             let process_list = gtk::Box::builder()
@@ -106,7 +107,7 @@ pub(crate) fn create_application_rows(
             upload_dropdown.set_selected(3);
             rule_box.append(&limit_controls(&upload_entry, &upload_dropdown));
             let note = gtk::Label::builder()
-                .label("Application limits are saved here. Upload uses supported cgroup identities; download uses active socket-flow matching.")
+                .label("Set an application limit.")
                 .wrap(true)
                 .xalign(0.0)
                 .css_classes(["dim-label"])
@@ -285,7 +286,7 @@ fn application_rule_note(
     matched_rule_ids: &[String],
 ) -> &'static str {
     if matched_rule_ids.is_empty() {
-        return "Application limits are saved here. Upload uses supported cgroup identities; download uses active socket-flow matching.";
+        return "Set an application limit.";
     }
 
     match state {
@@ -901,14 +902,7 @@ mod tests {
     #[test]
     fn rule_note_for_no_rule_describes_supported_upload_enforcement() {
         let note = application_rule_note(RuleState::Active, false, false, &[]);
-        assert!(
-            note.contains("Upload uses supported cgroup identities"),
-            "expected supported enforcement description, got: {note}"
-        );
-        assert!(
-            note.contains("download uses active socket-flow matching"),
-            "expected best-effort download description, got: {note}"
-        );
+        assert_eq!(note, "Set an application limit.");
     }
 
     #[test]
