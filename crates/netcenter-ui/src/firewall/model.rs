@@ -1,6 +1,3 @@
-use std::cell::RefCell;
-use std::rc::Rc;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FirewallAction {
     Allow,
@@ -41,14 +38,6 @@ pub(crate) struct FirewallRule {
     pub port: Option<String>,
     pub ip_cidr: Option<String>,
     pub enabled: bool,
-}
-
-#[derive(Clone)]
-pub(crate) struct FirewallAppRow {
-    pub row: adw::ActionRow,
-    pub icon: gtk::Image,
-    pub identity_key: Rc<RefCell<Option<String>>>,
-    pub display_name: Rc<RefCell<Option<String>>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,4 +138,30 @@ pub(crate) fn validate_host_ip_cidr(addr: &str) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_port() {
+        assert!(validate_port("").is_ok());
+        assert!(validate_port("80").is_ok());
+        assert!(validate_port("8000-8010").is_ok());
+        assert!(validate_port("0").is_err());
+        assert!(validate_port("abc").is_err());
+        assert!(validate_port("8000-7999").is_err());
+    }
+
+    #[test]
+    fn test_validate_host_ip_cidr() {
+        assert!(validate_host_ip_cidr("").is_ok());
+        assert!(validate_host_ip_cidr("1.1.1.1").is_ok());
+        assert!(validate_host_ip_cidr("192.168.1.0/24").is_ok());
+        assert!(validate_host_ip_cidr("google.com").is_ok());
+        assert!(validate_host_ip_cidr("sub.domain.co.uk").is_ok());
+        assert!(validate_host_ip_cidr("invalid_domain").is_err());
+        assert!(validate_host_ip_cidr("192.168.1.0/33").is_err());
+    }
 }

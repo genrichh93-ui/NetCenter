@@ -5,9 +5,17 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crate::firewall::model::{
-    FirewallAction, FirewallAppRow, FirewallLogEvent, FirewallProtocol, FirewallRule,
-    validate_host_ip_cidr, validate_port,
+    FirewallAction, FirewallLogEvent, FirewallProtocol, FirewallRule, validate_host_ip_cidr,
+    validate_port,
 };
+
+#[derive(Clone)]
+pub(crate) struct FirewallAppRow {
+    pub row: adw::ActionRow,
+    pub icon: gtk::Image,
+    pub identity_key: Rc<RefCell<Option<String>>>,
+    pub display_name: Rc<RefCell<Option<String>>>,
+}
 
 #[allow(dead_code)]
 pub(crate) struct FirewallView {
@@ -782,6 +790,7 @@ impl FirewallView {
             .xalign(0.0)
             .visible(false)
             .wrap(true)
+            .css_classes(["error"])
             .build();
         vbox.append(&error_label);
 
@@ -823,20 +832,14 @@ impl FirewallView {
 
             // Validate port input
             if let Err(err) = validate_port(&port) {
-                error_label_add.set_markup(&format!(
-                    "<span color='#e01b24'><b>Error:</b> {}</span>",
-                    err
-                ));
+                error_label_add.set_text(&format!("Error: {}", err));
                 error_label_add.set_visible(true);
                 return;
             }
 
             // Validate Host / IP / CIDR input
             if let Err(err) = validate_host_ip_cidr(&ip) {
-                error_label_add.set_markup(&format!(
-                    "<span color='#e01b24'><b>Error:</b> {}</span>",
-                    err
-                ));
+                error_label_add.set_text(&format!("Error: {}", err));
                 error_label_add.set_visible(true);
                 return;
             }
@@ -1220,26 +1223,5 @@ mod tests {
         };
         assert!(rule_allow.enabled);
         assert_eq!(rule_allow.action, FirewallAction::Allow);
-    }
-
-    #[test]
-    fn test_validate_port() {
-        assert!(validate_port("").is_ok());
-        assert!(validate_port("80").is_ok());
-        assert!(validate_port("8000-8010").is_ok());
-        assert!(validate_port("0").is_err());
-        assert!(validate_port("abc").is_err());
-        assert!(validate_port("8000-7999").is_err());
-    }
-
-    #[test]
-    fn test_validate_host_ip_cidr() {
-        assert!(validate_host_ip_cidr("").is_ok());
-        assert!(validate_host_ip_cidr("1.1.1.1").is_ok());
-        assert!(validate_host_ip_cidr("192.168.1.0/24").is_ok());
-        assert!(validate_host_ip_cidr("google.com").is_ok());
-        assert!(validate_host_ip_cidr("sub.domain.co.uk").is_ok());
-        assert!(validate_host_ip_cidr("invalid_domain").is_err());
-        assert!(validate_host_ip_cidr("192.168.1.0/33").is_err());
     }
 }
