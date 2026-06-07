@@ -2,9 +2,12 @@
 use adw::prelude::*;
 
 mod applications_view;
+mod client;
+mod config;
 mod dbus;
 mod global_rules_view;
 mod network_drawer;
+mod settings;
 mod settings_view;
 mod window;
 

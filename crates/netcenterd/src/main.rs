@@ -2,6 +2,9 @@ mod application_enforcement;
 mod applications;
 mod bpf_backend;
 mod daemon;
+mod dbus;
+mod sampling;
+mod service;
 mod startup_reconciliation;
 mod state;
 mod telemetry;
@@ -10,8 +13,10 @@ mod traffic_control;
 use crate::application_enforcement::CgroupApplicationEnforcer;
 use crate::applications::collect_application_state;
 use crate::daemon::{
-    ApplicationSnapshotCache, NetCenterManager, application_download_signature,
-    application_upload_signature, clear_enforcement, spawn_application_snapshot_sampler,
+    ApplicationSnapshotCache, NetCenterManager, spawn_application_snapshot_sampler,
+};
+use crate::sampling::reconciliation::{
+    application_download_signature, application_upload_signature, clear_enforcement,
     sync_application_download_bpf,
 };
 use crate::state::{DaemonState, state_path};

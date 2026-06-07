@@ -1015,6 +1015,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "netcenter-system"
+version = "0.1.0"
+dependencies = [
+ "netcenter-core",
+]
+
+[[package]]
 name = "netcenter-ui"
 version = "0.1.0"
 dependencies = [
@@ -1034,6 +1041,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "netcenter-core",
+ "netcenter-system",
  "serde_json",
  "tokio",
  "zbus",
@@ -1046,6 +1054,7 @@ dependencies = [
  "app-rummage",
  "libc",
  "netcenter-core",
+ "netcenter-system",
  "serde",
  "serde_json",
  "tokio",
