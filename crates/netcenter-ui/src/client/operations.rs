@@ -16,6 +16,21 @@ pub(crate) fn application_rule_id(identity: &AppIdentity, direction: Direction) 
     )
 }
 
+fn user_facing_error(error: impl std::fmt::Display) -> String {
+    let message = error.to_string();
+    if message.contains(
+        "application upload limits cannot be enabled while a global upload limit is active",
+    ) {
+        return "Application upload limits cannot be enabled while a global upload limit is active. Disable the global upload limit first.".to_string();
+    }
+    if message.contains(
+        "global upload limits cannot be enabled while application upload limits are active",
+    ) {
+        return "Global upload limits cannot be enabled while application upload limits are active. Disable application upload limits first.".to_string();
+    }
+    message
+}
+
 pub(crate) async fn set_global_limits(
     download_limit: Option<String>,
     upload_limit: Option<String>,
@@ -59,7 +74,7 @@ async fn set_global_limit(direction: Direction, limit: String) -> Result<String,
     proxy
         .set_rule(&serde_json::to_string(&rule).map_err(|error| error.to_string())?)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(user_facing_error)?;
     Ok(format!("Applied global {} limit: {limit}", direction))
 }
 
@@ -78,7 +93,7 @@ async fn clear_global_limit(direction: Direction) -> Result<String, String> {
     if proxy
         .remove_rule(rule_id)
         .await
-        .map_err(|error| error.to_string())?
+        .map_err(user_facing_error)?
     {
         Ok(format!("Removed global {} limit.", direction))
     } else {
@@ -132,7 +147,7 @@ async fn set_application_limit(
     proxy
         .set_rule(&serde_json::to_string(&rule).map_err(|error| error.to_string())?)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(user_facing_error)?;
     Ok(format!("Saved application {direction} limit: {limit}"))
 }
 
@@ -147,7 +162,7 @@ pub(crate) async fn toggle_application_limits(
     enabled: bool,
 ) -> Result<String, String> {
     let proxy = manager_proxy().await?;
-    let rules_json = proxy.get_rules().await.map_err(|error| error.to_string())?;
+    let rules_json = proxy.get_rules().await.map_err(user_facing_error)?;
     let rules: Vec<Rule> = serde_json::from_str(&rules_json).map_err(|error| error.to_string())?;
     let mut matched_rules = rules
         .into_iter()
@@ -165,7 +180,7 @@ pub(crate) async fn toggle_application_limits(
         proxy
             .set_rule(&serde_json::to_string(rule).map_err(|error| error.to_string())?)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(user_facing_error)?;
     }
 
     Ok(if enabled {
@@ -184,7 +199,7 @@ async fn clear_application_limit(
     proxy
         .remove_rule(&rule_id)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(user_facing_error)?;
     Ok(format!("Removed application {direction} limit."))
 }
 
@@ -193,7 +208,7 @@ pub(crate) async fn set_paused_state(paused: bool) -> Result<String, String> {
     proxy
         .set_enforcement_paused(paused)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(user_facing_error)?;
     Ok(if paused {
         "Paused all limits.".to_string()
     } else {
@@ -206,7 +221,7 @@ pub(crate) async fn set_backend_mode(mode: String) -> Result<(), String> {
     proxy
         .set_download_backend_mode(&mode)
         .await
-        .map_err(|error| error.to_string())
+        .map_err(user_facing_error)
 }
 
 pub(crate) async fn restart_backend() -> Result<(), String> {
@@ -217,12 +232,12 @@ pub(crate) async fn restart_backend() -> Result<(), String> {
     )
     .await
     .map_err(|_| "Timed out while requesting the netcenterd restart.".to_string())?
-    .map_err(|error| error.to_string())
+    .map_err(user_facing_error)
 }
 
 pub(crate) async fn run_diagnostics() -> Result<String, String> {
     let proxy = manager_proxy().await?;
-    proxy.run_diagnostics().await.map_err(|e| e.to_string())
+    proxy.run_diagnostics().await.map_err(user_facing_error)
 }
 
 pub(crate) async fn cleanup_net_center_state() -> Result<String, String> {
@@ -230,5 +245,37 @@ pub(crate) async fn cleanup_net_center_state() -> Result<String, String> {
     proxy
         .cleanup_net_center_state()
         .await
-        .map_err(|e| e.to_string())
+        .map_err(user_facing_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_application_upload_global_upload_conflict() {
+        let error = user_facing_error(
+            "org.freedesktop.DBus.ErrorFailed: application upload limits cannot be enabled while a global upload limit is active",
+        );
+        assert_eq!(
+            error,
+            "Application upload limits cannot be enabled while a global upload limit is active. Disable the global upload limit first."
+        );
+    }
+
+    #[test]
+    fn maps_global_upload_application_upload_conflict() {
+        let error = user_facing_error(
+            "org.freedesktop.DBus.ErrorFailed: global upload limits cannot be enabled while application upload limits are active",
+        );
+        assert_eq!(
+            error,
+            "Global upload limits cannot be enabled while application upload limits are active. Disable application upload limits first."
+        );
+    }
+
+    #[test]
+    fn keeps_unknown_errors_unchanged() {
+        assert_eq!(user_facing_error("other failure"), "other failure");
+    }
 }
