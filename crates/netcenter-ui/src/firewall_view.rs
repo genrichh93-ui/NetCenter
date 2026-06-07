@@ -4,67 +4,10 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FirewallAction {
-    Allow,
-    Block,
-}
-
-impl FirewallAction {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Allow => "Allow",
-            Self::Block => "Block",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FirewallProtocol {
-    Tcp,
-    Udp,
-    Both,
-}
-
-impl FirewallProtocol {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Tcp => "TCP",
-            Self::Udp => "UDP",
-            Self::Both => "TCP/UDP",
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct FirewallRule {
-    pub id: String,
-    pub action: FirewallAction,
-    pub protocol: FirewallProtocol,
-    pub port: Option<String>,
-    pub ip_cidr: Option<String>,
-    pub enabled: bool,
-}
-
-#[derive(Clone)]
-pub(crate) struct FirewallAppRow {
-    pub row: adw::ActionRow,
-    pub icon: gtk::Image,
-    pub identity_key: Rc<RefCell<Option<String>>>,
-    pub display_name: Rc<RefCell<Option<String>>>,
-}
-
-#[derive(Clone, Debug)]
-#[allow(dead_code)]
-pub(crate) struct FirewallLogEvent {
-    pub timestamp: String,
-    pub app_display_name: String,
-    pub app_identity: String,
-    pub protocol: FirewallProtocol,
-    pub dest_ip: String,
-    pub dest_port: u16,
-    pub action: FirewallAction,
-}
+use crate::firewall::model::{
+    FirewallAction, FirewallAppRow, FirewallLogEvent, FirewallProtocol, FirewallRule,
+    validate_host_ip_cidr, validate_port,
+};
 
 #[allow(dead_code)]
 pub(crate) struct FirewallView {
@@ -834,6 +777,14 @@ impl FirewallView {
             .build();
         btn_box.append(&cancel_btn);
         btn_box.append(&add_btn);
+
+        let error_label = gtk::Label::builder()
+            .xalign(0.0)
+            .visible(false)
+            .wrap(true)
+            .build();
+        vbox.append(&error_label);
+
         vbox.append(&btn_box);
 
         dialog.set_child(Some(&vbox));
@@ -850,6 +801,7 @@ impl FirewallView {
         let rules_add = rules.clone();
         let list_box_add = rules_list_box.clone();
         let header_label_add = rules_header_label.clone();
+        let error_label_add = error_label.clone();
 
         add_btn.connect_clicked(move |_| {
             let action_idx = action_dropdown.selected();
@@ -867,9 +819,29 @@ impl FirewallView {
             };
 
             let port = port_entry.text().trim().to_string();
-            let port_opt = if port.is_empty() { None } else { Some(port) };
-
             let ip = ip_entry.text().trim().to_string();
+
+            // Validate port input
+            if let Err(err) = validate_port(&port) {
+                error_label_add.set_markup(&format!(
+                    "<span color='#e01b24'><b>Error:</b> {}</span>",
+                    err
+                ));
+                error_label_add.set_visible(true);
+                return;
+            }
+
+            // Validate Host / IP / CIDR input
+            if let Err(err) = validate_host_ip_cidr(&ip) {
+                error_label_add.set_markup(&format!(
+                    "<span color='#e01b24'><b>Error:</b> {}</span>",
+                    err
+                ));
+                error_label_add.set_visible(true);
+                return;
+            }
+
+            let port_opt = if port.is_empty() { None } else { Some(port) };
             let ip_opt = if ip.is_empty() { None } else { Some(ip) };
 
             let rule = FirewallRule {
@@ -1248,5 +1220,26 @@ mod tests {
         };
         assert!(rule_allow.enabled);
         assert_eq!(rule_allow.action, FirewallAction::Allow);
+    }
+
+    #[test]
+    fn test_validate_port() {
+        assert!(validate_port("").is_ok());
+        assert!(validate_port("80").is_ok());
+        assert!(validate_port("8000-8010").is_ok());
+        assert!(validate_port("0").is_err());
+        assert!(validate_port("abc").is_err());
+        assert!(validate_port("8000-7999").is_err());
+    }
+
+    #[test]
+    fn test_validate_host_ip_cidr() {
+        assert!(validate_host_ip_cidr("").is_ok());
+        assert!(validate_host_ip_cidr("1.1.1.1").is_ok());
+        assert!(validate_host_ip_cidr("192.168.1.0/24").is_ok());
+        assert!(validate_host_ip_cidr("google.com").is_ok());
+        assert!(validate_host_ip_cidr("sub.domain.co.uk").is_ok());
+        assert!(validate_host_ip_cidr("invalid_domain").is_err());
+        assert!(validate_host_ip_cidr("192.168.1.0/33").is_err());
     }
 }
