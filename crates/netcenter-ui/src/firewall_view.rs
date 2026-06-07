@@ -768,7 +768,7 @@ impl FirewallView {
             .spacing(4)
             .build();
         proto_box.append(&gtk::Label::builder().label("Protocol").xalign(0.0).build());
-        let proto_dropdown = gtk::DropDown::from_strings(&["TCP", "UDP", "Both"]);
+        let proto_dropdown = gtk::DropDown::from_strings(&["TCP", "UDP", "TCP/UDP"]);
         proto_box.append(&proto_dropdown);
         vbox.append(&proto_box);
 
