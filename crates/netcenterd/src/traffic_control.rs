@@ -1172,7 +1172,7 @@ impl TrafficControl {
         Ok(has_netcenter_redirect_filter_output(&output))
     }
 
-    fn tc_output(&self, args: &[&str]) -> Result<String, String> {
+    pub(crate) fn tc_output(&self, args: &[&str]) -> Result<String, String> {
         let output = command_output_with_retry(&self.tc_binary, args)?;
         if output.status.success() {
             Ok(String::from_utf8_lossy(&output.stdout).into_owned())

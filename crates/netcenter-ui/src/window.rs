@@ -622,6 +622,23 @@ pub(crate) fn build_ui(app: &adw::Application) {
                     }
                     crate::dbus::request_snapshot(status_sender.clone());
                 }
+                crate::dbus::UiMessage::BackendRestartRequested(result) => {
+                    if let Some(ref view) = *timeout_settings_view.borrow() {
+                        view.handle_backend_restart_result(result);
+                    }
+                    crate::dbus::request_snapshot(status_sender.clone());
+                }
+                crate::dbus::UiMessage::DiagnosticsResult(result) => {
+                    if let Some(ref view) = *timeout_settings_view.borrow() {
+                        view.handle_diagnostics_result(result);
+                    }
+                }
+                crate::dbus::UiMessage::CleanupResult(result) => {
+                    if let Some(ref view) = *timeout_settings_view.borrow() {
+                        view.handle_cleanup_result(result);
+                    }
+                    crate::dbus::request_snapshot(status_sender.clone());
+                }
             }
         }
         glib::ControlFlow::Continue

@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::process::Command;
 
 /// Direction of network traffic.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -1214,6 +1215,39 @@ mod tests {
         assert!(!status.restart_required);
         assert!(!status.environment_override_active);
     }
+
+    #[test]
+    fn test_severity_ordering_and_summary() {
+        assert!(DiagnosticSeverity::Error > DiagnosticSeverity::Warning);
+        assert!(DiagnosticSeverity::Warning > DiagnosticSeverity::Info);
+        assert!(DiagnosticSeverity::Info > DiagnosticSeverity::Ok);
+
+        let severities = [
+            DiagnosticSeverity::Ok,
+            DiagnosticSeverity::Warning,
+            DiagnosticSeverity::Info,
+        ];
+        let max_severity = severities
+            .iter()
+            .max()
+            .copied()
+            .unwrap_or(DiagnosticSeverity::Ok);
+        assert_eq!(max_severity, DiagnosticSeverity::Warning);
+    }
+
+    #[test]
+    fn test_diagnostic_serialization() {
+        let finding = DiagnosticFinding {
+            id: "test.finding".to_string(),
+            severity: DiagnosticSeverity::Warning,
+            title: "Test Warning".to_string(),
+            detail: "This is a test".to_string(),
+            remediation: Some("Do nothing".to_string()),
+        };
+        let serialized = serde_json::to_string(&finding).unwrap();
+        let deserialized: DiagnosticFinding = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(finding, deserialized);
+    }
 }
 
 /// Selection for the download backend to use.
@@ -1306,4 +1340,397 @@ pub struct DownloadBackendStatus {
     pub restart_required: bool,
     #[serde(default)]
     pub environment_override_active: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DiagnosticSeverity {
+    Ok,
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiagnosticFinding {
+    pub id: String,
+    pub severity: DiagnosticSeverity,
+    pub title: String,
+    pub detail: String,
+    pub remediation: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiagnosticsReport {
+    pub generated_at_unix_ms: u64,
+    pub summary: DiagnosticSeverity,
+    pub findings: Vec<DiagnosticFinding>,
+    pub detailed_report: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CleanupStep {
+    pub title: String,
+    pub state: CleanupStepState,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum CleanupStepState {
+    Removed,
+    AlreadyAbsent,
+    Warning,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CleanupReport {
+    pub steps: Vec<CleanupStep>,
+    pub success: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CleanupConfig {
+    pub tc: String,
+    pub ip: String,
+    pub bpftool: String,
+    pub pin_dir: std::path::PathBuf,
+    pub cgroup_root: std::path::PathBuf,
+    pub preserve_bpf_runtime: bool,
+}
+
+pub fn run_cleanup_netcenter_logic(interface: &str, config: &CleanupConfig) -> CleanupReport {
+    // redirect filter
+    let (state, detail) = run_mutation(
+        &config.tc,
+        &[
+            "filter", "del", "dev", interface, "parent", "ffff:", "pref",
+            "49152", // DOWNLOAD_FILTER_PREF
+        ],
+    );
+    let redirect_step = CleanupStep {
+        title: "Redirect Filter".to_string(),
+        state,
+        detail: if state == CleanupStepState::Removed {
+            format!("removed NetCenter redirect filter on {interface}")
+        } else if state == CleanupStepState::AlreadyAbsent {
+            "NetCenter redirect filter already absent".to_string()
+        } else {
+            detail
+        },
+    };
+
+    // ifb root qdisc
+    let (state, detail) = run_mutation(
+        &config.tc,
+        &["qdisc", "del", "dev", "ifb-netcenter", "root"],
+    );
+    let ifb_root_qdisc_step = CleanupStep {
+        title: "IFB Root Qdisc".to_string(),
+        state,
+        detail: if state == CleanupStepState::Removed {
+            "removed ifb-netcenter root qdisc".to_string()
+        } else if state == CleanupStepState::AlreadyAbsent {
+            "ifb-netcenter root qdisc already absent".to_string()
+        } else {
+            detail
+        },
+    };
+
+    // ifb link
+    let (state, detail) = run_mutation(&config.ip, &["link", "del", "ifb-netcenter"]);
+    let ifb_link_step = CleanupStep {
+        title: "IFB Link".to_string(),
+        state,
+        detail: if state == CleanupStepState::Removed {
+            "removed ifb-netcenter link".to_string()
+        } else if state == CleanupStepState::AlreadyAbsent {
+            "ifb-netcenter link already absent".to_string()
+        } else {
+            detail
+        },
+    };
+
+    // ingress qdisc
+    let ingress_step = match command_output(
+        &config.tc,
+        &["filter", "show", "dev", interface, "parent", "ffff:"],
+    ) {
+        Ok(output) if output.trim().is_empty() => {
+            let (state, detail) =
+                run_mutation(&config.tc, &["qdisc", "del", "dev", interface, "ingress"]);
+            CleanupStep {
+                title: "Ingress Qdisc".to_string(),
+                state,
+                detail: if state == CleanupStepState::Removed {
+                    format!("removed empty ingress qdisc on {interface}")
+                } else if state == CleanupStepState::AlreadyAbsent {
+                    "ingress qdisc already absent".to_string()
+                } else {
+                    detail
+                },
+            }
+        }
+        Ok(_) => CleanupStep {
+            title: "Ingress Qdisc".to_string(),
+            state: CleanupStepState::AlreadyAbsent,
+            detail: "other ingress filters present; leaving ingress qdisc in place".to_string(),
+        },
+        Err(error) => CleanupStep {
+            title: "Ingress Qdisc".to_string(),
+            state: CleanupStepState::Failed,
+            detail: error,
+        },
+    };
+
+    // BPF Cgroup Socket
+    let cgroup_root_str = config.cgroup_root.to_string_lossy();
+    let bpf_cgroup_socket_step = if config.preserve_bpf_runtime {
+        CleanupStep {
+            title: "BPF Cgroup Socket".to_string(),
+            state: CleanupStepState::AlreadyAbsent,
+            detail: "left eBPF socket program attached so paused limits can be resumed".to_string(),
+        }
+    } else {
+        match command_output(&config.bpftool, &["cgroup", "show", &cgroup_root_str]) {
+            Ok(output) => {
+                let program_ids = attached_program_ids(&output, "netcenter_mark_socket");
+                if program_ids.is_empty() {
+                    CleanupStep {
+                        title: "BPF Cgroup Socket".to_string(),
+                        state: CleanupStepState::AlreadyAbsent,
+                        detail: "eBPF socket program already detached from cgroup root".to_string(),
+                    }
+                } else {
+                    let mut applied_count = 0;
+                    let mut failed_step = None;
+                    for program_id in program_ids {
+                        let program_id_str = program_id.to_string();
+                        let args = [
+                            "cgroup",
+                            "detach",
+                            &cgroup_root_str,
+                            "cgroup_inet_sock_create",
+                            "id",
+                            &program_id_str,
+                        ];
+                        let (state, detail) = run_mutation(&config.bpftool, &args);
+                        if state == CleanupStepState::Removed {
+                            applied_count += 1;
+                        } else if state == CleanupStepState::Failed {
+                            failed_step = Some(detail);
+                            break;
+                        }
+                    }
+                    if let Some(detail) = failed_step {
+                        CleanupStep {
+                            title: "BPF Cgroup Socket".to_string(),
+                            state: CleanupStepState::Failed,
+                            detail,
+                        }
+                    } else if applied_count > 0 {
+                        CleanupStep {
+                            title: "BPF Cgroup Socket".to_string(),
+                            state: CleanupStepState::Removed,
+                            detail: "detached eBPF socket program from cgroup root".to_string(),
+                        }
+                    } else {
+                        CleanupStep {
+                            title: "BPF Cgroup Socket".to_string(),
+                            state: CleanupStepState::AlreadyAbsent,
+                            detail: "eBPF socket program already detached from cgroup root"
+                                .to_string(),
+                        }
+                    }
+                }
+            }
+            Err(error) => CleanupStep {
+                title: "BPF Cgroup Socket".to_string(),
+                state: CleanupStepState::Failed,
+                detail: error,
+            },
+        }
+    };
+
+    // BPF TCX Hook
+    let bpf_tcx_hook_step = if config.preserve_bpf_runtime {
+        CleanupStep {
+            title: "BPF TCX Hook".to_string(),
+            state: CleanupStepState::AlreadyAbsent,
+            detail: "left eBPF runtime attachments unchanged so paused limits can be resumed"
+                .to_string(),
+        }
+    } else {
+        match command_output(&config.bpftool, &["net", "show", "dev", interface]) {
+            Ok(output) => {
+                let attached = bpf_attachment_present(&output, "netcenter_ingress_mark");
+                if !attached {
+                    CleanupStep {
+                        title: "BPF TCX Hook".to_string(),
+                        state: CleanupStepState::AlreadyAbsent,
+                        detail: format!(
+                            "legacy eBPF TCX ingress hook already detached from {interface}"
+                        ),
+                    }
+                } else {
+                    let (state, detail) = run_mutation(
+                        &config.bpftool,
+                        &["net", "detach", "tcx_ingress", "dev", interface],
+                    );
+                    CleanupStep {
+                        title: "BPF TCX Hook".to_string(),
+                        state,
+                        detail: if state == CleanupStepState::Removed {
+                            format!("detached legacy eBPF TCX ingress hook from {interface}")
+                        } else if state == CleanupStepState::AlreadyAbsent {
+                            format!(
+                                "legacy eBPF TCX ingress hook already detached from {interface}"
+                            )
+                        } else {
+                            detail
+                        },
+                    }
+                }
+            }
+            Err(error) => CleanupStep {
+                title: "BPF TCX Hook".to_string(),
+                state: CleanupStepState::Failed,
+                detail: error,
+            },
+        }
+    };
+
+    // BPF Pin Directory
+    let bpf_pin_dir_step = if config.preserve_bpf_runtime {
+        CleanupStep {
+            title: "BPF Pin Directory".to_string(),
+            state: CleanupStepState::AlreadyAbsent,
+            detail: "left BPF pins in place so paused limits can be resumed".to_string(),
+        }
+    } else if !config.pin_dir.exists() {
+        CleanupStep {
+            title: "BPF Pin Directory".to_string(),
+            state: CleanupStepState::AlreadyAbsent,
+            detail: "BPF pin directory already absent".to_string(),
+        }
+    } else {
+        match std::fs::remove_dir_all(&config.pin_dir) {
+            Ok(_) => CleanupStep {
+                title: "BPF Pin Directory".to_string(),
+                state: CleanupStepState::Removed,
+                detail: "removed BPF pin directory".to_string(),
+            },
+            Err(error) => {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    CleanupStep {
+                        title: "BPF Pin Directory".to_string(),
+                        state: CleanupStepState::AlreadyAbsent,
+                        detail: "BPF pin directory already absent".to_string(),
+                    }
+                } else if error.kind() == std::io::ErrorKind::PermissionDenied {
+                    CleanupStep {
+                        title: "BPF Pin Directory".to_string(),
+                        state: CleanupStepState::Warning,
+                        detail: format!(
+                            "failed to remove BPF pin directory {}: permission denied; run with sudo",
+                            config.pin_dir.display()
+                        ),
+                    }
+                } else {
+                    CleanupStep {
+                        title: "BPF Pin Directory".to_string(),
+                        state: CleanupStepState::Failed,
+                        detail: format!(
+                            "failed to remove BPF pin directory {}: {error}",
+                            config.pin_dir.display()
+                        ),
+                    }
+                }
+            }
+        }
+    };
+
+    let steps = vec![
+        redirect_step,
+        ifb_root_qdisc_step,
+        ifb_link_step,
+        ingress_step,
+        bpf_cgroup_socket_step,
+        bpf_tcx_hook_step,
+        bpf_pin_dir_step,
+    ];
+    let success = steps
+        .iter()
+        .all(|s| !matches!(s.state, CleanupStepState::Failed));
+    CleanupReport { steps, success }
+}
+
+fn command_output(command: &str, args: &[&str]) -> Result<String, String> {
+    match Command::new(command).args(args).output() {
+        Ok(output) if output.status.success() => {
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        }
+        Ok(output) => Err(String::from_utf8_lossy(&output.stderr).into_owned()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn run_mutation(command: &str, args: &[&str]) -> (CleanupStepState, String) {
+    match Command::new(command).args(args).output() {
+        Ok(output) if output.status.success() => (CleanupStepState::Removed, "removed".to_string()),
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
+            if is_absent_error(&stderr) {
+                (
+                    CleanupStepState::AlreadyAbsent,
+                    "already absent".to_string(),
+                )
+            } else if stderr.contains("permission denied")
+                || stderr.contains("operation not permitted")
+            {
+                (
+                    CleanupStepState::Warning,
+                    format!(
+                        "{command} {}: permission denied; run with sudo",
+                        args.join(" ")
+                    ),
+                )
+            } else {
+                (
+                    CleanupStepState::Failed,
+                    format!(
+                        "{command} {}: {}",
+                        args.join(" "),
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    ),
+                )
+            }
+        }
+        Err(error) => (
+            CleanupStepState::Failed,
+            format!("failed to run {command}: {error}"),
+        ),
+    }
+}
+
+fn is_absent_error(stderr: &str) -> bool {
+    stderr.contains("cannot find")
+        || stderr.contains("no such")
+        || stderr.contains("does not exist")
+        || stderr.contains("doesn't exist")
+        || stderr.contains("doesn't exists")
+        || stderr.contains("not found")
+        || stderr.contains("invalid handle")
+}
+
+fn bpf_attachment_present(output: &str, program_name: &str) -> bool {
+    output.lines().any(|line| line.contains(program_name))
+}
+
+fn attached_program_ids(output: &str, program_name: &str) -> Vec<u32> {
+    output
+        .lines()
+        .filter(|line| line.contains(program_name))
+        .filter_map(|line| line.split_whitespace().next())
+        .filter_map(|token| token.parse::<u32>().ok())
+        .collect()
 }

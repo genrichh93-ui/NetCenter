@@ -51,7 +51,7 @@ pub struct BpfCgroupMarkSyncReport {
 pub struct BpfBackend {
     bpftool_binary: String,
     object_path: PathBuf,
-    pin_dir: PathBuf,
+    pub(crate) pin_dir: PathBuf,
     cgroup_root: PathBuf,
 }
 

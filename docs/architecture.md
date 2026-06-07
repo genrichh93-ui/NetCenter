@@ -77,6 +77,12 @@ has been removed. Installed services load the object from
 `/usr/lib/netcenter/netcenter_mark.bpf.o`; development runs override this with
 `NETCENTER_BPF_OBJECT=target/bpf/netcenter_mark.bpf.o`.
 
+The persisted backend selection can be changed in the UI. Applying a pending
+selection requires an explicit, polkit-authorized `Restart and Apply` action.
+The daemon acknowledges the request before asking systemd to restart
+`netcenterd.service`; persisted rules are restored by the new daemon process.
+Administrative environment overrides disable this UI action.
+
 The eBPF action handles Ethernet interfaces and raw layer-3 tunnel interfaces.
 The implemented lookup paths cover IPv4 and IPv6 TCP and UDP. IPv6 packets
 whose transport protocol is hidden behind extension headers are not parsed by

@@ -23,10 +23,13 @@ trait NetCenterManager {
     fn get_download_backend_status(&self) -> zbus::Result<String>;
     fn get_download_backend_mode(&self) -> zbus::Result<String>;
     fn set_download_backend_mode(&self, mode: &str) -> zbus::Result<()>;
+    fn restart_and_apply_download_backend(&self) -> zbus::Result<()>;
     fn set_rule(&self, rule_json: &str) -> zbus::Result<bool>;
     fn remove_rule(&self, rule_id: &str) -> zbus::Result<bool>;
     fn get_enforcement_paused(&self) -> zbus::Result<bool>;
     fn set_enforcement_paused(&self, paused: bool) -> zbus::Result<()>;
+    fn run_diagnostics(&self) -> zbus::Result<String>;
+    fn cleanup_net_center_state(&self) -> zbus::Result<String>;
 }
 
 pub(crate) struct ServiceSnapshot {
@@ -46,6 +49,9 @@ pub(crate) enum UiMessage {
     Mutation(Result<String, String>),
     ExitPauseFinished(Result<(), String>),
     BackendModeSaved(Result<(), String>),
+    BackendRestartRequested(Result<(), String>),
+    DiagnosticsResult(Result<String, String>),
+    CleanupResult(Result<String, String>),
 }
 
 pub(crate) fn request_snapshot(sender: mpsc::Sender<UiMessage>) {
@@ -107,10 +113,18 @@ fn run_async(
     sender: mpsc::Sender<UiMessage>,
     operation: impl FnOnce(&tokio::runtime::Runtime) -> UiMessage + Send + 'static,
 ) {
+    run_async_with_fallback(sender, UiMessage::Mutation, operation);
+}
+
+fn run_async_with_fallback(
+    sender: mpsc::Sender<UiMessage>,
+    fallback: impl FnOnce(Result<String, String>) -> UiMessage + Send + 'static,
+    operation: impl FnOnce(&tokio::runtime::Runtime) -> UiMessage + Send + 'static,
+) {
     std::thread::spawn(move || {
         let message = match tokio::runtime::Runtime::new() {
             Ok(runtime) => operation(&runtime),
-            Err(error) => UiMessage::Mutation(Err(error.to_string())),
+            Err(error) => fallback(Err(error.to_string())),
         };
         let _ = sender.send(message);
     });
@@ -389,6 +403,23 @@ async fn set_backend_mode(mode: String) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+pub(crate) fn restart_and_apply_download_backend(sender: mpsc::Sender<UiMessage>) {
+    run_async(sender, |runtime| {
+        UiMessage::BackendRestartRequested(runtime.block_on(restart_backend()))
+    });
+}
+
+async fn restart_backend() -> Result<(), String> {
+    let proxy = manager_proxy().await?;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        proxy.restart_and_apply_download_backend(),
+    )
+    .await
+    .map_err(|_| "Timed out while requesting the netcenterd restart.".to_string())?
+    .map_err(|error| error.to_string())
+}
+
 pub(crate) fn pause_enforcement_for_exit(sender: mpsc::Sender<UiMessage>) {
     run_async(sender, |runtime| {
         let result = runtime.block_on(async {
@@ -398,6 +429,27 @@ pub(crate) fn pause_enforcement_for_exit(sender: mpsc::Sender<UiMessage>) {
                 .map(|_| ())
         });
         UiMessage::ExitPauseFinished(result)
+    });
+}
+
+pub(crate) fn run_diagnostics(sender: mpsc::Sender<UiMessage>) {
+    run_async_with_fallback(sender, UiMessage::DiagnosticsResult, |runtime| {
+        UiMessage::DiagnosticsResult(runtime.block_on(async {
+            let proxy = manager_proxy().await?;
+            proxy.run_diagnostics().await.map_err(|e| e.to_string())
+        }))
+    });
+}
+
+pub(crate) fn cleanup_net_center_state(sender: mpsc::Sender<UiMessage>) {
+    run_async_with_fallback(sender, UiMessage::CleanupResult, |runtime| {
+        UiMessage::CleanupResult(runtime.block_on(async {
+            let proxy = manager_proxy().await?;
+            proxy
+                .cleanup_net_center_state()
+                .await
+                .map_err(|e| e.to_string())
+        }))
     });
 }
 

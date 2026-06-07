@@ -910,20 +910,9 @@ fn bpf_cgroup_root_from_environment() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(BPF_DEFAULT_CGROUP_ROOT))
 }
-
 fn bpf_attachment_present(output: &str, program_name: &str) -> bool {
     output.lines().any(|line| line.contains(program_name))
 }
-
-fn attached_program_ids(output: &str, program_name: &str) -> Vec<u32> {
-    output
-        .lines()
-        .filter(|line| line.contains(program_name))
-        .filter_map(|line| line.split_whitespace().next())
-        .filter_map(|token| token.parse::<u32>().ok())
-        .collect()
-}
-
 fn bpf_pin_status(pin_dir: &Path) -> BpfPinStatus {
     let expected = [
         bpf_socket_program_pin(pin_dir),
@@ -1180,37 +1169,6 @@ impl CleanupCommands {
             cgroup_root: bpf_cgroup_root_from_environment(),
         }
     }
-
-    fn tc_output(&self, args: &[&str]) -> Result<String, String> {
-        command_output(&self.tc, args)
-    }
-
-    fn tc_mutation(&self, args: &[&str]) -> Mutation {
-        mutation_result(&self.tc, args)
-    }
-
-    fn ip_mutation(&self, args: &[&str]) -> Mutation {
-        mutation_result(&self.ip, args)
-    }
-
-    fn bpftool_output(&self, args: &[&str]) -> Result<String, String> {
-        command_output(&self.bpftool, args)
-    }
-
-    fn bpftool_mutation(&self, args: &[&str]) -> Mutation {
-        mutation_result(&self.bpftool, args)
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum CleanupStep {
-    RedirectFilter(Mutation),
-    IfbRootQdisc(Mutation),
-    IfbLink(Mutation),
-    IngressQdisc(Mutation),
-    BpfCgroupSocket(Mutation),
-    BpfTcxHook(Mutation),
-    BpfPinDir(Mutation),
 }
 
 fn run_capabilities() {
@@ -1494,219 +1452,40 @@ async fn online_daemon_version() -> Option<String> {
     proxy.get_version().await.ok()
 }
 
-fn cleanup_netcenter(interface: &str, cmds: &CleanupCommands) -> Vec<CleanupStep> {
-    vec![
-        CleanupStep::RedirectFilter(cleanup_redirect_filter(interface, cmds)),
-        CleanupStep::IfbRootQdisc(cleanup_ifb_root_qdisc(cmds)),
-        CleanupStep::IfbLink(cleanup_ifb_link(cmds)),
-        CleanupStep::IngressQdisc(cleanup_ingress_qdisc(interface, cmds)),
-        CleanupStep::BpfCgroupSocket(cleanup_bpf_cgroup_socket(cmds)),
-        CleanupStep::BpfTcxHook(cleanup_bpf_tcx_hook(interface, cmds)),
-        CleanupStep::BpfPinDir(cleanup_bpf_pin_dir(cmds)),
-    ]
+fn cleanup_netcenter(interface: &str, cmds: &CleanupCommands) -> netcenter_core::CleanupReport {
+    netcenter_core::run_cleanup_netcenter_logic(interface, &cmds.into())
 }
 
-fn print_cleanup_report(interface: &str, report: &[CleanupStep]) {
-    for step in report {
-        match step {
-            CleanupStep::RedirectFilter(mutation) => print_mutation(
-                mutation,
-                &format!("removed NetCenter redirect filter on {interface}"),
-                "NetCenter redirect filter already absent",
-            ),
-            CleanupStep::IfbRootQdisc(mutation) => print_mutation(
-                mutation,
-                &format!("removed {DOWNLOAD_IFB} root qdisc"),
-                &format!("{DOWNLOAD_IFB} root qdisc already absent"),
-            ),
-            CleanupStep::IfbLink(mutation) => print_mutation(
-                mutation,
-                &format!("removed {DOWNLOAD_IFB} link"),
-                &format!("{DOWNLOAD_IFB} link already absent"),
-            ),
-            CleanupStep::IngressQdisc(mutation) => print_mutation(
-                mutation,
-                &format!("removed empty ingress qdisc on {interface}"),
-                "ingress qdisc already absent",
-            ),
-            CleanupStep::BpfCgroupSocket(mutation) => print_mutation(
-                mutation,
-                "detached eBPF socket program from cgroup root",
-                "eBPF socket program already detached from cgroup root",
-            ),
-            CleanupStep::BpfTcxHook(mutation) => print_mutation(
-                mutation,
-                &format!("detached legacy eBPF TCX ingress hook from {interface}"),
-                &format!("legacy eBPF TCX ingress hook already detached from {interface}"),
-            ),
-            CleanupStep::BpfPinDir(mutation) => print_mutation(
-                mutation,
-                "removed BPF pin directory",
-                "BPF pin directory already absent",
-            ),
-        }
-    }
-}
-
-fn print_mutation(mutation: &Mutation, ok_label: &str, absent_label: &str) {
-    match mutation {
-        Mutation::Applied => println!("OK   {ok_label}"),
-        Mutation::Absent => println!("INFO {absent_label}"),
-        Mutation::Info(message) => println!("INFO {message}"),
-        Mutation::Warning(message) => println!("WARN {message}"),
-        Mutation::Error(message) => println!("WARN {message}"),
-    }
-}
-
-fn cleanup_redirect_filter(interface: &str, cmds: &CleanupCommands) -> Mutation {
-    cmds.tc_mutation(&[
-        "filter",
-        "del",
-        "dev",
-        interface,
-        "parent",
-        "ffff:",
-        "pref",
-        DOWNLOAD_FILTER_PREF,
-    ])
-}
-
-fn cleanup_ifb_root_qdisc(cmds: &CleanupCommands) -> Mutation {
-    cmds.tc_mutation(&["qdisc", "del", "dev", DOWNLOAD_IFB, "root"])
-}
-
-fn cleanup_ifb_link(cmds: &CleanupCommands) -> Mutation {
-    cmds.ip_mutation(&["link", "del", DOWNLOAD_IFB])
-}
-
-fn cleanup_ingress_qdisc(interface: &str, cmds: &CleanupCommands) -> Mutation {
-    match cmds.tc_output(&["filter", "show", "dev", interface, "parent", "ffff:"]) {
-        Ok(output) if output.trim().is_empty() => {
-            cmds.tc_mutation(&["qdisc", "del", "dev", interface, "ingress"])
-        }
-        Ok(_) => Mutation::Info(
-            "other ingress filters present; leaving ingress qdisc in place".to_string(),
-        ),
-        Err(error) => Mutation::Error(error),
-    }
-}
-
-fn cleanup_bpf_cgroup_socket(cmds: &CleanupCommands) -> Mutation {
-    let cgroup_root_str = cmds.cgroup_root.to_string_lossy();
-    let program_ids = match cmds.bpftool_output(&["cgroup", "show", &cgroup_root_str]) {
-        Ok(output) => attached_program_ids(&output, BPF_SOCKET_PROGRAM_NAME),
-        Err(error) => return Mutation::Error(error),
-    };
-
-    if program_ids.is_empty() {
-        return Mutation::Absent;
-    }
-
-    let mut applied_count = 0;
-    for program_id in program_ids {
-        let program_id_str = program_id.to_string();
-        let args = [
-            "cgroup",
-            "detach",
-            &cgroup_root_str,
-            "cgroup_inet_sock_create",
-            "id",
-            &program_id_str,
-        ];
-        match cmds.bpftool_mutation(&args) {
-            Mutation::Applied => applied_count += 1,
-            Mutation::Absent => {}
-            mutation => return mutation,
-        }
-    }
-
-    if applied_count > 0 {
-        Mutation::Applied
-    } else {
-        Mutation::Absent
-    }
-}
-
-fn cleanup_bpf_tcx_hook(interface: &str, cmds: &CleanupCommands) -> Mutation {
-    let attached = match cmds.bpftool_output(&["net", "show", "dev", interface]) {
-        Ok(output) => bpf_attachment_present(&output, BPF_LEGACY_TCX_PROGRAM_NAME),
-        Err(error) => return Mutation::Error(error),
-    };
-
-    if !attached {
-        return Mutation::Absent;
-    }
-
-    cmds.bpftool_mutation(&["net", "detach", "tcx_ingress", "dev", interface])
-}
-
-fn cleanup_bpf_pin_dir(cmds: &CleanupCommands) -> Mutation {
-    if !cmds.pin_dir.exists() {
-        return Mutation::Absent;
-    }
-    match fs::remove_dir_all(&cmds.pin_dir) {
-        Ok(_) => Mutation::Applied,
-        Err(error) => {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                Mutation::Absent
-            } else if error.kind() == std::io::ErrorKind::PermissionDenied {
-                Mutation::Warning(format!(
-                    "failed to remove BPF pin directory {}: permission denied; run with sudo",
-                    cmds.pin_dir.display()
-                ))
-            } else {
-                Mutation::Error(format!(
-                    "failed to remove BPF pin directory {}: {error}",
-                    cmds.pin_dir.display()
-                ))
+fn print_cleanup_report(_interface: &str, report: &netcenter_core::CleanupReport) {
+    for step in &report.steps {
+        match step.state {
+            netcenter_core::CleanupStepState::Removed => {
+                println!("OK   {}", step.detail);
+            }
+            netcenter_core::CleanupStepState::AlreadyAbsent => {
+                println!("INFO {}", step.detail);
+            }
+            netcenter_core::CleanupStepState::Warning => {
+                println!("WARN {}", step.detail);
+            }
+            netcenter_core::CleanupStepState::Failed => {
+                println!("WARN {}", step.detail);
             }
         }
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Mutation {
-    Applied,
-    Absent,
-    Info(String),
-    Warning(String),
-    Error(String),
-}
-
-fn mutation_result(command: &str, args: &[&str]) -> Mutation {
-    match Command::new(command).args(args).output() {
-        Ok(output) if output.status.success() => Mutation::Applied,
-        Ok(output) => {
-            let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
-            if is_absent_mutation_error(&stderr) {
-                Mutation::Absent
-            } else if stderr.contains("permission denied")
-                || stderr.contains("operation not permitted")
-            {
-                Mutation::Warning(format!(
-                    "{command} {}: permission denied; run with sudo",
-                    args.join(" ")
-                ))
-            } else {
-                Mutation::Error(format!(
-                    "{command} {}: {}",
-                    args.join(" "),
-                    String::from_utf8_lossy(&output.stderr).trim()
-                ))
-            }
+impl From<&CleanupCommands> for netcenter_core::CleanupConfig {
+    fn from(cmds: &CleanupCommands) -> Self {
+        Self {
+            tc: cmds.tc.clone(),
+            ip: cmds.ip.clone(),
+            bpftool: cmds.bpftool.clone(),
+            pin_dir: cmds.pin_dir.clone(),
+            cgroup_root: cmds.cgroup_root.clone(),
+            preserve_bpf_runtime: false,
         }
-        Err(error) => Mutation::Error(format!("failed to run {command}: {error}")),
     }
-}
-
-fn is_absent_mutation_error(stderr: &str) -> bool {
-    stderr.contains("cannot find")
-        || stderr.contains("no such")
-        || stderr.contains("does not exist")
-        || stderr.contains("doesn't exist")
-        || stderr.contains("doesn't exists")
-        || stderr.contains("not found")
-        || stderr.contains("invalid handle")
 }
 
 #[tokio::main]
@@ -1995,41 +1774,48 @@ mod tests {
         let tc_log = fs::read_to_string(&tc_args).unwrap();
         let bpftool_log = fs::read_to_string(&bpftool_args).unwrap();
 
-        // All steps should be Applied
-        assert!(
-            matches!(report[0], CleanupStep::RedirectFilter(Mutation::Applied)),
+        // All steps should be Removed
+        assert_eq!(
+            report.steps[0].state,
+            netcenter_core::CleanupStepState::Removed,
             "redirect filter: {:?}",
-            report[0]
+            report.steps[0]
         );
-        assert!(
-            matches!(report[1], CleanupStep::IfbRootQdisc(Mutation::Applied)),
+        assert_eq!(
+            report.steps[1].state,
+            netcenter_core::CleanupStepState::Removed,
             "ifb root qdisc: {:?}",
-            report[1]
+            report.steps[1]
         );
-        assert!(
-            matches!(report[2], CleanupStep::IfbLink(Mutation::Applied)),
+        assert_eq!(
+            report.steps[2].state,
+            netcenter_core::CleanupStepState::Removed,
             "ifb link: {:?}",
-            report[2]
+            report.steps[2]
         );
-        assert!(
-            matches!(&report[3], CleanupStep::IngressQdisc(Mutation::Applied)),
+        assert_eq!(
+            report.steps[3].state,
+            netcenter_core::CleanupStepState::Removed,
             "ingress qdisc: {:?}",
-            report[3]
+            report.steps[3]
         );
-        assert!(
-            matches!(&report[4], CleanupStep::BpfCgroupSocket(Mutation::Applied)),
+        assert_eq!(
+            report.steps[4].state,
+            netcenter_core::CleanupStepState::Removed,
             "bpf cgroup socket: {:?}",
-            report[4]
+            report.steps[4]
         );
-        assert!(
-            matches!(&report[5], CleanupStep::BpfTcxHook(Mutation::Applied)),
+        assert_eq!(
+            report.steps[5].state,
+            netcenter_core::CleanupStepState::Removed,
             "bpf tcx hook: {:?}",
-            report[5]
+            report.steps[5]
         );
-        assert!(
-            matches!(&report[6], CleanupStep::BpfPinDir(Mutation::Applied)),
+        assert_eq!(
+            report.steps[6].state,
+            netcenter_core::CleanupStepState::Removed,
             "bpf pin dir: {:?}",
-            report[6]
+            report.steps[6]
         );
 
         // Verify command order in tc log
@@ -2099,16 +1885,13 @@ mod tests {
         let tc_log = fs::read_to_string(&tc_args).unwrap();
 
         // Ingress step should warn about other filters
-        match &report[3] {
-            CleanupStep::IngressQdisc(mutation) => {
-                assert!(
-                    matches!(mutation, Mutation::Info(msg) if msg.contains("other ingress filters")),
-                    "should report other filters as informational: {:?}",
-                    mutation
-                );
-            }
-            _ => panic!("expected IngressQdisc step"),
-        }
+        let step = &report.steps[3];
+        assert_eq!(step.state, netcenter_core::CleanupStepState::AlreadyAbsent);
+        assert!(
+            step.detail.contains("other ingress filters"),
+            "should report other filters as informational: {:?}",
+            step
+        );
 
         // qdisc del ingress must NOT be called
         assert!(
@@ -2176,40 +1959,47 @@ mod tests {
 
         let report = cleanup_netcenter("wlan0", &cmds);
 
-        assert!(
-            matches!(report[0], CleanupStep::RedirectFilter(Mutation::Absent)),
+        assert_eq!(
+            report.steps[0].state,
+            netcenter_core::CleanupStepState::AlreadyAbsent,
             "redirect filter: {:?}",
-            report[0]
+            report.steps[0]
         );
-        assert!(
-            matches!(report[1], CleanupStep::IfbRootQdisc(Mutation::Absent)),
+        assert_eq!(
+            report.steps[1].state,
+            netcenter_core::CleanupStepState::AlreadyAbsent,
             "ifb root qdisc: {:?}",
-            report[1]
+            report.steps[1]
         );
-        assert!(
-            matches!(report[2], CleanupStep::IfbLink(Mutation::Absent)),
+        assert_eq!(
+            report.steps[2].state,
+            netcenter_core::CleanupStepState::AlreadyAbsent,
             "ifb link: {:?}",
-            report[2]
+            report.steps[2]
         );
-        assert!(
-            matches!(&report[3], CleanupStep::IngressQdisc(Mutation::Absent)),
+        assert_eq!(
+            report.steps[3].state,
+            netcenter_core::CleanupStepState::AlreadyAbsent,
             "ingress qdisc: {:?}",
-            report[3]
+            report.steps[3]
         );
-        assert!(
-            matches!(&report[4], CleanupStep::BpfCgroupSocket(Mutation::Absent)),
+        assert_eq!(
+            report.steps[4].state,
+            netcenter_core::CleanupStepState::AlreadyAbsent,
             "bpf cgroup socket: {:?}",
-            report[4]
+            report.steps[4]
         );
-        assert!(
-            matches!(&report[5], CleanupStep::BpfTcxHook(Mutation::Absent)),
+        assert_eq!(
+            report.steps[5].state,
+            netcenter_core::CleanupStepState::AlreadyAbsent,
             "bpf tcx hook: {:?}",
-            report[5]
+            report.steps[5]
         );
-        assert!(
-            matches!(&report[6], CleanupStep::BpfPinDir(Mutation::Absent)),
+        assert_eq!(
+            report.steps[6].state,
+            netcenter_core::CleanupStepState::AlreadyAbsent,
             "bpf pin dir: {:?}",
-            report[6]
+            report.steps[6]
         );
 
         fs::remove_dir_all(temp_dir).unwrap();
@@ -2373,5 +2163,15 @@ eBPF map_type hash is available\n";
             get_backend_status(true, true),
             "OK   Backend: eBPF action + fw filters"
         );
+    }
+
+    fn is_absent_mutation_error(stderr: &str) -> bool {
+        stderr.contains("cannot find")
+            || stderr.contains("no such")
+            || stderr.contains("does not exist")
+            || stderr.contains("doesn't exist")
+            || stderr.contains("doesn't exists")
+            || stderr.contains("not found")
+            || stderr.contains("invalid handle")
     }
 }

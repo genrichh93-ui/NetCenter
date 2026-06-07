@@ -26,7 +26,10 @@ use zbus::message::Header;
 
 const MODIFY_RULES_ACTION_ID: &str = "io.github.netcenter.modify-rules";
 const MODIFY_DOWNLOAD_BACKEND_ACTION_ID: &str = "io.github.netcenter.modify-download-backend";
+const CLEANUP_STATE_ACTION_ID: &str = "io.github.netcenter.cleanup-state";
+const NETCENTERD_SERVICE: &str = "netcenterd.service";
 const APPLICATION_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(1);
+const BACKEND_RESTART_DELAY: Duration = Duration::from_millis(300);
 
 type ApplicationUploadSignatureCache =
     Arc<std::sync::Mutex<Option<Vec<ApplicationUploadPlanEntry>>>>;
@@ -47,6 +50,10 @@ fn authorize_rule_change(header: &Header<'_>) -> Result<(), zbus::fdo::Error> {
 
 fn authorize_download_backend_change(header: &Header<'_>) -> Result<(), zbus::fdo::Error> {
     authorize_action(header, MODIFY_DOWNLOAD_BACKEND_ACTION_ID)
+}
+
+fn authorize_cleanup_state(header: &Header<'_>) -> Result<(), zbus::fdo::Error> {
+    authorize_action(header, CLEANUP_STATE_ACTION_ID)
 }
 
 fn authorize_action(header: &Header<'_>, action_id: &str) -> Result<(), zbus::fdo::Error> {
@@ -73,6 +80,19 @@ fn authorize_action(header: &Header<'_>, action_id: &str) -> Result<(), zbus::fd
             stderr.trim()
         )))
     }
+}
+
+fn validate_backend_restart(status: &DownloadBackendStatus) -> Result<(), String> {
+    if status.environment_override_active {
+        return Err(
+            "download backend is controlled by an environment override; restart it through the system administrator configuration"
+                .to_string(),
+        );
+    }
+    if !status.restart_required {
+        return Err("download backend restart is not required".to_string());
+    }
+    Ok(())
 }
 
 pub struct NetCenterManager {
@@ -644,6 +664,476 @@ impl NetCenterManager {
             .map_err(|e| zbus::fdo::Error::Failed(format!("failed to serialize diagnostics: {e}")))
     }
 
+    #[allow(clippy::collapsible_if)]
+    async fn run_diagnostics(&self) -> Result<String, zbus::fdo::Error> {
+        let state = self.state.lock().await;
+        let enforcement_paused = state.enforcement_paused;
+        let rules = state.rules.clone();
+        drop(state); // Drop early to avoid holding lock during commands
+
+        let generated_at_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+
+        let tc_diag = self.traffic_control.diagnostics();
+        let backend_status = self.build_download_backend_status().await;
+        let interface = tc_diag.default_interface.clone().unwrap_or_default();
+
+        let enforcement_expected = !enforcement_paused;
+        let has_download_rules = enforcement_expected
+            && rules
+                .iter()
+                .any(|r| r.enabled && r.direction == netcenter_core::Direction::Download);
+        let has_upload_rules = enforcement_expected
+            && rules
+                .iter()
+                .any(|r| r.enabled && r.direction == netcenter_core::Direction::Upload);
+        let has_global_upload_rule =
+            enforcement_expected && rules.iter().any(|r| r.enabled && r.id == "global-upload");
+        let has_app_upload_rules = enforcement_expected
+            && rules.iter().any(|r| {
+                r.enabled
+                    && r.direction == netcenter_core::Direction::Upload
+                    && r.id != "global-upload"
+            });
+
+        let mut findings = Vec::new();
+
+        // 1. Enforcement Paused
+        if enforcement_paused {
+            findings.push(netcenter_core::DiagnosticFinding {
+                id: "enforcement.paused".to_string(),
+                severity: netcenter_core::DiagnosticSeverity::Info,
+                title: "Traffic shaping enforcement paused".to_string(),
+                detail: "All active limits are temporarily disabled because enforcement is paused."
+                    .to_string(),
+                remediation: Some(
+                    "Resume limits from the main dashboard or settings to re-enable them."
+                        .to_string(),
+                ),
+            });
+        }
+
+        // 2. Backend Environment Override
+        if backend_status.environment_override_active {
+            findings.push(netcenter_core::DiagnosticFinding {
+                id: "daemon.backend.override".to_string(),
+                severity: netcenter_core::DiagnosticSeverity::Info,
+                title: "Backend overridden by environment".to_string(),
+                detail: "The download backend is controlled by environment variables (NETCENTER_DOWNLOAD_BACKEND or NETCENTER_EXPERIMENTAL_BPF_DOWNLOAD).".to_string(),
+                remediation: None,
+            });
+        }
+
+        // 3. Backend Restart Pending
+        if backend_status.restart_required {
+            findings.push(netcenter_core::DiagnosticFinding {
+                id: "daemon.backend.restart_pending".to_string(),
+                severity: netcenter_core::DiagnosticSeverity::Info,
+                title: "Restart required to apply backend change".to_string(),
+                detail: "A different download backend has been configured, but netcenterd must be restarted to apply it.".to_string(),
+                remediation: Some("Restart the NetCenter service to apply the new backend.".to_string()),
+            });
+        }
+
+        // 4. eBPF Object Missing in forced eBPF Mode
+        if backend_status.configured_mode == netcenter_core::DownloadBackendMode::Ebpf {
+            if !backend_status.bpf_object_exists || !backend_status.bpf_object_loaded {
+                findings.push(netcenter_core::DiagnosticFinding {
+                    id: "daemon.backend.bpf_object_missing".to_string(),
+                    severity: netcenter_core::DiagnosticSeverity::Error,
+                    title: "eBPF object missing or failed to load".to_string(),
+                    detail: "The daemon is configured to use eBPF for downloads, but the required eBPF object file is missing or was not loaded.".to_string(),
+                    remediation: Some("Reinstall NetCenter or verify the package installation files.".to_string()),
+                });
+            }
+        }
+
+        // 5. Backend Fallback
+        if backend_status.configured_mode == netcenter_core::DownloadBackendMode::Auto
+            && backend_status.resolved_backend == netcenter_core::ResolvedBackend::Legacy
+            && backend_status.fallback_reason.is_some()
+        {
+            let reason = backend_status
+                .fallback_reason
+                .as_deref()
+                .unwrap_or("unknown reason");
+            findings.push(netcenter_core::DiagnosticFinding {
+                id: "daemon.backend.fallback".to_string(),
+                severity: netcenter_core::DiagnosticSeverity::Warning,
+                title: "Fallback to legacy download backend".to_string(),
+                detail: format!(
+                    "The download backend fell back to legacy flower filters: {reason}"
+                ),
+                remediation: Some(
+                    "Ensure kernel BPF features and BTF are available, and bpftool is installed."
+                        .to_string(),
+                ),
+            });
+        }
+
+        // 6. Download Shaping: IFB Missing
+        if has_download_rules
+            && matches!(tc_diag.ifb_device, netcenter_core::DiagnosticState::Missing)
+        {
+            findings.push(netcenter_core::DiagnosticFinding {
+                id: "download.ifb.missing".to_string(),
+                severity: netcenter_core::DiagnosticSeverity::Error,
+                title: "IFB network interface is missing".to_string(),
+                detail: "The intermediate functional block (IFB) device required for download shaping is not present.".to_string(),
+                remediation: Some("Verify ifb module is loaded and netcenterd has permissions to create links.".to_string()),
+            });
+        }
+
+        // 7. Download Shaping: Redirect Missing
+        if has_download_rules
+            && matches!(
+                tc_diag.netcenter_redirect_filter,
+                netcenter_core::DiagnosticState::Missing
+            )
+        {
+            findings.push(netcenter_core::DiagnosticFinding {
+                id: "download.redirect.missing".to_string(),
+                severity: netcenter_core::DiagnosticSeverity::Error,
+                title: "Traffic redirection filter is missing".to_string(),
+                detail: "Traffic redirection from the default interface to the IFB device is not active.".to_string(),
+                remediation: Some("Ensure netcenterd is running and default interface configuration is correct.".to_string()),
+            });
+        }
+
+        // 8. Download Shaping: Unmanaged Ingress Qdisc
+        if has_download_rules {
+            if let netcenter_core::DiagnosticState::Warning(ref msg) = tc_diag.ingress_qdisc {
+                if msg.contains("unmanaged") {
+                    findings.push(netcenter_core::DiagnosticFinding {
+                        id: "download.ingress.unmanaged".to_string(),
+                        severity: netcenter_core::DiagnosticSeverity::Warning,
+                        title: "Unmanaged ingress qdisc on default interface".to_string(),
+                        detail: format!("An existing ingress configuration on the interface prevents NetCenter from configuring download shaping: {msg}"),
+                        remediation: Some("Remove other software modifying the ingress qdisc or clean it up manually.".to_string()),
+                    });
+                }
+            }
+        }
+
+        // 9. Download Shaping: eBPF expected but not active
+        if has_download_rules
+            && backend_status.resolved_backend == netcenter_core::ResolvedBackend::Ebpf
+        {
+            let mut active = true;
+            if let netcenter_core::DiagnosticState::Ok = tc_diag.netcenter_redirect_filter {
+                if let Result::Ok(filter_out) = self
+                    .traffic_control
+                    .tc_output(&["filter", "show", "dev", &interface, "parent", "ffff:"])
+                {
+                    if !filter_out.contains("bpf")
+                        && !filter_out.contains("netcenter_ingress_action")
+                    {
+                        active = false;
+                    }
+                }
+            } else {
+                active = false;
+            }
+            if !active {
+                findings.push(netcenter_core::DiagnosticFinding {
+                    id: "download.bpf.not_active".to_string(),
+                    severity: netcenter_core::DiagnosticSeverity::Warning,
+                    title: "eBPF download backend not active".to_string(),
+                    detail: "The eBPF download backend was configured or expected, but it is not active in the kernel.".to_string(),
+                    remediation: Some("Check system logs or run doctor in verbose mode to see BPF attachment errors.".to_string()),
+                });
+            }
+        }
+
+        // 10. Download Shaping: High unclassified or App classes no traffic
+        if has_download_rules {
+            if let Result::Ok(stats_output) =
+                self.traffic_control
+                    .tc_output(&["-s", "class", "show", "dev", "ifb-netcenter"])
+            {
+                let stats = netcenter_core::app_upload_class_stats(&stats_output, "4e44");
+                let mut default_bytes = 0;
+                let mut shaped_bytes = 0;
+                let mut has_app_classes_no_traffic = false;
+                for class in &stats {
+                    if class.classid == "4e44:2" {
+                        default_bytes += class.bytes;
+                    } else if class.classid == "4e44:1" {
+                        // parent class, skip
+                    } else {
+                        shaped_bytes += class.bytes;
+                        if class.bytes == 0 {
+                            has_app_classes_no_traffic = true;
+                        }
+                    }
+                }
+                if default_bytes > 10_000_000 && default_bytes > 9 * shaped_bytes {
+                    findings.push(netcenter_core::DiagnosticFinding {
+                        id: "download.default_class.unclassified".to_string(),
+                        severity: netcenter_core::DiagnosticSeverity::Warning,
+                        title: "High amount of unclassified download traffic".to_string(),
+                        detail: format!("A high portion of download traffic is going to the default unclassified class ({default_bytes} B default vs {shaped_bytes} B shaped). Some apps might not be classified properly."),
+                        remediation: Some("Verify that app rules are active and matching correct processes/cgroups.".to_string()),
+                    });
+                }
+                if has_app_classes_no_traffic {
+                    findings.push(netcenter_core::DiagnosticFinding {
+                        id: "download.app_class.no_traffic".to_string(),
+                        severity: netcenter_core::DiagnosticSeverity::Info,
+                        title: "Application class has no traffic".to_string(),
+                        detail: "An application class is configured but has not processed any traffic yet.".to_string(),
+                        remediation: None,
+                    });
+                }
+            }
+        }
+
+        // 11. Upload Shaping: CAKE Missing
+        if has_global_upload_rule
+            && !matches!(tc_diag.root_cake_qdisc, netcenter_core::DiagnosticState::Ok)
+        {
+            findings.push(netcenter_core::DiagnosticFinding {
+                id: "upload.cake.missing".to_string(),
+                severity: netcenter_core::DiagnosticSeverity::Error,
+                title: "CAKE qdisc missing for global upload limit".to_string(),
+                detail: "Global upload limit is configured, but the CAKE queuing discipline is not active on the default interface.".to_string(),
+                remediation: Some("Restart netcenterd or manually check if the cake kernel module is loaded.".to_string()),
+            });
+        }
+
+        // 12. Upload Shaping: App-Upload missing nft/HTB/fw-filter
+        if has_app_upload_rules {
+            let mut nft_missing = false;
+            let mut htb_missing = false;
+            let mut fw_missing = false;
+
+            if let Result::Ok(output) = Command::new("nft")
+                .args(["-a", "list", "chain", "inet", "netcenter", "app_upload"])
+                .output()
+            {
+                if !output.status.success()
+                    || !String::from_utf8_lossy(&output.stdout).contains("meta mark set")
+                {
+                    nft_missing = true;
+                }
+            } else {
+                nft_missing = true;
+            }
+
+            if let Result::Ok(qdisc_out) = self
+                .traffic_control
+                .tc_output(&["qdisc", "show", "dev", &interface])
+            {
+                if !qdisc_out.contains("qdisc htb 4e43:") {
+                    htb_missing = true;
+                }
+            } else {
+                htb_missing = true;
+            }
+
+            if let Result::Ok(filter_out) = self
+                .traffic_control
+                .tc_output(&["filter", "show", "dev", &interface, "parent", "4e43:"])
+            {
+                if !filter_out.contains("fw") {
+                    fw_missing = true;
+                }
+            } else {
+                fw_missing = true;
+            }
+
+            if nft_missing || htb_missing || fw_missing {
+                let mut missing_parts = Vec::new();
+                if nft_missing {
+                    missing_parts.push("nftables mark rules");
+                }
+                if htb_missing {
+                    missing_parts.push("HTB root qdisc");
+                }
+                if fw_missing {
+                    missing_parts.push("fw filters");
+                }
+                findings.push(netcenter_core::DiagnosticFinding {
+                    id: "upload.artifacts.missing".to_string(),
+                    severity: netcenter_core::DiagnosticSeverity::Error,
+                    title: "App upload shaping artifacts missing".to_string(),
+                    detail: format!("App upload limits are active but required shaping artifacts are missing: {}.", missing_parts.join(", ")),
+                    remediation: Some("Restart netcenterd or re-apply limits to rebuild the upload shaping configuration.".to_string()),
+                });
+            }
+        }
+
+        // 13. Upload Shaping: Unmanaged Root-qdisc
+        if has_upload_rules {
+            if let Result::Ok(qdisc_out) = self
+                .traffic_control
+                .tc_output(&["qdisc", "show", "dev", &interface])
+            {
+                let has_cake = qdisc_out.contains("qdisc cake");
+                let has_htb = qdisc_out.contains("qdisc htb");
+                if !has_cake && !has_htb && !qdisc_out.trim().is_empty() {
+                    findings.push(netcenter_core::DiagnosticFinding {
+                        id: "upload.qdisc.unmanaged".to_string(),
+                        severity: netcenter_core::DiagnosticSeverity::Warning,
+                        title: "Unmanaged root qdisc prevents app upload shaping".to_string(),
+                        detail: "An unmanaged root queuing discipline on the default interface prevents NetCenter from configuring app upload limits.".to_string(),
+                        remediation: Some("Remove other traffic control software or clean up the root qdisc manually.".to_string()),
+                    });
+                }
+            }
+        }
+
+        let summary = findings
+            .iter()
+            .map(|f| f.severity)
+            .max()
+            .unwrap_or(netcenter_core::DiagnosticSeverity::Ok);
+
+        let mut detail_lines = Vec::new();
+        detail_lines.push("NetCenter diagnostics".to_string());
+        detail_lines.push(format!("Generated Unix ms: {generated_at_unix_ms}"));
+        detail_lines.push(format!("Version: {}", env!("CARGO_PKG_VERSION")));
+        detail_lines.push(format!(
+            "Enforcement: {}",
+            if enforcement_paused {
+                "paused"
+            } else {
+                "active"
+            }
+        ));
+        detail_lines.push(format!("Default interface: {}", interface));
+        detail_lines.push(format!(
+            "Configured backend: {}",
+            backend_status.configured_mode
+        ));
+        detail_lines.push(format!(
+            "Resolved backend: {}",
+            backend_status.resolved_backend
+        ));
+        detail_lines.push("".to_string());
+
+        detail_lines.push("Findings".to_string());
+        if findings.is_empty() {
+            detail_lines.push("All checks passed".to_string());
+        } else {
+            for finding in &findings {
+                let sev_str = match finding.severity {
+                    netcenter_core::DiagnosticSeverity::Ok => "OK",
+                    netcenter_core::DiagnosticSeverity::Info => "INFO",
+                    netcenter_core::DiagnosticSeverity::Warning => "WARN",
+                    netcenter_core::DiagnosticSeverity::Error => "ERR",
+                };
+                detail_lines.push(format!("{} {}: {}", sev_str, finding.id, finding.title));
+                detail_lines.push(format!("  Detail: {}", finding.detail));
+                if let Some(ref rem) = finding.remediation {
+                    detail_lines.push(format!("  Remediation: {}", rem));
+                }
+            }
+        }
+        detail_lines.push("".to_string());
+
+        detail_lines.push("Traffic control summary".to_string());
+        if let Result::Ok(qdisc_out) = self.traffic_control.tc_output(&["qdisc", "show"]) {
+            detail_lines.push("Qdiscs:".to_string());
+            detail_lines.push(qdisc_out);
+        }
+        if let Result::Ok(ifb_class_out) =
+            self.traffic_control
+                .tc_output(&["class", "show", "dev", "ifb-netcenter"])
+        {
+            detail_lines.push("IFB Classes:".to_string());
+            detail_lines.push(ifb_class_out);
+        }
+
+        let mut detailed_report = detail_lines.join("\n");
+        if detailed_report.len() > 64 * 1024 {
+            let truncate_at = detailed_report
+                .char_indices()
+                .map(|(index, _)| index)
+                .take_while(|index| *index <= 64 * 1024)
+                .last()
+                .unwrap_or(0);
+            detailed_report.truncate(truncate_at);
+            detailed_report.push_str("\n[Report truncated to 64 KiB]");
+        }
+
+        let report = netcenter_core::DiagnosticsReport {
+            generated_at_unix_ms,
+            summary,
+            findings,
+            detailed_report,
+        };
+
+        serde_json::to_string(&report).map_err(|e| {
+            zbus::fdo::Error::Failed(format!("failed to serialize diagnostics report: {e}"))
+        })
+    }
+
+    async fn cleanup_net_center_state(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<String, zbus::fdo::Error> {
+        authorize_cleanup_state(&header)?;
+
+        let mut state = self.state.lock().await;
+        state.enforcement_paused = true;
+        if let Err(error) = state.save() {
+            return Err(zbus::fdo::Error::Failed(format!(
+                "failed to pause enforcement: {error}"
+            )));
+        }
+        drop(state);
+
+        let enforcement_cleanup =
+            clear_enforcement(&self.traffic_control, self.bpf_download_backend.as_ref());
+        let signature_cleanup = self.reset_application_signatures();
+
+        let interface = default_interface().unwrap_or_default();
+        let pin_dir = if let Some(ref backend) = self.bpf_download_backend {
+            backend.pin_dir.clone()
+        } else {
+            std::env::var("NETCENTER_BPF_PIN_DIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|_| std::path::PathBuf::from("/sys/fs/bpf/netcenter"))
+        };
+        let cgroup_root = std::env::var("NETCENTER_BPF_CGROUP_ROOT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from("/sys/fs/cgroup"));
+
+        let config = netcenter_core::CleanupConfig {
+            tc: "tc".to_string(),
+            ip: "ip".to_string(),
+            bpftool: "bpftool".to_string(),
+            pin_dir,
+            cgroup_root,
+            preserve_bpf_runtime: true,
+        };
+        let mut report = netcenter_core::run_cleanup_netcenter_logic(&interface, &config);
+        let enforcement_step = match enforcement_cleanup.and(signature_cleanup) {
+            Ok(()) => netcenter_core::CleanupStep {
+                title: "Active Limits".to_string(),
+                state: netcenter_core::CleanupStepState::Removed,
+                detail: "cleared active global and application limits".to_string(),
+            },
+            Err(error) => netcenter_core::CleanupStep {
+                title: "Active Limits".to_string(),
+                state: netcenter_core::CleanupStepState::Failed,
+                detail: error,
+            },
+        };
+        report.steps.insert(0, enforcement_step);
+        report.success = report
+            .steps
+            .iter()
+            .all(|step| !matches!(step.state, netcenter_core::CleanupStepState::Failed));
+
+        serde_json::to_string(&report).map_err(|e| {
+            zbus::fdo::Error::Failed(format!("failed to serialize cleanup report: {e}"))
+        })
+    }
+
     async fn get_download_backend_status(&self) -> Result<String, zbus::fdo::Error> {
         let status = self.build_download_backend_status().await;
         serde_json::to_string(&status).map_err(|e| {
@@ -680,6 +1170,40 @@ impl NetCenterManager {
             state.download_backend_mode = previous_mode;
             return Err(zbus::fdo::Error::Failed(error));
         }
+        Ok(())
+    }
+
+    async fn restart_and_apply_download_backend(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<(), zbus::fdo::Error> {
+        authorize_download_backend_change(&header)?;
+
+        let status = self.build_download_backend_status().await;
+        validate_backend_restart(&status).map_err(zbus::fdo::Error::Failed)?;
+        if std::env::var_os("INVOCATION_ID").is_none() {
+            return Err(zbus::fdo::Error::Failed(
+                "netcenterd is not running as a systemd service; restart the development daemon manually"
+                    .to_string(),
+            ));
+        }
+
+        std::thread::spawn(|| {
+            std::thread::sleep(BACKEND_RESTART_DELAY);
+            match Command::new("systemctl")
+                .args(["restart", "--no-block", NETCENTERD_SERVICE])
+                .output()
+            {
+                Ok(output) if output.status.success() => {}
+                Ok(output) => eprintln!(
+                    "netcenterd: could not restart {NETCENTERD_SERVICE}: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+                Err(error) => {
+                    eprintln!("netcenterd: could not run systemctl to restart itself: {error}")
+                }
+            }
+        });
         Ok(())
     }
 
@@ -1627,5 +2151,211 @@ mod tests {
             || std::env::var("NETCENTER_EXPERIMENTAL_BPF_DOWNLOAD").is_ok();
         let can_set = !env_override_active;
         assert!(can_set);
+    }
+
+    #[test]
+    fn test_backend_restart_requires_pending_persisted_change_without_override() {
+        let mut status = DownloadBackendStatus {
+            configured_mode: DownloadBackendMode::Auto,
+            resolved_backend: ResolvedBackend::Ebpf,
+            fallback_reason: None,
+            bpf_object_path: String::new(),
+            bpf_object_exists: true,
+            bpf_object_loaded: true,
+            restart_required: false,
+            environment_override_active: false,
+        };
+
+        assert_eq!(
+            validate_backend_restart(&status),
+            Err("download backend restart is not required".to_string())
+        );
+
+        status.restart_required = true;
+        assert_eq!(validate_backend_restart(&status), Ok(()));
+
+        status.environment_override_active = true;
+        assert!(
+            validate_backend_restart(&status)
+                .unwrap_err()
+                .contains("environment override")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_run_diagnostics() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("netcenter-test-diag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let state_path = temp_dir.join("state.json");
+
+        let state = Arc::new(Mutex::new(DaemonState::load(state_path).unwrap()));
+        let tc = TrafficControl {
+            tc_binary: "true".to_string(),
+            ip_binary: "true".to_string(),
+            nft_binary: "true".to_string(),
+            bpf_download_enabled: false,
+            bpf_pin_dir: temp_dir.join("bpf_pin"),
+        };
+        let mut manager = NetCenterManager {
+            state: state.clone(),
+            application_enforcer: CgroupApplicationEnforcer,
+            application_upload_signature: Arc::new(std::sync::Mutex::new(None)),
+            application_download_signature: Arc::new(std::sync::Mutex::new(None)),
+            application_cache: Arc::new(std::sync::Mutex::new(ApplicationSnapshotCache::default())),
+            traffic_control: tc,
+            bpf_download_backend: None,
+            download_backend_status: DownloadBackendStatus {
+                configured_mode: DownloadBackendMode::Auto,
+                resolved_backend: ResolvedBackend::Legacy,
+                fallback_reason: None,
+                bpf_object_path: String::new(),
+                bpf_object_exists: false,
+                bpf_object_loaded: false,
+                restart_required: false,
+                environment_override_active: false,
+            },
+            startup_effective_mode: DownloadBackendMode::Auto,
+        };
+
+        // 1. Keine Regeln -> Ok / All checks passed
+        let report_str = manager.run_diagnostics().await.unwrap();
+        let report: netcenter_core::DiagnosticsReport = serde_json::from_str(&report_str).unwrap();
+        assert_eq!(report.summary, netcenter_core::DiagnosticSeverity::Ok);
+        assert!(report.findings.is_empty());
+        assert!(report.detailed_report.contains("NetCenter diagnostics"));
+        assert!(report.detailed_report.contains("All checks passed"));
+
+        // 2. Pausiertes Enforcement mit gespeicherten aktiven Regeln -> nur Info
+        {
+            let mut s = state.lock().await;
+            s.enforcement_paused = true;
+            s.rules.extend([
+                Rule {
+                    id: "test-paused-download".to_string(),
+                    target: RuleTarget::Global,
+                    direction: Direction::Download,
+                    limit: netcenter_core::LimitMode::Rate {
+                        bytes_per_second: 1000,
+                        burst_bytes: None,
+                    },
+                    priority: 100,
+                    enabled: true,
+                },
+                Rule {
+                    id: "test-paused-upload".to_string(),
+                    target: RuleTarget::Application(AppIdentity::ProcessName("test".to_string())),
+                    direction: Direction::Upload,
+                    limit: netcenter_core::LimitMode::Rate {
+                        bytes_per_second: 1000,
+                        burst_bytes: None,
+                    },
+                    priority: 100,
+                    enabled: true,
+                },
+            ]);
+        }
+        let report_str = manager.run_diagnostics().await.unwrap();
+        let report: netcenter_core::DiagnosticsReport = serde_json::from_str(&report_str).unwrap();
+        assert_eq!(report.summary, netcenter_core::DiagnosticSeverity::Info);
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].id, "enforcement.paused");
+        {
+            let mut s = state.lock().await;
+            s.enforcement_paused = false;
+            s.rules.clear();
+        }
+
+        // 3. Erwartetes IFB fehlt -> Error (when download rule is enabled)
+        {
+            let mut s = state.lock().await;
+            s.rules.push(Rule {
+                id: "test-download".to_string(),
+                target: RuleTarget::Global,
+                direction: Direction::Download,
+                limit: netcenter_core::LimitMode::Rate {
+                    bytes_per_second: 1000,
+                    burst_bytes: None,
+                },
+                priority: 100,
+                enabled: true,
+            });
+        }
+        manager.traffic_control.ip_binary = "false".to_string();
+        let report_str = manager.run_diagnostics().await.unwrap();
+        let report: netcenter_core::DiagnosticsReport = serde_json::from_str(&report_str).unwrap();
+        assert_eq!(report.summary, netcenter_core::DiagnosticSeverity::Error);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.id == "download.ifb.missing")
+        );
+
+        // 4. Auto-Fallback -> Warning
+        manager.download_backend_status.configured_mode = DownloadBackendMode::Auto;
+        manager.download_backend_status.resolved_backend = ResolvedBackend::Legacy;
+        manager.download_backend_status.fallback_reason = Some("missing BTF".to_string());
+        let report_str = manager.run_diagnostics().await.unwrap();
+        let report: netcenter_core::DiagnosticsReport = serde_json::from_str(&report_str).unwrap();
+        assert_eq!(report.summary, netcenter_core::DiagnosticSeverity::Error); // because download.ifb.missing is still there (Error > Warning)
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.id == "daemon.backend.fallback")
+        );
+
+        // Clear rules for further isolated tests
+        {
+            let mut s = state.lock().await;
+            s.rules.clear();
+        }
+
+        // 5. Environment Override -> Info
+        manager.download_backend_status.fallback_reason = None;
+        unsafe {
+            std::env::set_var("NETCENTER_DOWNLOAD_BACKEND", "legacy");
+        }
+        let report_str = manager.run_diagnostics().await.unwrap();
+        let report: netcenter_core::DiagnosticsReport = serde_json::from_str(&report_str).unwrap();
+        assert_eq!(report.summary, netcenter_core::DiagnosticSeverity::Info);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.id == "daemon.backend.override")
+        );
+        unsafe {
+            std::env::remove_var("NETCENTER_DOWNLOAD_BACKEND");
+        }
+
+        // 6. Pending Restart -> Info
+        {
+            let mut s = state.lock().await;
+            s.download_backend_mode = DownloadBackendMode::Legacy;
+        }
+        let report_str = manager.run_diagnostics().await.unwrap();
+        let report: netcenter_core::DiagnosticsReport = serde_json::from_str(&report_str).unwrap();
+        assert_eq!(report.summary, netcenter_core::DiagnosticSeverity::Info);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.id == "daemon.backend.restart_pending")
+        );
+        {
+            let mut s = state.lock().await;
+            s.download_backend_mode = DownloadBackendMode::Auto;
+        }
+
+        // 7. Fehlende Upload-Artefakte ohne Upload-Regeln -> kein Problem
+        let report_str = manager.run_diagnostics().await.unwrap();
+        let report: netcenter_core::DiagnosticsReport = serde_json::from_str(&report_str).unwrap();
+        assert_eq!(report.summary, netcenter_core::DiagnosticSeverity::Ok);
+        assert!(report.findings.is_empty());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
