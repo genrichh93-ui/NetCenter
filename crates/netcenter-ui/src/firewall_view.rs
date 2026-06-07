@@ -1,0 +1,1252 @@
+use adw::prelude::*;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FirewallAction {
+    Allow,
+    Block,
+}
+
+impl FirewallAction {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Allow => "Allow",
+            Self::Block => "Block",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FirewallProtocol {
+    Tcp,
+    Udp,
+    Both,
+}
+
+impl FirewallProtocol {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Tcp => "TCP",
+            Self::Udp => "UDP",
+            Self::Both => "TCP/UDP",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct FirewallRule {
+    pub id: String,
+    pub action: FirewallAction,
+    pub protocol: FirewallProtocol,
+    pub port: Option<String>,
+    pub ip_cidr: Option<String>,
+    pub enabled: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct FirewallAppRow {
+    pub row: adw::ActionRow,
+    pub icon: gtk::Image,
+    pub identity_key: Rc<RefCell<Option<String>>>,
+    pub display_name: Rc<RefCell<Option<String>>>,
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub(crate) struct FirewallLogEvent {
+    pub timestamp: String,
+    pub app_display_name: String,
+    pub app_identity: String,
+    pub protocol: FirewallProtocol,
+    pub dest_ip: String,
+    pub dest_port: u16,
+    pub action: FirewallAction,
+}
+
+#[allow(dead_code)]
+pub(crate) struct FirewallView {
+    pub widget: gtk::Box,
+    pub app_rows: Vec<FirewallAppRow>,
+    pub rules: Rc<RefCell<HashMap<String, Vec<FirewallRule>>>>,
+    pub selected_target: Rc<RefCell<String>>,
+    pub selected_display_name: Rc<RefCell<String>>,
+    pub apps_list: gtk::ListBox,
+    pub global_list: gtk::ListBox,
+    pub rules_list_box: gtk::ListBox,
+    pub rules_header_label: gtk::Label,
+    pub log_list_box: gtk::ListBox,
+    pub logging_active: Rc<Cell<bool>>,
+    pub logging_timeout_id: Rc<RefCell<Option<glib::SourceId>>>,
+}
+
+impl FirewallView {
+    pub(crate) fn new(parent_window: gtk::Window) -> Rc<Self> {
+        let rules = Rc::new(RefCell::new(HashMap::<String, Vec<FirewallRule>>::new()));
+        let selected_target = Rc::new(RefCell::new("global".to_string()));
+        let selected_display_name = Rc::new(RefCell::new("Global".to_string()));
+
+        let main_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(18)
+            .vexpand(true)
+            .margin_start(24)
+            .margin_end(24)
+            .margin_top(18)
+            .margin_bottom(18)
+            .build();
+
+        // Add a Banner to clearly mark the Firewall UI as a preview/prototype
+        let prototype_banner = adw::Banner::builder()
+            .title("Firewall UI Prototype - Preview Only (No actual rules are active or enforced)")
+            .revealed(true)
+            .build();
+        main_box.append(&prototype_banner);
+
+        // Top Split Layout (left: 1/3, right: 2/3)
+        let split_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(18)
+            .vexpand(true)
+            .build();
+
+        // Left column (1/3 width, approx width request 240)
+        let left_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(8)
+            .width_request(260)
+            .build();
+
+        // Global list
+        let global_list = gtk::ListBox::builder()
+            .selection_mode(gtk::SelectionMode::Single)
+            .css_classes(["boxed-list"])
+            .build();
+        let global_row = adw::ActionRow::builder()
+            .title("Global")
+            .subtitle("System-wide firewall rules")
+            .icon_name("network-workgroup-symbolic")
+            .build();
+        global_list.append(&global_row);
+        global_list.select_row(Some(global_row.upcast_ref::<gtk::ListBoxRow>()));
+        left_box.append(&global_list);
+
+        // Apps header
+        let apps_header = gtk::Label::builder()
+            .label("Applications")
+            .xalign(0.0)
+            .css_classes(["heading"])
+            .margin_top(8)
+            .build();
+        left_box.append(&apps_header);
+
+        // Search entry
+        let search_entry = gtk::SearchEntry::builder()
+            .placeholder_text("Search applications...")
+            .build();
+        left_box.append(&search_entry);
+
+        // Apps List
+        let apps_list = gtk::ListBox::builder()
+            .selection_mode(gtk::SelectionMode::Single)
+            .css_classes(["boxed-list"])
+            .vexpand(true)
+            .build();
+        let apps_scroller = gtk::ScrolledWindow::builder()
+            .child(&apps_list)
+            .vscrollbar_policy(gtk::PolicyType::Automatic)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .build();
+        left_box.append(&apps_scroller);
+
+        split_box.append(&left_box);
+
+        // Right column (2/3 width)
+        let right_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(8)
+            .hexpand(true)
+            .build();
+
+        // Rules Header: selected target label & Add Rule button
+        let rules_header = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(12)
+            .margin_bottom(4)
+            .build();
+        let rules_header_label = gtk::Label::builder()
+            .label("Global Rules")
+            .css_classes(["title-4"])
+            .hexpand(true)
+            .xalign(0.0)
+            .build();
+        let add_rule_button = gtk::Button::builder()
+            .label("Add Rule")
+            .css_classes(["suggested-action"])
+            .valign(gtk::Align::Center)
+            .build();
+        rules_header.append(&rules_header_label);
+        rules_header.append(&add_rule_button);
+        right_box.append(&rules_header);
+
+        // Rules List
+        let rules_list_box = gtk::ListBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .css_classes(["boxed-list"])
+            .vexpand(true)
+            .build();
+        let rules_scroller = gtk::ScrolledWindow::builder()
+            .child(&rules_list_box)
+            .vscrollbar_policy(gtk::PolicyType::Automatic)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .build();
+        right_box.append(&rules_scroller);
+
+        split_box.append(&right_box);
+        main_box.append(&split_box);
+
+        // Bottom Monitor/Logging Panel
+        let log_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(8)
+            .height_request(180)
+            .build();
+        let log_header_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(12)
+            .build();
+        let log_header = gtk::Label::builder()
+            .label("Monitor / Logging")
+            .xalign(0.0)
+            .css_classes(["heading"])
+            .hexpand(true)
+            .build();
+        log_header_box.append(&log_header);
+
+        // Filter / Search Input for logs
+        let log_search = gtk::SearchEntry::builder()
+            .placeholder_text("Filter logs...")
+            .width_request(200)
+            .valign(gtk::Align::Center)
+            .build();
+        log_header_box.append(&log_search);
+
+        // Logging Toggle Switch/Button
+        let logging_switch = gtk::Switch::builder()
+            .active(false)
+            .valign(gtk::Align::Center)
+            .build();
+        let logging_label = gtk::Label::builder()
+            .label("Active")
+            .valign(gtk::Align::Center)
+            .css_classes(["dim-label"])
+            .build();
+        log_header_box.append(&logging_label);
+        log_header_box.append(&logging_switch);
+
+        // Clear Logs Button
+        let clear_logs_btn = gtk::Button::builder()
+            .label("Clear Logs")
+            .css_classes(["flat"])
+            .valign(gtk::Align::Center)
+            .build();
+        log_header_box.append(&clear_logs_btn);
+
+        log_box.append(&log_header_box);
+
+        // Log ListBox
+        let log_list_box = gtk::ListBox::builder()
+            .selection_mode(gtk::SelectionMode::Single)
+            .css_classes(["boxed-list"])
+            .build();
+
+        // Placeholder row
+        let placeholder_row = gtk::ListBoxRow::new();
+        let placeholder_label = gtk::Label::builder()
+            .label("Logging inactive. Turn on to monitor traffic.")
+            .css_classes(["dim-label"])
+            .margin_top(12)
+            .margin_bottom(12)
+            .build();
+        placeholder_row.set_child(Some(&placeholder_label));
+        log_list_box.append(&placeholder_row);
+
+        let log_scroller = gtk::ScrolledWindow::builder()
+            .child(&log_list_box)
+            .vscrollbar_policy(gtk::PolicyType::Automatic)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .build();
+        log_box.append(&log_scroller);
+        main_box.append(&log_box);
+
+        // Preallocate App Rows
+        let mut app_rows = Vec::new();
+        for _ in 0..64 {
+            let row = adw::ActionRow::builder().title("App").subtitle("").build();
+            let icon = gtk::Image::from_icon_name("application-x-executable-symbolic");
+            icon.set_pixel_size(24);
+            row.add_prefix(&icon);
+            row.set_visible(false);
+            apps_list.append(&row);
+
+            app_rows.push(FirewallAppRow {
+                row,
+                icon,
+                identity_key: Rc::new(RefCell::new(None)),
+                display_name: Rc::new(RefCell::new(None)),
+            });
+        }
+
+        let logging_active = Rc::new(Cell::new(false));
+        let logging_timeout_id = Rc::new(RefCell::new(None::<glib::SourceId>));
+        let log_search_query = Rc::new(RefCell::new(String::new()));
+
+        // Set native filter function for connection logs
+        let log_search_query_filter = log_search_query.clone();
+        log_list_box.set_filter_func(move |row| {
+            let query = log_search_query_filter.borrow();
+            if query.is_empty() {
+                return true;
+            }
+            let event_opt: Option<FirewallLogEvent> = unsafe {
+                row.data::<FirewallLogEvent>("event")
+                    .map(|e| e.as_ref().clone())
+            };
+            if let Some(event) = event_opt {
+                event.app_display_name.to_lowercase().contains(&**query)
+                    || event.dest_ip.contains(&**query)
+                    || event.dest_port.to_string().contains(&**query)
+                    || event.protocol.as_str().to_lowercase().contains(&**query)
+                    || event.action.as_str().to_lowercase().contains(&**query)
+            } else {
+                true
+            }
+        });
+
+        let view = Rc::new(Self {
+            widget: main_box.clone(),
+            app_rows,
+            rules: rules.clone(),
+            selected_target: selected_target.clone(),
+            selected_display_name: selected_display_name.clone(),
+            apps_list,
+            global_list,
+            rules_list_box: rules_list_box.clone(),
+            rules_header_label: rules_header_label.clone(),
+            log_list_box: log_list_box.clone(),
+            logging_active: logging_active.clone(),
+            logging_timeout_id: logging_timeout_id.clone(),
+        });
+
+        // Setup Selection Signals
+        let apps_list_clone = view.apps_list.clone();
+        let selected_target_clone = view.selected_target.clone();
+        let selected_display_name_clone = view.selected_display_name.clone();
+        let rules_list_box_clone = view.rules_list_box.clone();
+        let rules_header_label_clone = view.rules_header_label.clone();
+        let rules_clone = view.rules.clone();
+        let global_active = Rc::new(Cell::new(true));
+        let global_active_clone = global_active.clone();
+
+        view.global_list.connect_row_selected(move |_list, row| {
+            if row.is_some() {
+                if !global_active_clone.get() {
+                    return;
+                }
+                apps_list_clone.select_row(None::<&gtk::ListBoxRow>);
+                selected_target_clone.replace("global".to_string());
+                selected_display_name_clone.replace("Global".to_string());
+                Self::refresh_rules_ui(
+                    &rules_list_box_clone,
+                    &rules_header_label_clone,
+                    "Global",
+                    "global",
+                    rules_clone.clone(),
+                );
+            }
+        });
+
+        let global_list_app = view.global_list.clone();
+        let selected_target_app = view.selected_target.clone();
+        let selected_display_name_app = view.selected_display_name.clone();
+        let rules_list_box_app = view.rules_list_box.clone();
+        let rules_header_label_app = view.rules_header_label.clone();
+        let rules_app = view.rules.clone();
+        let app_rows_clone = view.app_rows.clone();
+        let global_active_app = global_active.clone();
+
+        view.apps_list.connect_row_selected(move |_list, row| {
+            if let Some(r) = row {
+                global_active_app.set(false);
+                global_list_app.select_row(None::<&gtk::ListBoxRow>);
+                global_active_app.set(true);
+
+                if let Some(matching) = app_rows_clone
+                    .iter()
+                    .find(|ar| ar.row.upcast_ref::<gtk::ListBoxRow>() == r)
+                {
+                    let key = matching.identity_key.borrow().clone().unwrap_or_default();
+                    let name = matching.display_name.borrow().clone().unwrap_or_default();
+                    selected_target_app.replace(key.clone());
+                    selected_display_name_app.replace(name.clone());
+                    Self::refresh_rules_ui(
+                        &rules_list_box_app,
+                        &rules_header_label_app,
+                        &name,
+                        &key,
+                        rules_app.clone(),
+                    );
+                }
+            }
+        });
+
+        // Add Rule Button Action
+        let rules_list_box_add = view.rules_list_box.clone();
+        let rules_header_label_add = view.rules_header_label.clone();
+        let selected_target_add = view.selected_target.clone();
+        let selected_display_name_add = view.selected_display_name.clone();
+        let rules_add = view.rules.clone();
+        let parent_window_add = parent_window.clone();
+
+        add_rule_button.connect_clicked(move |_| {
+            Self::show_add_rule_dialog(
+                &parent_window_add,
+                selected_target_add.clone(),
+                selected_display_name_add.clone(),
+                rules_add.clone(),
+                rules_list_box_add.clone(),
+                rules_header_label_add.clone(),
+            );
+        });
+
+        // Search Signal (applications list)
+        let search_rows = view.app_rows.clone();
+        search_entry.connect_search_changed(move |entry| {
+            let query = entry.text().trim().to_lowercase();
+            for ar in &search_rows {
+                if let Some(ref name) = *ar.display_name.borrow() {
+                    let visible = query.is_empty() || name.to_lowercase().contains(&query);
+                    if ar.identity_key.borrow().is_some() {
+                        ar.row.set_visible(visible);
+                    }
+                }
+            }
+        });
+
+        // Search/Filter Signal (connection logs)
+        let log_list_box_search = log_list_box.clone();
+        let log_search_query_search = log_search_query.clone();
+        log_search.connect_search_changed(move |entry| {
+            let query = entry.text().trim().to_lowercase();
+            log_search_query_search.replace(query);
+            log_list_box_search.invalidate_filter();
+        });
+
+        // Logging Toggle Switch Logic
+        let log_list_box_toggle = log_list_box.clone();
+        let logging_active_toggle = logging_active.clone();
+        let logging_timeout_id_toggle = logging_timeout_id.clone();
+        let rules_toggle_capture = rules.clone();
+        let rules_list_box_capture = rules_list_box.clone();
+        let rules_header_label_capture = rules_header_label.clone();
+        let parent_window_capture = parent_window.clone();
+        let selected_target_capture = selected_target.clone();
+        let selected_display_name_capture = selected_display_name.clone();
+
+        logging_switch.connect_state_set(move |_, state| {
+            logging_active_toggle.set(state);
+
+            if let Some(source_id) = logging_timeout_id_toggle.borrow_mut().take() {
+                source_id.remove();
+            }
+
+            while let Some(child) = log_list_box_toggle.first_child() {
+                log_list_box_toggle.remove(&child);
+            }
+
+            if state {
+                let init_row = gtk::ListBoxRow::new();
+                let init_lbl = gtk::Label::builder()
+                    .label("Logging active. Waiting for traffic...")
+                    .css_classes(["dim-label"])
+                    .margin_top(12)
+                    .margin_bottom(12)
+                    .build();
+                init_row.set_child(Some(&init_lbl));
+                log_list_box_toggle.append(&init_row);
+
+                let log_list_box_timeout = log_list_box_toggle.clone();
+                let rules_timeout = rules_toggle_capture.clone();
+                let rules_list_box_timeout = rules_list_box_capture.clone();
+                let rules_header_label_timeout = rules_header_label_capture.clone();
+                let parent_window_timeout = parent_window_capture.clone();
+                let selected_target_timeout = selected_target_capture.clone();
+                let selected_display_name_timeout = selected_display_name_capture.clone();
+
+                let source_id = glib::timeout_add_local(Duration::from_millis(2500), move || {
+                    Self::generate_mock_log_event(
+                        &log_list_box_timeout,
+                        rules_timeout.clone(),
+                        rules_list_box_timeout.clone(),
+                        rules_header_label_timeout.clone(),
+                        parent_window_timeout.clone(),
+                        selected_target_timeout.clone(),
+                        selected_display_name_timeout.clone(),
+                    );
+                    glib::ControlFlow::Continue
+                });
+                logging_timeout_id_toggle.replace(Some(source_id));
+            } else {
+                let placeholder = gtk::ListBoxRow::new();
+                let placeholder_lbl = gtk::Label::builder()
+                    .label("Logging inactive. Turn on to monitor traffic.")
+                    .css_classes(["dim-label"])
+                    .margin_top(12)
+                    .margin_bottom(12)
+                    .build();
+                placeholder.set_child(Some(&placeholder_lbl));
+                log_list_box_toggle.append(&placeholder);
+            }
+
+            glib::Propagation::Proceed
+        });
+
+        // Clear Logs Action
+        let log_list_box_clear = log_list_box.clone();
+        let logging_active_clear = logging_active.clone();
+        clear_logs_btn.connect_clicked(move |_| {
+            while let Some(child) = log_list_box_clear.first_child() {
+                log_list_box_clear.remove(&child);
+            }
+            if !logging_active_clear.get() {
+                let placeholder = gtk::ListBoxRow::new();
+                let placeholder_lbl = gtk::Label::builder()
+                    .label("Logging inactive. Turn on to monitor traffic.")
+                    .css_classes(["dim-label"])
+                    .margin_top(12)
+                    .margin_bottom(12)
+                    .build();
+                placeholder.set_child(Some(&placeholder_lbl));
+                log_list_box_clear.append(&placeholder);
+            }
+        });
+
+        // Row Activated Details Dialog Action
+        let parent_window_act = parent_window.clone();
+        log_list_box.connect_row_activated(move |_, row| {
+            let event_opt: Option<FirewallLogEvent> = unsafe {
+                row.data::<FirewallLogEvent>("event")
+                    .map(|e| e.as_ref().clone())
+            };
+            if let Some(event) = event_opt {
+                Self::show_log_details_dialog(&parent_window_act, &event);
+            }
+        });
+
+        // Leak-proof timeout cleanup
+        let logging_timeout_id_destroy = logging_timeout_id.clone();
+        main_box.connect_destroy(move |_| {
+            if let Some(source_id) = logging_timeout_id_destroy.borrow_mut().take() {
+                source_id.remove();
+            }
+        });
+
+        view
+    }
+
+    pub(crate) fn update_applications(&self, apps: &[netcenter_core::ApplicationSnapshot]) {
+        // Update preallocated app rows
+        for (i, ar) in self.app_rows.iter().enumerate() {
+            if let Some(app) = apps.get(i) {
+                ar.identity_key.replace(Some(app.identity.to_string()));
+                ar.display_name.replace(Some(app.display_name.clone()));
+                ar.row.set_title(&app.display_name);
+                ar.row.set_subtitle(&app.primary_exe_path);
+
+                let icon_name = app
+                    .icon_name
+                    .as_deref()
+                    .unwrap_or("application-x-executable-symbolic");
+                ar.icon.set_icon_name(Some(icon_name));
+                ar.row.set_visible(true);
+            } else {
+                ar.identity_key.replace(None);
+                ar.display_name.replace(None);
+                ar.row.set_visible(false);
+            }
+        }
+    }
+
+    fn refresh_rules_ui(
+        list_box: &gtk::ListBox,
+        header_label: &gtk::Label,
+        display_name: &str,
+        target_key: &str,
+        rules: Rc<RefCell<HashMap<String, Vec<FirewallRule>>>>,
+    ) {
+        // Update header label
+        header_label.set_label(&format!("{display_name} Rules"));
+
+        // Clear existing children in rules_list_box
+        while let Some(child) = list_box.first_child() {
+            list_box.remove(&child);
+        }
+
+        let rules_map = rules.borrow();
+        if let Some(target_rules) = rules_map.get(target_key) {
+            for r in target_rules {
+                let row = gtk::ListBoxRow::new();
+                let hbox = gtk::Box::builder()
+                    .orientation(gtk::Orientation::Horizontal)
+                    .spacing(12)
+                    .margin_start(12)
+                    .margin_end(12)
+                    .margin_top(8)
+                    .margin_bottom(8)
+                    .build();
+
+                // Icon indicating Allow/Block
+                let icon_name = match r.action {
+                    FirewallAction::Allow => "emblem-ok-symbolic",
+                    FirewallAction::Block => "dialog-error-symbolic",
+                };
+                let icon = gtk::Image::from_icon_name(icon_name);
+                icon.set_pixel_size(20);
+                if r.action == FirewallAction::Allow {
+                    icon.add_css_class("success");
+                } else {
+                    icon.add_css_class("error");
+                }
+                hbox.append(&icon);
+
+                // Summary Text
+                let mut desc = format!("{} outbound {}", r.action.as_str(), r.protocol.as_str());
+                if let Some(ref ip) = r.ip_cidr {
+                    desc.push_str(&format!(" to {ip}"));
+                }
+                if let Some(ref port) = r.port {
+                    desc.push_str(&format!(" on port {port}"));
+                }
+
+                let desc_label = gtk::Label::builder()
+                    .label(&desc)
+                    .hexpand(true)
+                    .xalign(0.0)
+                    .build();
+                hbox.append(&desc_label);
+
+                // Switch
+                let sw = gtk::Switch::builder()
+                    .active(r.enabled)
+                    .valign(gtk::Align::Center)
+                    .build();
+                let rules_toggle = rules.clone();
+                let target_key_toggle = target_key.to_string();
+                let rule_id = r.id.clone();
+                sw.connect_state_set(move |_, state| {
+                    let mut map = rules_toggle.borrow_mut();
+                    if let Some(rule) = map
+                        .get_mut(&target_key_toggle)
+                        .and_then(|list| list.iter_mut().find(|rule| rule.id == rule_id))
+                    {
+                        rule.enabled = state;
+                    }
+                    glib::Propagation::Proceed
+                });
+                hbox.append(&sw);
+
+                // Trash/Delete Button
+                let del_btn = gtk::Button::builder()
+                    .icon_name("user-trash-symbolic")
+                    .css_classes(["flat"])
+                    .valign(gtk::Align::Center)
+                    .build();
+                let rules_del = rules.clone();
+                let target_key_del = target_key.to_string();
+                let list_box_del = list_box.clone();
+                let header_label_del = header_label.clone();
+                let display_name_del = display_name.to_string();
+                let rule_id_del = r.id.clone();
+                del_btn.connect_clicked(move |_| {
+                    let mut map = rules_del.borrow_mut();
+                    if let Some(list) = map.get_mut(&target_key_del) {
+                        list.retain(|rule| rule.id != rule_id_del);
+                    }
+                    drop(map); // drop borrowing
+                    Self::refresh_rules_ui(
+                        &list_box_del,
+                        &header_label_del,
+                        &display_name_del,
+                        &target_key_del,
+                        rules_del.clone(),
+                    );
+                });
+                hbox.append(&del_btn);
+
+                row.set_child(Some(&hbox));
+                list_box.append(&row);
+            }
+        }
+    }
+
+    fn show_add_rule_dialog(
+        parent: &gtk::Window,
+        target_key: Rc<RefCell<String>>,
+        display_name: Rc<RefCell<String>>,
+        rules: Rc<RefCell<HashMap<String, Vec<FirewallRule>>>>,
+        rules_list_box: gtk::ListBox,
+        rules_header_label: gtk::Label,
+    ) {
+        Self::show_add_rule_dialog_prefilled(
+            parent,
+            target_key,
+            display_name,
+            rules,
+            rules_list_box,
+            rules_header_label,
+            FirewallProtocol::Tcp,
+            None,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn show_add_rule_dialog_prefilled(
+        parent: &gtk::Window,
+        target_key: Rc<RefCell<String>>,
+        display_name: Rc<RefCell<String>>,
+        rules: Rc<RefCell<HashMap<String, Vec<FirewallRule>>>>,
+        rules_list_box: gtk::ListBox,
+        rules_header_label: gtk::Label,
+        prefill_proto: FirewallProtocol,
+        prefill_port: Option<String>,
+        prefill_ip: Option<String>,
+    ) {
+        let dialog = gtk::Window::builder()
+            .title("Add Firewall Rule")
+            .transient_for(parent)
+            .modal(true)
+            .default_width(340)
+            .destroy_with_parent(true)
+            .build();
+
+        let vbox = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(12)
+            .margin_start(18)
+            .margin_end(18)
+            .margin_top(18)
+            .margin_bottom(18)
+            .build();
+
+        // Target Info Row
+        let target_info_label = gtk::Label::builder()
+            .label(format!("Adding rule for: {}", display_name.borrow()))
+            .css_classes(["dim-label"])
+            .xalign(0.0)
+            .build();
+        vbox.append(&target_info_label);
+
+        // Action selector
+        let action_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(4)
+            .build();
+        action_box.append(&gtk::Label::builder().label("Action").xalign(0.0).build());
+        let action_dropdown = gtk::DropDown::from_strings(&["Allow", "Block"]);
+        action_box.append(&action_dropdown);
+        vbox.append(&action_box);
+
+        // Protocol selector
+        let proto_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(4)
+            .build();
+        proto_box.append(&gtk::Label::builder().label("Protocol").xalign(0.0).build());
+        let proto_dropdown = gtk::DropDown::from_strings(&["TCP", "UDP", "Both"]);
+        proto_box.append(&proto_dropdown);
+        vbox.append(&proto_box);
+
+        let proto_idx = match prefill_proto {
+            FirewallProtocol::Tcp => 0,
+            FirewallProtocol::Udp => 1,
+            FirewallProtocol::Both => 2,
+        };
+        proto_dropdown.set_selected(proto_idx);
+
+        // Host / IP / CIDR entry
+        let ip_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(4)
+            .build();
+        ip_box.append(
+            &gtk::Label::builder()
+                .label("Host / IP / CIDR Address (Optional)")
+                .xalign(0.0)
+                .build(),
+        );
+        let ip_entry = gtk::Entry::builder()
+            .placeholder_text("e.g., microsoft.com, 1.1.1.1, 192.168.0.0/16")
+            .build();
+        if let Some(ip) = prefill_ip {
+            ip_entry.set_text(&ip);
+        }
+        ip_box.append(&ip_entry);
+        vbox.append(&ip_box);
+
+        // Port entry
+        let port_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(4)
+            .build();
+        port_box.append(
+            &gtk::Label::builder()
+                .label("Port / Port Range (Optional)")
+                .xalign(0.0)
+                .build(),
+        );
+        let port_entry = gtk::Entry::builder()
+            .placeholder_text("e.g., 443, 8080, 8000-8010")
+            .build();
+        if let Some(port) = prefill_port {
+            port_entry.set_text(&port);
+        }
+        port_box.append(&port_entry);
+        vbox.append(&port_box);
+
+        // Button Box
+        let btn_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(12)
+            .halign(gtk::Align::End)
+            .margin_top(8)
+            .build();
+
+        let cancel_btn = gtk::Button::builder().label("Cancel").build();
+        let add_btn = gtk::Button::builder()
+            .label("Add")
+            .css_classes(["suggested-action"])
+            .build();
+        btn_box.append(&cancel_btn);
+        btn_box.append(&add_btn);
+        vbox.append(&btn_box);
+
+        dialog.set_child(Some(&vbox));
+
+        // Signal handlers
+        let dialog_cancel = dialog.clone();
+        cancel_btn.connect_clicked(move |_| {
+            dialog_cancel.close();
+        });
+
+        let dialog_add = dialog.clone();
+        let target_key_add = target_key.clone();
+        let display_name_add = display_name.clone();
+        let rules_add = rules.clone();
+        let list_box_add = rules_list_box.clone();
+        let header_label_add = rules_header_label.clone();
+
+        add_btn.connect_clicked(move |_| {
+            let action_idx = action_dropdown.selected();
+            let action = if action_idx == 0 {
+                FirewallAction::Allow
+            } else {
+                FirewallAction::Block
+            };
+
+            let proto_idx = proto_dropdown.selected();
+            let protocol = match proto_idx {
+                0 => FirewallProtocol::Tcp,
+                1 => FirewallProtocol::Udp,
+                _ => FirewallProtocol::Both,
+            };
+
+            let port = port_entry.text().trim().to_string();
+            let port_opt = if port.is_empty() { None } else { Some(port) };
+
+            let ip = ip_entry.text().trim().to_string();
+            let ip_opt = if ip.is_empty() { None } else { Some(ip) };
+
+            let rule = FirewallRule {
+                id: glib::uuid_string_random().to_string(),
+                action,
+                protocol,
+                port: port_opt,
+                ip_cidr: ip_opt,
+                enabled: true,
+            };
+
+            let key = target_key_add.borrow().clone();
+            let mut map = rules_add.borrow_mut();
+            map.entry(key.clone()).or_default().push(rule);
+            drop(map); // drop borrow
+
+            let name = display_name_add.borrow().clone();
+            Self::refresh_rules_ui(
+                &list_box_add,
+                &header_label_add,
+                &name,
+                &key,
+                rules_add.clone(),
+            );
+
+            dialog_add.close();
+        });
+
+        dialog.present();
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+    fn generate_mock_log_event(
+        log_list_box: &gtk::ListBox,
+        rules: Rc<RefCell<HashMap<String, Vec<FirewallRule>>>>,
+        rules_list_box: gtk::ListBox,
+        rules_header_label: gtk::Label,
+        parent_window: gtk::Window,
+        selected_target: Rc<RefCell<String>>,
+        selected_display_name: Rc<RefCell<String>>,
+    ) {
+        // 1. Remove initial placeholder if present
+        if let Some(row) = log_list_box
+            .first_child()
+            .and_then(|c| c.downcast::<gtk::ListBoxRow>().ok())
+        {
+            if let Some(lbl) = row.child().and_then(|c| c.downcast::<gtk::Label>().ok()) {
+                let text = lbl.label();
+                if text.contains("active") || text.contains("inactive") {
+                    log_list_box.remove(&row);
+                }
+            }
+        }
+
+        // Limit logs list length to 50
+        let mut count = 0;
+        let mut child = log_list_box.first_child();
+        while child.is_some() {
+            count += 1;
+            child = child.unwrap().next_sibling();
+        }
+        if count >= 50 {
+            let _ = log_list_box
+                .first_child()
+                .map(|first| log_list_box.remove(&first));
+        }
+
+        // 2. Mock connection details
+        let mocks = crate::firewall::mock_data::MOCK_CONNECTIONS;
+        let idx = glib::random_int_range(0, mocks.len() as i32) as usize;
+        let mock = &mocks[idx];
+        let app_name = mock.app_name;
+        let app_identity = mock.app_identity;
+        let dest_ip = mock.dest_ip;
+        let dest_port = mock.dest_port;
+        let protocol = mock.protocol;
+
+        // Check if blocked by rules
+        let app_rules = rules.borrow();
+        let is_blocked = if let Some(global_rules) = app_rules.get("global") {
+            global_rules.iter().any(|r| {
+                r.enabled
+                    && r.action == FirewallAction::Block
+                    && (r.port.is_none() || r.port.as_deref() == Some(&dest_port.to_string()))
+            })
+        } else {
+            false
+        } || if let Some(target_rules) = app_rules.get(app_identity) {
+            target_rules.iter().any(|r| {
+                r.enabled
+                    && r.action == FirewallAction::Block
+                    && (r.port.is_none() || r.port.as_deref() == Some(&dest_port.to_string()))
+            })
+        } else {
+            false
+        };
+        let action = if is_blocked {
+            FirewallAction::Block
+        } else {
+            FirewallAction::Allow
+        };
+
+        // Create log row UI
+        let local_time = glib::DateTime::now_local().unwrap();
+        let timestamp = local_time.format("%H:%M:%S").unwrap().to_string();
+
+        let log_row = gtk::ListBoxRow::new();
+        let hbox = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(12)
+            .margin_start(12)
+            .margin_end(12)
+            .margin_top(8)
+            .margin_bottom(8)
+            .build();
+
+        let time_lbl = gtk::Label::builder()
+            .label(&timestamp)
+            .css_classes(["dim-label"])
+            .build();
+        hbox.append(&time_lbl);
+
+        let app_lbl = gtk::Label::builder()
+            .label(app_name)
+            .css_classes(["heading"])
+            .build();
+        hbox.append(&app_lbl);
+
+        let details_lbl = gtk::Label::builder()
+            .label(format!(
+                "Outbound {} to {}:{}",
+                protocol.as_str(),
+                dest_ip,
+                dest_port
+            ))
+            .hexpand(true)
+            .xalign(0.0)
+            .build();
+        hbox.append(&details_lbl);
+
+        let badge = gtk::Label::builder()
+            .label(action.as_str().to_uppercase())
+            .css_classes([
+                "pill",
+                if action == FirewallAction::Allow {
+                    "success"
+                } else {
+                    "error"
+                },
+            ])
+            .build();
+        hbox.append(&badge);
+
+        log_row.set_child(Some(&hbox));
+
+        // Store event on row
+        let event = FirewallLogEvent {
+            timestamp,
+            app_display_name: app_name.to_string(),
+            app_identity: app_identity.to_string(),
+            protocol,
+            dest_ip: dest_ip.to_string(),
+            dest_port,
+            action,
+        };
+        unsafe {
+            log_row.set_data("event", event.clone());
+        }
+
+        // Add gesture for right-click context menu
+        let gesture = gtk::GestureClick::builder().button(3).build();
+
+        let row_capture = log_row.clone();
+        let parent_window_capture = parent_window.clone();
+        let rules_capture = rules.clone();
+        let rules_list_box_capture = rules_list_box.clone();
+        let rules_header_label_capture = rules_header_label.clone();
+        let selected_target_capture = selected_target.clone();
+        let selected_display_name_capture = selected_display_name.clone();
+
+        gesture.connect_released(move |g, _press, x, y| {
+            g.set_state(gtk::EventSequenceState::Claimed);
+            let event_opt: Option<FirewallLogEvent> = unsafe {
+                row_capture
+                    .data::<FirewallLogEvent>("event")
+                    .map(|e| e.as_ref().clone())
+            };
+            if let Some(event) = event_opt {
+                let popover = gtk::Popover::new();
+                popover.set_parent(&row_capture);
+                popover.set_has_arrow(true);
+                popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+
+                let menu_vbox = gtk::Box::builder()
+                    .orientation(gtk::Orientation::Vertical)
+                    .spacing(4)
+                    .margin_start(6)
+                    .margin_end(6)
+                    .margin_top(6)
+                    .margin_bottom(6)
+                    .build();
+
+                let copy_btn = gtk::Button::builder()
+                    .label("Copy connection details")
+                    .css_classes(["flat"])
+                    .halign(gtk::Align::Start)
+                    .build();
+                let event_copy = event.clone();
+                let popover_copy = popover.clone();
+                copy_btn.connect_clicked(move |_| {
+                    let clipboard = gtk::gdk::Display::default().unwrap().clipboard();
+                    let text = format!(
+                        "Connection: Outbound {} to {}:{} ({})\nAction: {}\nTime: {}",
+                        event_copy.protocol.as_str(),
+                        event_copy.dest_ip,
+                        event_copy.dest_port,
+                        event_copy.app_display_name,
+                        event_copy.action.as_str(),
+                        event_copy.timestamp
+                    );
+                    clipboard.set_text(&text);
+                    popover_copy.popdown();
+                });
+                menu_vbox.append(&copy_btn);
+
+                let add_rule_btn = gtk::Button::builder()
+                    .label("Create Firewall Rule for this connection")
+                    .css_classes(["flat"])
+                    .halign(gtk::Align::Start)
+                    .build();
+                let event_rule = event.clone();
+                let popover_rule = popover.clone();
+                let rules_add = rules_capture.clone();
+                let rules_list_box_add = rules_list_box_capture.clone();
+                let rules_header_label_add = rules_header_label_capture.clone();
+                let parent_window_add = parent_window_capture.clone();
+                let selected_target_add = selected_target_capture.clone();
+                let selected_display_name_add = selected_display_name_capture.clone();
+
+                add_rule_btn.connect_clicked(move |_| {
+                    popover_rule.popdown();
+                    Self::show_add_rule_dialog_prefilled(
+                        &parent_window_add,
+                        selected_target_add.clone(),
+                        selected_display_name_add.clone(),
+                        rules_add.clone(),
+                        rules_list_box_add.clone(),
+                        rules_header_label_add.clone(),
+                        event_rule.protocol,
+                        Some(event_rule.dest_port.to_string()),
+                        Some(event_rule.dest_ip.clone()),
+                    );
+                });
+                menu_vbox.append(&add_rule_btn);
+
+                popover.set_child(Some(&menu_vbox));
+                popover.popup();
+            }
+        });
+        log_row.add_controller(gesture);
+
+        log_list_box.append(&log_row);
+    }
+
+    fn show_log_details_dialog(parent: &gtk::Window, event: &FirewallLogEvent) {
+        let dialog = gtk::Window::builder()
+            .title("Connection Log Details")
+            .transient_for(parent)
+            .modal(true)
+            .default_width(360)
+            .destroy_with_parent(true)
+            .build();
+
+        let vbox = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(12)
+            .margin_start(18)
+            .margin_end(18)
+            .margin_top(18)
+            .margin_bottom(18)
+            .build();
+
+        let add_detail = |vbox: &gtk::Box, label: &str, value: &str| {
+            let row_box = gtk::Box::builder()
+                .orientation(gtk::Orientation::Horizontal)
+                .spacing(12)
+                .build();
+            let label_widget = gtk::Label::builder()
+                .label(label)
+                .css_classes(["dim-label"])
+                .xalign(0.0)
+                .build();
+            let val_widget = gtk::Label::builder()
+                .label(value)
+                .xalign(1.0)
+                .hexpand(true)
+                .selectable(true)
+                .build();
+            row_box.append(&label_widget);
+            row_box.append(&val_widget);
+            vbox.append(&row_box);
+        };
+
+        add_detail(&vbox, "Timestamp:", &event.timestamp);
+        add_detail(&vbox, "Application:", &event.app_display_name);
+        add_detail(&vbox, "Protocol:", event.protocol.as_str());
+        add_detail(&vbox, "Destination IP:", &event.dest_ip);
+        add_detail(&vbox, "Destination Port:", &event.dest_port.to_string());
+
+        let action_str = event.action.as_str().to_uppercase();
+        let action_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(12)
+            .build();
+        action_box.append(
+            &gtk::Label::builder()
+                .label("Action:")
+                .css_classes(["dim-label"])
+                .xalign(0.0)
+                .build(),
+        );
+        let badge = gtk::Label::builder()
+            .label(&action_str)
+            .css_classes([
+                "pill",
+                if event.action == FirewallAction::Allow {
+                    "success"
+                } else {
+                    "error"
+                },
+            ])
+            .xalign(1.0)
+            .hexpand(true)
+            .build();
+        action_box.append(&badge);
+        vbox.append(&action_box);
+
+        let close_btn = gtk::Button::builder().label("Close").margin_top(8).build();
+        let dialog_close = dialog.clone();
+        close_btn.connect_clicked(move |_| {
+            dialog_close.close();
+        });
+        vbox.append(&close_btn);
+
+        dialog.set_child(Some(&vbox));
+        dialog.present();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_firewall_action_as_str() {
+        assert_eq!(FirewallAction::Allow.as_str(), "Allow");
+        assert_eq!(FirewallAction::Block.as_str(), "Block");
+    }
+
+    #[test]
+    fn test_firewall_protocol_as_str() {
+        assert_eq!(FirewallProtocol::Tcp.as_str(), "TCP");
+        assert_eq!(FirewallProtocol::Udp.as_str(), "UDP");
+        assert_eq!(FirewallProtocol::Both.as_str(), "TCP/UDP");
+    }
+
+    #[test]
+    fn test_mock_rules_filtering_logic() {
+        let rule_allow = FirewallRule {
+            id: "1".to_string(),
+            action: FirewallAction::Allow,
+            protocol: FirewallProtocol::Tcp,
+            port: Some("80".to_string()),
+            ip_cidr: Some("1.1.1.1".to_string()),
+            enabled: true,
+        };
+        assert!(rule_allow.enabled);
+        assert_eq!(rule_allow.action, FirewallAction::Allow);
+    }
+}

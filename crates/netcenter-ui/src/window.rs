@@ -15,16 +15,24 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 pub(crate) fn build_ui(app: &adw::Application) {
+    let window = adw::ApplicationWindow::builder()
+        .application(app)
+        .default_width(900)
+        .default_height(650)
+        .build();
+    window.set_size_request(375, 650);
+
+    let view_stack = adw::ViewStack::builder().vexpand(true).build();
+
+    let view_switcher = adw::ViewSwitcher::builder().stack(&view_stack).build();
+
     let main_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .height_request(650)
         .build();
 
     let header = adw::HeaderBar::builder()
-        .title_widget(&adw::WindowTitle::new(
-            "NetCenter",
-            "Network Bandwidth Control",
-        ))
+        .title_widget(&view_switcher)
         .build();
     let drawer_button = gtk::ToggleButton::builder()
         .icon_name("sidebar-show-symbolic")
@@ -78,7 +86,17 @@ pub(crate) fn build_ui(app: &adw::Application) {
         .vscrollbar_policy(gtk::PolicyType::Automatic)
         .vexpand(true)
         .build();
-    split_view.set_content(Some(&content_scroller));
+
+    let limiter_page = view_stack.add_titled(&content_scroller, Some("limiter"), "Limiter");
+    limiter_page.set_icon_name(Some("network-wireless-symbolic"));
+
+    let firewall_view = Rc::new(crate::firewall_view::FirewallView::new(
+        window.clone().upcast::<gtk::Window>(),
+    ));
+    let firewall_page = view_stack.add_titled(&firewall_view.widget, Some("firewall"), "Firewall");
+    firewall_page.set_icon_name(Some("security-high-symbolic"));
+
+    split_view.set_content(Some(&view_stack));
 
     main_box.append(&split_view);
 
@@ -307,13 +325,7 @@ pub(crate) fn build_ui(app: &adw::Application) {
         .build();
     content.append(&feedback);
 
-    let window = adw::ApplicationWindow::builder()
-        .application(app)
-        .content(&main_box)
-        .default_width(900)
-        .default_height(650)
-        .build();
-    window.set_size_request(375, 650);
+    window.set_content(Some(&main_box));
 
     let exit_pause_in_progress = Rc::new(Cell::new(false));
     let exit_allowed = Rc::new(Cell::new(false));
@@ -496,6 +508,7 @@ pub(crate) fn build_ui(app: &adw::Application) {
     let timeout_banner = banner.clone();
     let timeout_window = window.clone();
     let timeout_exit_allowed = exit_allowed.clone();
+    let firewall_view_snapshot = firewall_view.clone();
     glib::timeout_add_local(Duration::from_millis(200), move || {
         while let Ok(message) = receiver.try_recv() {
             match message {
@@ -569,6 +582,7 @@ pub(crate) fn build_ui(app: &adw::Application) {
                                 force_collapse: false,
                             },
                         );
+                        firewall_view_snapshot.update_applications(&latest_applications.borrow());
                     }
                     Err(error) => {
                         timeout_banner.set_revealed(false);
@@ -598,6 +612,7 @@ pub(crate) fn build_ui(app: &adw::Application) {
                         latest_applications.borrow_mut().clear();
                         latest_rules.borrow_mut().clear();
                         update_application_filter_counts(&apps_button, &services_button, &[]);
+                        firewall_view_snapshot.update_applications(&[]);
                     }
                 },
                 crate::dbus::UiMessage::Mutation(Ok(message)) => {

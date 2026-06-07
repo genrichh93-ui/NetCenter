@@ -5,6 +5,8 @@ mod applications_view;
 mod client;
 mod config;
 mod dbus;
+mod firewall;
+mod firewall_view;
 mod global_rules_view;
 mod network_drawer;
 mod settings;
