@@ -1,4 +1,4 @@
-use crate::firewall::model::FirewallProtocol;
+use netcenter_core::FirewallProtocol;
 
 #[derive(Clone, Debug)]
 pub(crate) struct MockConnection {

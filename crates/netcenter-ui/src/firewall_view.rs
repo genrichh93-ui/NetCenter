@@ -4,9 +4,11 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-use crate::firewall::model::{
-    FirewallAction, FirewallLogEvent, FirewallProtocol, FirewallRule, validate_host_ip_cidr,
-    validate_port,
+use crate::firewall::model::FirewallLogEvent;
+use netcenter_core::{
+    FirewallAction, FirewallDirection, FirewallEndpoint, FirewallPortSpec, FirewallProtocol,
+    FirewallRule, FirewallTarget, IpCidr, parse_firewall_endpoint, parse_firewall_port,
+    validate_firewall_rule,
 };
 
 #[derive(Clone)]
@@ -576,12 +578,24 @@ impl FirewallView {
                 hbox.append(&icon);
 
                 // Summary Text
-                let mut desc = format!("{} outbound {}", r.action.as_str(), r.protocol.as_str());
-                if let Some(ref ip) = r.ip_cidr {
-                    desc.push_str(&format!(" to {ip}"));
+                let dir_str = match r.direction {
+                    FirewallDirection::Inbound => "inbound",
+                    FirewallDirection::Outbound => "outbound",
+                    FirewallDirection::Both => "inbound/outbound",
+                };
+                let mut desc = format!("{} {} {}", r.action.as_str(), dir_str, r.protocol.as_str());
+                match &r.endpoint {
+                    FirewallEndpoint::Any => {}
+                    FirewallEndpoint::Ip(ip) => desc.push_str(&format!(" to {ip}")),
+                    FirewallEndpoint::Cidr(cidr) => desc.push_str(&format!(" to {cidr}")),
+                    FirewallEndpoint::Hostname(host) => desc.push_str(&format!(" to {host}")),
                 }
-                if let Some(ref port) = r.port {
-                    desc.push_str(&format!(" on port {port}"));
+                match &r.port {
+                    FirewallPortSpec::Any => {}
+                    FirewallPortSpec::Single(port) => desc.push_str(&format!(" on port {port}")),
+                    FirewallPortSpec::Range { start, end } => {
+                        desc.push_str(&format!(" on ports {start}-{end}"))
+                    }
                 }
 
                 let desc_label = gtk::Label::builder()
@@ -830,31 +844,56 @@ impl FirewallView {
             let port = port_entry.text().trim().to_string();
             let ip = ip_entry.text().trim().to_string();
 
-            // Validate port input
-            if let Err(err) = validate_port(&port) {
-                error_label_add.set_text(&format!("Error: {}", err));
-                error_label_add.set_visible(true);
-                return;
-            }
+            let port_spec = match parse_firewall_port(&port) {
+                Ok(p) => p,
+                Err(err) => {
+                    error_label_add.set_text(&format!("Error: {}", err));
+                    error_label_add.set_visible(true);
+                    return;
+                }
+            };
 
-            // Validate Host / IP / CIDR input
-            if let Err(err) = validate_host_ip_cidr(&ip) {
-                error_label_add.set_text(&format!("Error: {}", err));
-                error_label_add.set_visible(true);
-                return;
-            }
+            let endpoint = match parse_firewall_endpoint(&ip) {
+                Ok(ep) => ep,
+                Err(err) => {
+                    error_label_add.set_text(&format!("Error: {}", err));
+                    error_label_add.set_visible(true);
+                    return;
+                }
+            };
 
-            let port_opt = if port.is_empty() { None } else { Some(port) };
-            let ip_opt = if ip.is_empty() { None } else { Some(ip) };
+            let key = target_key_add.borrow().clone();
+            let target = if key == "global" {
+                FirewallTarget::Global
+            } else {
+                match key.parse::<netcenter_core::AppIdentity>() {
+                    Ok(app) => FirewallTarget::Application(app),
+                    Err(err) => {
+                        error_label_add.set_text(&format!("Error: {}", err));
+                        error_label_add.set_visible(true);
+                        return;
+                    }
+                }
+            };
 
             let rule = FirewallRule {
                 id: glib::uuid_string_random().to_string(),
+                target,
+                direction: FirewallDirection::Outbound,
                 action,
                 protocol,
-                port: port_opt,
-                ip_cidr: ip_opt,
+                endpoint,
+                port: port_spec,
+                priority: 0,
                 enabled: true,
+                description: None,
             };
+
+            if let Err(err) = validate_firewall_rule(&rule) {
+                error_label_add.set_text(&format!("Error: {}", err));
+                error_label_add.set_visible(true);
+                return;
+            }
 
             let key = target_key_add.borrow().clone();
             let mut map = rules_add.borrow_mut();
@@ -924,20 +963,86 @@ impl FirewallView {
 
         // Check if blocked by rules
         let app_rules = rules.borrow();
+        let matches_rule = |r: &FirewallRule| {
+            if !r.enabled {
+                return false;
+            }
+            let direction_matches = matches!(
+                r.direction,
+                FirewallDirection::Outbound | FirewallDirection::Both
+            );
+            if !direction_matches {
+                return false;
+            }
+            // Check protocol
+            let proto_matches = r.protocol == FirewallProtocol::Both
+                || protocol == FirewallProtocol::Both
+                || r.protocol == protocol;
+            if !proto_matches {
+                return false;
+            }
+            // Check port
+            let port_matches = match &r.port {
+                FirewallPortSpec::Any => true,
+                FirewallPortSpec::Single(p) => *p == dest_port,
+                FirewallPortSpec::Range { start, end } => dest_port >= *start && dest_port <= *end,
+            };
+            if !port_matches {
+                return false;
+            }
+            // Check endpoint
+            match &r.endpoint {
+                FirewallEndpoint::Any => true,
+                FirewallEndpoint::Ip(ip) => {
+                    if let Ok(dest) = dest_ip.parse::<std::net::IpAddr>() {
+                        dest == *ip
+                    } else {
+                        false
+                    }
+                }
+                FirewallEndpoint::Cidr(cidr) => {
+                    if let Ok(dest) = dest_ip.parse::<std::net::IpAddr>() {
+                        match (dest, cidr) {
+                            (std::net::IpAddr::V4(v4), IpCidr::V4 { addr, prefix }) => {
+                                let ip_u32 = u32::from(v4);
+                                let subnet_u32 = u32::from(*addr);
+                                let mask = if *prefix == 0 {
+                                    0
+                                } else {
+                                    !0u32 << (32 - prefix)
+                                };
+                                (ip_u32 & mask) == (subnet_u32 & mask)
+                            }
+                            (std::net::IpAddr::V6(v6), IpCidr::V6 { addr, prefix }) => {
+                                let ip_u128 = u128::from(v6);
+                                let subnet_u128 = u128::from(*addr);
+                                let mask = if *prefix == 0 {
+                                    0
+                                } else {
+                                    !0u128 << (128 - prefix)
+                                };
+                                (ip_u128 & mask) == (subnet_u128 & mask)
+                            }
+                            _ => false,
+                        }
+                    } else {
+                        false
+                    }
+                }
+                FirewallEndpoint::Hostname(host) => dest_ip == host,
+            }
+        };
+
         let is_blocked = if let Some(global_rules) = app_rules.get("global") {
-            global_rules.iter().any(|r| {
-                r.enabled
-                    && r.action == FirewallAction::Block
-                    && (r.port.is_none() || r.port.as_deref() == Some(&dest_port.to_string()))
-            })
+            global_rules
+                .iter()
+                .any(|r| r.action == FirewallAction::Block && matches_rule(r))
         } else {
             false
         } || if let Some(target_rules) = app_rules.get(app_identity) {
-            target_rules.iter().any(|r| {
-                r.enabled
-                    && r.action == FirewallAction::Block
-                    && (r.port.is_none() || r.port.as_deref() == Some(&dest_port.to_string()))
-            })
+            target_rules
+                .iter()
+                .any(|r| r.action == FirewallAction::Block && matches_rule(r))
         } else {
             false
         };
@@ -1215,11 +1320,15 @@ mod tests {
     fn test_mock_rules_filtering_logic() {
         let rule_allow = FirewallRule {
             id: "1".to_string(),
+            target: FirewallTarget::Global,
+            direction: FirewallDirection::Outbound,
             action: FirewallAction::Allow,
             protocol: FirewallProtocol::Tcp,
-            port: Some("80".to_string()),
-            ip_cidr: Some("1.1.1.1".to_string()),
+            endpoint: FirewallEndpoint::Ip("1.1.1.1".parse().unwrap()),
+            port: FirewallPortSpec::Single(80),
+            priority: 0,
             enabled: true,
+            description: None,
         };
         assert!(rule_allow.enabled);
         assert_eq!(rule_allow.action, FirewallAction::Allow);

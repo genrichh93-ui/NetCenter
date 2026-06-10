@@ -30,6 +30,36 @@ impl fmt::Display for AppIdentity {
     }
 }
 
+impl std::str::FromStr for AppIdentity {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if let Some(id) = non_empty_suffix(s, "desktop://")? {
+            Ok(AppIdentity::DesktopId(id.to_string()))
+        } else if let Some(scope) = non_empty_suffix(s, "systemd://")? {
+            Ok(AppIdentity::SystemdScope(scope.to_string()))
+        } else if let Some(path) = non_empty_suffix(s, "cgroup:")? {
+            Ok(AppIdentity::CgroupPath(path.to_string()))
+        } else if let Some(path) = non_empty_suffix(s, "exe:")? {
+            Ok(AppIdentity::ExePath(path.to_string()))
+        } else if let Some(name) = non_empty_suffix(s, "proc:")? {
+            Ok(AppIdentity::ProcessName(name.to_string()))
+        } else {
+            Err(format!("Invalid AppIdentity format: {}", s))
+        }
+    }
+}
+
+fn non_empty_suffix<'a>(value: &'a str, prefix: &str) -> Result<Option<&'a str>, String> {
+    let Some(suffix) = value.strip_prefix(prefix) else {
+        return Ok(None);
+    };
+    if suffix.is_empty() {
+        return Err(format!("AppIdentity value for '{prefix}' cannot be empty"));
+    }
+    Ok(Some(suffix))
+}
+
 /// Identifier for a group of related processes.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct ProcessGroupId(pub String);

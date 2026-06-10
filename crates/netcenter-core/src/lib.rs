@@ -19,6 +19,9 @@ pub use diagnostics::{
 mod cleanup;
 pub use cleanup::*;
 
+pub mod firewall;
+pub use firewall::*;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -65,6 +68,39 @@ mod tests {
         .unwrap();
         assert_eq!(snapshot.upload_rate_bps, 0);
         assert_eq!(snapshot.download_rate_bps, 0);
+    }
+
+    #[test]
+    fn app_identity_display_round_trips_through_from_str() {
+        let identities = [
+            AppIdentity::DesktopId("google-chrome".to_string()),
+            AppIdentity::SystemdScope("app-example.scope".to_string()),
+            AppIdentity::CgroupPath("/user.slice/app-example.scope".to_string()),
+            AppIdentity::ExePath("/usr/bin/example".to_string()),
+            AppIdentity::ProcessName("example".to_string()),
+        ];
+
+        for identity in identities {
+            assert_eq!(
+                identity.to_string().parse::<AppIdentity>().unwrap(),
+                identity
+            );
+        }
+    }
+
+    #[test]
+    fn app_identity_from_str_rejects_empty_or_unknown_values() {
+        for value in [
+            "",
+            "chrome",
+            "desktop://",
+            "systemd://",
+            "cgroup:",
+            "exe:",
+            "proc:",
+        ] {
+            assert!(value.parse::<AppIdentity>().is_err(), "{value}");
+        }
     }
 
     fn diagnostics(state: DiagnosticState) -> ServiceDiagnostics {
