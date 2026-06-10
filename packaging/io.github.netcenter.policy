@@ -41,4 +41,16 @@
       <allow_active>auth_admin_keep</allow_active>
     </defaults>
   </action>
+
+  <action id="io.github.netcenter.modify-firewall">
+    <description>Modify network firewall rules</description>
+    <description xml:lang="de">Netzwerk-Firewallregeln ändern</description>
+    <message>Authentication is required to modify network firewall rules</message>
+    <message xml:lang="de">Legitimierung ist erforderlich, um Netzwerk-Firewallregeln zu ändern</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
 </policyconfig>

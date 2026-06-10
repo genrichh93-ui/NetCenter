@@ -4,7 +4,8 @@ use crate::application_enforcement::{
 use crate::applications::collect_application_state;
 use crate::bpf_backend::BpfBackend;
 use crate::dbus::authorization::{
-    authorize_cleanup_state, authorize_download_backend_change, authorize_rule_change,
+    authorize_cleanup_state, authorize_download_backend_change, authorize_firewall_change,
+    authorize_rule_change,
 };
 use crate::sampling::reconciliation::{
     ApplicationDownloadSignatureCache, ApplicationUploadSignatureCache, active_global_limit,
@@ -222,6 +223,57 @@ impl NetCenterManager {
                 .map_err(zbus::fdo::Error::Failed)?;
         retire_stale_application_download_redirect(&self.traffic_control, stale_interface);
         Ok(())
+    }
+
+    async fn persist_firewall_rule_json(
+        &self,
+        rule_json: String,
+    ) -> Result<bool, zbus::fdo::Error> {
+        let rule: netcenter_core::FirewallRule = serde_json::from_str(&rule_json).map_err(|e| {
+            zbus::fdo::Error::InvalidArgs(format!("invalid firewall rule format: {e}"))
+        })?;
+
+        netcenter_core::validate_firewall_rule(&rule).map_err(zbus::fdo::Error::InvalidArgs)?;
+
+        let mut state = self.state.lock().await;
+        if let Some(existing) = state
+            .firewall_rules
+            .iter_mut()
+            .find(|existing| existing.id == rule.id)
+        {
+            *existing = rule;
+        } else {
+            state.firewall_rules.push(rule);
+        }
+        state.save().map_err(zbus::fdo::Error::Failed)?;
+        Ok(true)
+    }
+
+    async fn remove_persisted_firewall_rule(
+        &self,
+        rule_id: String,
+    ) -> Result<bool, zbus::fdo::Error> {
+        let mut state = self.state.lock().await;
+        let Some(position) = state.firewall_rules.iter().position(|r| r.id == rule_id) else {
+            return Ok(false);
+        };
+        state.firewall_rules.remove(position);
+        state.save().map_err(zbus::fdo::Error::Failed)?;
+        Ok(true)
+    }
+
+    async fn set_persisted_firewall_rule_enabled(
+        &self,
+        rule_id: String,
+        enabled: bool,
+    ) -> Result<bool, zbus::fdo::Error> {
+        let mut state = self.state.lock().await;
+        let Some(rule) = state.firewall_rules.iter_mut().find(|r| r.id == rule_id) else {
+            return Ok(false);
+        };
+        rule.enabled = enabled;
+        state.save().map_err(zbus::fdo::Error::Failed)?;
+        Ok(true)
     }
 }
 
@@ -1027,6 +1079,76 @@ impl NetCenterManager {
         }
         Ok(true)
     }
+
+    async fn get_firewall_rules(&self) -> Result<String, zbus::fdo::Error> {
+        let state = self.state.lock().await;
+        serde_json::to_string(&state.firewall_rules).map_err(|e| {
+            zbus::fdo::Error::Failed(format!("failed to serialize firewall rules: {e}"))
+        })
+    }
+
+    async fn set_firewall_rule(
+        &self,
+        rule_json: String,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<bool, zbus::fdo::Error> {
+        authorize_firewall_change(&header)?;
+        self.persist_firewall_rule_json(rule_json).await
+    }
+
+    async fn remove_firewall_rule(
+        &self,
+        rule_id: String,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<bool, zbus::fdo::Error> {
+        authorize_firewall_change(&header)?;
+        self.remove_persisted_firewall_rule(rule_id).await
+    }
+
+    async fn set_firewall_rule_enabled(
+        &self,
+        rule_id: String,
+        enabled: bool,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<bool, zbus::fdo::Error> {
+        authorize_firewall_change(&header)?;
+        self.set_persisted_firewall_rule_enabled(rule_id, enabled)
+            .await
+    }
+
+    async fn get_firewall_status(&self) -> Result<String, zbus::fdo::Error> {
+        let state = self.state.lock().await;
+
+        let rule_statuses = state
+            .firewall_rules
+            .iter()
+            .map(|r| {
+                let rule_state = if !r.enabled {
+                    netcenter_core::FirewallRuleState::Inactive
+                } else {
+                    netcenter_core::FirewallRuleState::Unsupported
+                };
+                netcenter_core::FirewallRuleStatus {
+                    rule_id: r.id.clone(),
+                    state: rule_state,
+                    message: None,
+                }
+            })
+            .collect();
+
+        let status = netcenter_core::FirewallStatus {
+            enforcement_supported: false,
+            enforcement_enabled: state.firewall_enforcement_enabled,
+            active: false,
+            backend: "not implemented".to_string(),
+            rule_statuses,
+            message: Some("Firewall enforcement is not implemented yet.".to_string()),
+        };
+
+        serde_json::to_string(&status).map_err(|e| {
+            zbus::fdo::Error::Failed(format!("failed to serialize firewall status: {e}"))
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1263,6 +1385,8 @@ mod tests {
                 rules: Vec::new(),
                 enforcement_paused: false,
                 download_backend_mode: DownloadBackendMode::Ebpf,
+                firewall_rules: Vec::new(),
+                firewall_enforcement_enabled: false,
                 rules_path: PathBuf::from("/tmp/netcenter-test-status.json"),
             }));
 
@@ -1312,6 +1436,8 @@ mod tests {
                 rules: Vec::new(),
                 enforcement_paused: false,
                 download_backend_mode: DownloadBackendMode::Legacy,
+                firewall_rules: Vec::new(),
+                firewall_enforcement_enabled: false,
                 rules_path: PathBuf::from("/tmp/netcenter-test-status2.json"),
             }));
 
@@ -1647,5 +1773,273 @@ mod tests {
         assert!(report.findings.is_empty());
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_firewall_dbus_api() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("netcenter-test-fw-dbus-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let state_path = temp_dir.join("state.json");
+
+        let state = Arc::new(Mutex::new(DaemonState::load(state_path).unwrap()));
+        let tc = TrafficControl {
+            tc_binary: "true".to_string(),
+            ip_binary: "true".to_string(),
+            nft_binary: "true".to_string(),
+            bpf_download_enabled: false,
+            bpf_pin_dir: temp_dir.join("bpf_pin"),
+        };
+        let manager = NetCenterManager {
+            state: state.clone(),
+            application_enforcer: CgroupApplicationEnforcer,
+            application_upload_signature: Arc::new(std::sync::Mutex::new(None)),
+            application_download_signature: Arc::new(std::sync::Mutex::new(None)),
+            application_cache: Arc::new(std::sync::Mutex::new(ApplicationSnapshotCache::default())),
+            traffic_control: tc,
+            bpf_download_backend: None,
+            download_backend_status: DownloadBackendStatus {
+                configured_mode: DownloadBackendMode::Auto,
+                resolved_backend: ResolvedBackend::Legacy,
+                fallback_reason: None,
+                bpf_object_path: String::new(),
+                bpf_object_exists: false,
+                bpf_object_loaded: false,
+                restart_required: false,
+                environment_override_active: false,
+            },
+            startup_effective_mode: DownloadBackendMode::Auto,
+        };
+
+        // Create a dummy message to get a zbus::message::Header
+        let msg = zbus::message::Message::method("/io/github/netcenter/NetCenter1", "GetVersion")
+            .unwrap()
+            .build(&())
+            .unwrap();
+        let header = msg.header().clone();
+
+        // 1. GetFirewallStatus (Read-only, no auth check)
+        let status_str = manager.get_firewall_status().await.unwrap();
+        let status: netcenter_core::FirewallStatus = serde_json::from_str(&status_str).unwrap();
+        assert!(!status.enforcement_supported);
+        assert!(!status.enforcement_enabled);
+        assert!(!status.active);
+        assert_eq!(status.backend, "not implemented");
+        assert_eq!(
+            status.message.as_deref(),
+            Some("Firewall enforcement is not implemented yet.")
+        );
+
+        // 2. SetFirewallRule should fail with AccessDenied because authorize_firewall_change will fail (missing sender in header)
+        let rule = netcenter_core::FirewallRule {
+            id: "fw-rule-1".to_string(),
+            target: netcenter_core::FirewallTarget::Global,
+            direction: netcenter_core::FirewallDirection::Outbound,
+            action: netcenter_core::FirewallAction::Block,
+            protocol: netcenter_core::FirewallProtocol::Tcp,
+            endpoint: netcenter_core::FirewallEndpoint::Any,
+            port: netcenter_core::FirewallPortSpec::Single(443),
+            priority: 5,
+            enabled: true,
+            description: Some("Block outgoing HTTPS".to_string()),
+        };
+        let rule_json = serde_json::to_string(&rule).unwrap();
+        let set_res = manager
+            .set_firewall_rule(rule_json.clone(), header.clone())
+            .await;
+        assert!(matches!(set_res, Err(zbus::fdo::Error::AccessDenied(_))));
+
+        // 3. RemoveFirewallRule should fail with AccessDenied
+        let remove_res = manager
+            .remove_firewall_rule("fw-rule-1".to_string(), header.clone())
+            .await;
+        assert!(matches!(remove_res, Err(zbus::fdo::Error::AccessDenied(_))));
+
+        // 4. SetFirewallRuleEnabled should fail with AccessDenied
+        let enable_res = manager
+            .set_firewall_rule_enabled("fw-rule-1".to_string(), false, header.clone())
+            .await;
+        assert!(matches!(enable_res, Err(zbus::fdo::Error::AccessDenied(_))));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    fn firewall_test_rule(
+        id: &str,
+        action: netcenter_core::FirewallAction,
+        enabled: bool,
+    ) -> netcenter_core::FirewallRule {
+        netcenter_core::FirewallRule {
+            id: id.to_string(),
+            target: netcenter_core::FirewallTarget::Global,
+            direction: netcenter_core::FirewallDirection::Outbound,
+            action,
+            protocol: netcenter_core::FirewallProtocol::Tcp,
+            endpoint: netcenter_core::FirewallEndpoint::Any,
+            port: netcenter_core::FirewallPortSpec::Single(443),
+            priority: 5,
+            enabled,
+            description: Some("test firewall rule".to_string()),
+        }
+    }
+
+    fn firewall_test_manager(state_path: PathBuf) -> NetCenterManager {
+        let bpf_pin_dir = state_path
+            .parent()
+            .map(|parent| parent.join("bpf_pin"))
+            .unwrap_or_else(|| PathBuf::from("/tmp/netcenter-test-bpf-pin"));
+        let state = Arc::new(Mutex::new(DaemonState::load(state_path).unwrap()));
+        let tc = TrafficControl {
+            tc_binary: "true".to_string(),
+            ip_binary: "true".to_string(),
+            nft_binary: "true".to_string(),
+            bpf_download_enabled: false,
+            bpf_pin_dir,
+        };
+
+        NetCenterManager {
+            state,
+            application_enforcer: CgroupApplicationEnforcer,
+            application_upload_signature: Arc::new(std::sync::Mutex::new(None)),
+            application_download_signature: Arc::new(std::sync::Mutex::new(None)),
+            application_cache: Arc::new(std::sync::Mutex::new(ApplicationSnapshotCache::default())),
+            traffic_control: tc,
+            bpf_download_backend: None,
+            download_backend_status: DownloadBackendStatus {
+                configured_mode: DownloadBackendMode::Auto,
+                resolved_backend: ResolvedBackend::Legacy,
+                fallback_reason: None,
+                bpf_object_path: String::new(),
+                bpf_object_exists: false,
+                bpf_object_loaded: false,
+                restart_required: false,
+                environment_override_active: false,
+            },
+            startup_effective_mode: DownloadBackendMode::Auto,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_firewall_persistence_helpers_without_enforcement() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("netcenter-test-fw-persist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let state_path = temp_dir.join("state.json");
+        let manager = firewall_test_manager(state_path.clone());
+
+        let rule = firewall_test_rule("fw-rule-1", netcenter_core::FirewallAction::Block, true);
+        let rule_json = serde_json::to_string(&rule).unwrap();
+        assert!(manager.persist_firewall_rule_json(rule_json).await.unwrap());
+
+        let reloaded = DaemonState::load(state_path.clone()).unwrap();
+        assert_eq!(reloaded.firewall_rules, vec![rule.clone()]);
+
+        let second_rule =
+            firewall_test_rule("fw-rule-2", netcenter_core::FirewallAction::Block, true);
+        let second_rule_json = serde_json::to_string(&second_rule).unwrap();
+        assert!(
+            manager
+                .persist_firewall_rule_json(second_rule_json)
+                .await
+                .unwrap()
+        );
+
+        let replacement =
+            firewall_test_rule("fw-rule-1", netcenter_core::FirewallAction::Allow, true);
+        let replacement_json = serde_json::to_string(&replacement).unwrap();
+        assert!(
+            manager
+                .persist_firewall_rule_json(replacement_json)
+                .await
+                .unwrap()
+        );
+
+        let reloaded = DaemonState::load(state_path.clone()).unwrap();
+        assert_eq!(reloaded.firewall_rules.len(), 2);
+        assert_eq!(reloaded.firewall_rules[0].id, "fw-rule-1");
+        assert_eq!(reloaded.firewall_rules[1].id, "fw-rule-2");
+        assert_eq!(
+            reloaded.firewall_rules[0].action,
+            netcenter_core::FirewallAction::Allow
+        );
+
+        assert!(
+            manager
+                .set_persisted_firewall_rule_enabled("fw-rule-1".to_string(), false)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !manager
+                .set_persisted_firewall_rule_enabled("missing-rule".to_string(), false)
+                .await
+                .unwrap()
+        );
+
+        let status_json = manager.get_firewall_status().await.unwrap();
+        let status: netcenter_core::FirewallStatus = serde_json::from_str(&status_json).unwrap();
+        let fw_rule_1_status = status
+            .rule_statuses
+            .iter()
+            .find(|status| status.rule_id == "fw-rule-1")
+            .unwrap();
+        assert_eq!(
+            fw_rule_1_status.state,
+            netcenter_core::FirewallRuleState::Inactive
+        );
+
+        assert!(
+            manager
+                .set_persisted_firewall_rule_enabled("fw-rule-1".to_string(), true)
+                .await
+                .unwrap()
+        );
+        let status_json = manager.get_firewall_status().await.unwrap();
+        let status: netcenter_core::FirewallStatus = serde_json::from_str(&status_json).unwrap();
+        let fw_rule_1_status = status
+            .rule_statuses
+            .iter()
+            .find(|status| status.rule_id == "fw-rule-1")
+            .unwrap();
+        assert_eq!(
+            fw_rule_1_status.state,
+            netcenter_core::FirewallRuleState::Unsupported
+        );
+
+        let mut invalid_rule =
+            firewall_test_rule("fw-invalid", netcenter_core::FirewallAction::Block, true);
+        invalid_rule.port = netcenter_core::FirewallPortSpec::Single(0);
+        let invalid_rule_json = serde_json::to_string(&invalid_rule).unwrap();
+        let invalid_rule_result = manager.persist_firewall_rule_json(invalid_rule_json).await;
+        assert!(matches!(
+            invalid_rule_result,
+            Err(zbus::fdo::Error::InvalidArgs(_))
+        ));
+
+        let invalid_json_result = manager.persist_firewall_rule_json("{".to_string()).await;
+        assert!(matches!(
+            invalid_json_result,
+            Err(zbus::fdo::Error::InvalidArgs(_))
+        ));
+
+        assert!(
+            manager
+                .remove_persisted_firewall_rule("fw-rule-1".to_string())
+                .await
+                .unwrap()
+        );
+        assert!(
+            !manager
+                .remove_persisted_firewall_rule("fw-rule-1".to_string())
+                .await
+                .unwrap()
+        );
+        let reloaded = DaemonState::load(state_path).unwrap();
+        assert_eq!(reloaded.firewall_rules.len(), 1);
+        assert_eq!(reloaded.firewall_rules[0].id, "fw-rule-2");
+
+        let _ = std::fs::remove_dir_all(temp_dir);
     }
 }

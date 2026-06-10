@@ -146,6 +146,16 @@ pub struct FirewallRuleStatus {
     pub message: Option<String>,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct FirewallStatus {
+    pub enforcement_supported: bool,
+    pub enforcement_enabled: bool,
+    pub active: bool,
+    pub backend: String,
+    pub rule_statuses: Vec<FirewallRuleStatus>,
+    pub message: Option<String>,
+}
+
 fn validate_hostname(host: &str) -> Result<(), String> {
     if host.is_empty() {
         return Err("Hostname is empty".to_string());

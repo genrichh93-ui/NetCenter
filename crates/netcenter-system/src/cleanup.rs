@@ -1,5 +1,6 @@
 use netcenter_core::{CleanupReport, CleanupStep, CleanupStepState};
-use std::process::Command;
+use std::process::{Command, Output};
+use std::time::Duration;
 
 pub struct CleanupConfig {
     pub tc: String,
@@ -269,7 +270,7 @@ pub fn run_cleanup_netcenter_logic(interface: &str, config: &CleanupConfig) -> C
 }
 
 fn command_output(command: &str, args: &[&str]) -> Result<String, String> {
-    match Command::new(command).args(args).output() {
+    match run_command(command, args) {
         Ok(output) if output.status.success() => {
             Ok(String::from_utf8_lossy(&output.stdout).into_owned())
         }
@@ -279,7 +280,7 @@ fn command_output(command: &str, args: &[&str]) -> Result<String, String> {
 }
 
 fn run_mutation(command: &str, args: &[&str]) -> (CleanupStepState, String) {
-    match Command::new(command).args(args).output() {
+    match run_command(command, args) {
         Ok(output) if output.status.success() => (CleanupStepState::Removed, "removed".to_string()),
         Ok(output) => {
             let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
@@ -316,6 +317,21 @@ fn run_mutation(command: &str, args: &[&str]) -> (CleanupStepState, String) {
     }
 }
 
+fn run_command(command: &str, args: &[&str]) -> Result<Output, std::io::Error> {
+    const TEXT_FILE_BUSY: i32 = 26;
+
+    for attempt in 0..3 {
+        match Command::new(command).args(args).output() {
+            Err(error) if error.raw_os_error() == Some(TEXT_FILE_BUSY) && attempt < 2 => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+
+    Command::new(command).args(args).output()
+}
+
 pub fn is_absent_error(stderr: &str) -> bool {
     stderr.contains("cannot find")
         || stderr.contains("no such")
@@ -344,6 +360,7 @@ mod tests {
     use super::*;
     use netcenter_core::CleanupStepState;
     use std::fs;
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
@@ -516,9 +533,9 @@ mod tests {
 
         let script_path = temp_dir.join("fake-tc");
         let args_path = tc_args.display();
-        fs::write(
+        write_executable_script(
             &script_path,
-            format!(
+            &format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{args_path}'\n\
                  case \"$*\" in\n\
                    *filter\\ show*) exit 0 ;;\n\
@@ -527,25 +544,17 @@ mod tests {
                    *qdisc\\ del\\ dev\\ wlan0*) echo 'Error: Invalid handle.' >&2 ; exit 1 ;;\n\
                  esac\nexit 0\n"
             ),
-        )
-        .unwrap();
-        let mut permissions = fs::metadata(&script_path).unwrap().permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&script_path, permissions).unwrap();
+        );
 
         let script_path = temp_dir.join("fake-ip");
         let args_path = ip_args.display();
-        fs::write(
+        write_executable_script(
             &script_path,
-            format!(
+            &format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{args_path}'\n\
                  echo 'Cannot find device' >&2 ; exit 1\n"
             ),
-        )
-        .unwrap();
-        let mut permissions = fs::metadata(&script_path).unwrap().permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&script_path, permissions).unwrap();
+        );
 
         let bpftool_path = make_fake_bpftool(&temp_dir, &bpftool_args, "", "");
 
@@ -714,16 +723,12 @@ mod tests {
 
         let fake_tc_path = temp_dir.join("fake-tc");
         let args_path = tc_args.display();
-        fs::write(
+        write_executable_script(
             &fake_tc_path,
-            format!(
+            &format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{args_path}'\necho 'Device or resource busy' >&2 ; exit 1\n"
             ),
-        )
-        .unwrap();
-        let mut permissions = fs::metadata(&fake_tc_path).unwrap().permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&fake_tc_path, permissions).unwrap();
+        );
 
         let ip_path = make_fake_ip(&temp_dir, &ip_args);
         let bpftool_path = make_fake_bpftool(&temp_dir, &bpftool_args, "", "");
@@ -763,20 +768,16 @@ mod tests {
 
         let fake_tc_path = temp_dir.join("fake-tc");
         let args_path = tc_args.display();
-        fs::write(
+        write_executable_script(
             &fake_tc_path,
-            format!(
+            &format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{args_path}'\n\
                  case \"$*\" in\n\
                    *filter\\ show*) exit 0 ;;\n\
                  esac\n\
                  echo 'RTNETLINK answers: Operation not permitted' >&2 ; exit 1\n"
             ),
-        )
-        .unwrap();
-        let mut permissions = fs::metadata(&fake_tc_path).unwrap().permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&fake_tc_path, permissions).unwrap();
+        );
 
         let ip_path = make_fake_ip(&temp_dir, &ip_args);
         let bpftool_path = make_fake_bpftool(&temp_dir, &bpftool_args, "", "");
@@ -811,33 +812,25 @@ mod tests {
         let script_path = temp_dir.join("fake-tc");
         let args_path = args_file.display();
         let escaped_stdout = filter_show_stdout.replace('\'', "'\\''");
-        fs::write(
+        write_executable_script(
             &script_path,
-            format!(
+            &format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{args_path}'\n\
                  case \"$*\" in\n\
                    *filter\\ show*) printf '%s\\n' '{escaped_stdout}' ;;\n\
                  esac\nexit 0\n"
             ),
-        )
-        .unwrap();
-        let mut permissions = fs::metadata(&script_path).unwrap().permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&script_path, permissions).unwrap();
+        );
         script_path.to_string_lossy().into_owned()
     }
 
     fn make_fake_ip(temp_dir: &Path, args_file: &Path) -> String {
         let script_path = temp_dir.join("fake-ip");
         let args_path = args_file.display();
-        fs::write(
+        write_executable_script(
             &script_path,
-            format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{args_path}'\nexit 0\n"),
-        )
-        .unwrap();
-        let mut permissions = fs::metadata(&script_path).unwrap().permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&script_path, permissions).unwrap();
+            &format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{args_path}'\nexit 0\n"),
+        );
         script_path.to_string_lossy().into_owned()
     }
 
@@ -851,20 +844,29 @@ mod tests {
         let args_path = args_file.display();
         let escaped_cgroup = cgroup_show_stdout.replace('\'', "'\\''");
         let escaped_net = net_show_stdout.replace('\'', "'\\''");
-        fs::write(
+        write_executable_script(
             &script_path,
-            format!(
+            &format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{args_path}'\n\
                  case \"$*\" in\n\
                    *cgroup\\ show*) printf '%s\\n' '{escaped_cgroup}' ;;\n\
                    *net\\ show*) printf '%s\\n' '{escaped_net}' ;;\n\
                  esac\nexit 0\n"
             ),
-        )
-        .unwrap();
-        let mut permissions = fs::metadata(&script_path).unwrap().permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&script_path, permissions).unwrap();
+        );
         script_path.to_string_lossy().into_owned()
+    }
+
+    fn write_executable_script(script_path: &Path, content: &str) {
+        let temp_path = script_path.with_extension("tmp");
+        {
+            let mut file = fs::File::create(&temp_path).unwrap();
+            file.write_all(content.as_bytes()).unwrap();
+            file.sync_all().unwrap();
+        }
+        let mut permissions = fs::metadata(&temp_path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&temp_path, permissions).unwrap();
+        fs::rename(&temp_path, script_path).unwrap();
     }
 }

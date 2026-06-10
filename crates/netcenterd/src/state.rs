@@ -1,4 +1,4 @@
-use netcenter_core::{Direction, DownloadBackendMode, LimitMode, Rule, RuleTarget};
+use netcenter_core::{Direction, DownloadBackendMode, FirewallRule, LimitMode, Rule, RuleTarget};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::PathBuf;
@@ -13,25 +13,37 @@ pub struct PersistentState {
     pub enforcement_paused: bool,
     #[serde(default)]
     pub download_backend_mode: DownloadBackendMode,
+    #[serde(default)]
+    pub firewall_rules: Vec<FirewallRule>,
+    #[serde(default)]
+    pub firewall_enforcement_enabled: bool,
 }
 
 pub struct DaemonState {
     pub rules: Vec<Rule>,
     pub enforcement_paused: bool,
     pub download_backend_mode: DownloadBackendMode,
+    pub firewall_rules: Vec<FirewallRule>,
+    pub firewall_enforcement_enabled: bool,
     pub rules_path: PathBuf,
 }
 
 impl DaemonState {
     pub fn load(path: PathBuf) -> Result<Self, String> {
-        let (rules, enforcement_paused, download_backend_mode) = if path.exists() {
+        let (
+            rules,
+            enforcement_paused,
+            download_backend_mode,
+            firewall_rules,
+            firewall_enforcement_enabled,
+        ) = if path.exists() {
             let content = fs::read_to_string(&path)
                 .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
             let trimmed = content.trim();
             if trimmed.starts_with('[') {
                 let rules: Vec<Rule> = serde_json::from_str(trimmed)
                     .map_err(|e| format!("failed to parse legacy rules {}: {e}", path.display()))?;
-                (rules, false, DownloadBackendMode::Auto)
+                (rules, false, DownloadBackendMode::Auto, Vec::new(), false)
             } else {
                 let state: PersistentState = serde_json::from_str(trimmed)
                     .map_err(|e| format!("failed to parse state {}: {e}", path.display()))?;
@@ -39,16 +51,26 @@ impl DaemonState {
                     state.rules,
                     state.enforcement_paused,
                     state.download_backend_mode,
+                    state.firewall_rules,
+                    state.firewall_enforcement_enabled,
                 )
             }
         } else {
-            (Vec::new(), false, DownloadBackendMode::Auto)
+            (
+                Vec::new(),
+                false,
+                DownloadBackendMode::Auto,
+                Vec::new(),
+                false,
+            )
         };
 
         Ok(Self {
             rules,
             enforcement_paused,
             download_backend_mode,
+            firewall_rules,
+            firewall_enforcement_enabled,
             rules_path: path,
         })
     }
@@ -65,6 +87,8 @@ impl DaemonState {
             rules: self.rules.clone(),
             enforcement_paused: self.enforcement_paused,
             download_backend_mode: self.download_backend_mode,
+            firewall_rules: self.firewall_rules.clone(),
+            firewall_enforcement_enabled: self.firewall_enforcement_enabled,
         };
         let json = serde_json::to_vec_pretty(&state)
             .map_err(|e| format!("failed to serialize state: {e}"))?;
@@ -310,6 +334,8 @@ mod tests {
             rules: vec![rule.clone()],
             enforcement_paused: false,
             download_backend_mode: DownloadBackendMode::Auto,
+            firewall_rules: Vec::new(),
+            firewall_enforcement_enabled: false,
             rules_path: path.clone(),
         };
         state.save().unwrap();
@@ -384,6 +410,8 @@ mod tests {
             rules: Vec::new(),
             enforcement_paused: false,
             download_backend_mode: DownloadBackendMode::Legacy,
+            firewall_rules: Vec::new(),
+            firewall_enforcement_enabled: false,
             rules_path: path.clone(),
         };
         state.save().unwrap();
@@ -433,6 +461,8 @@ mod tests {
             rules: vec![rule.clone()],
             enforcement_paused: true,
             download_backend_mode: DownloadBackendMode::Auto,
+            firewall_rules: Vec::new(),
+            firewall_enforcement_enabled: false,
             rules_path: path.clone(),
         };
         state.save().unwrap();
@@ -451,6 +481,183 @@ mod tests {
         assert_eq!(reloaded.rules[0].id, "global-upload");
         assert!(reloaded.enforcement_paused);
         assert_eq!(reloaded.download_backend_mode, DownloadBackendMode::Ebpf);
+
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_firewall_state_loading_and_saving() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "netcenter-test-firewall-state-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let path = temp_dir.join("rules_test.json");
+
+        // 1. Old state file without firewall fields loads with empty vec & false
+        let old_state = r#"{"rules":[],"enforcement_paused":true,"download_backend_mode":"Auto"}"#;
+        std::fs::write(&path, old_state).unwrap();
+        let loaded = DaemonState::load(path.clone()).unwrap();
+        assert!(loaded.firewall_rules.is_empty());
+        assert!(!loaded.firewall_enforcement_enabled);
+        assert!(loaded.enforcement_paused);
+        assert_eq!(loaded.download_backend_mode, DownloadBackendMode::Auto);
+
+        // 2. Legacy array state loads with empty firewall fields
+        let legacy_array = r#"[{"id":"global-upload","target":"Global","direction":"Upload","limit":{"Rate":{"bytes_per_second":1000,"burst_bytes":null}},"priority":100,"enabled":true}]"#;
+        std::fs::write(&path, legacy_array).unwrap();
+        let loaded_legacy = DaemonState::load(path.clone()).unwrap();
+        assert_eq!(loaded_legacy.rules.len(), 1);
+        assert!(loaded_legacy.firewall_rules.is_empty());
+        assert!(!loaded_legacy.firewall_enforcement_enabled);
+
+        // 3. Save firewall rules and firewall_enforcement_enabled and reload them
+        let f_rule = netcenter_core::FirewallRule {
+            id: "fw-rule-1".to_string(),
+            target: netcenter_core::FirewallTarget::Global,
+            direction: netcenter_core::FirewallDirection::Outbound,
+            action: netcenter_core::FirewallAction::Block,
+            protocol: netcenter_core::FirewallProtocol::Tcp,
+            endpoint: netcenter_core::FirewallEndpoint::Any,
+            port: netcenter_core::FirewallPortSpec::Single(443),
+            priority: 5,
+            enabled: true,
+            description: Some("Block outgoing HTTPS".to_string()),
+        };
+
+        let state_to_save = DaemonState {
+            rules: loaded_legacy.rules.clone(),
+            enforcement_paused: true,
+            download_backend_mode: DownloadBackendMode::Ebpf,
+            firewall_rules: vec![f_rule.clone()],
+            firewall_enforcement_enabled: true,
+            rules_path: path.clone(),
+        };
+        state_to_save.save().unwrap();
+
+        let reloaded = DaemonState::load(path.clone()).unwrap();
+        assert_eq!(reloaded.rules.len(), 1);
+        assert_eq!(reloaded.rules[0].id, "global-upload");
+        assert!(reloaded.enforcement_paused);
+        assert_eq!(reloaded.download_backend_mode, DownloadBackendMode::Ebpf);
+        assert_eq!(reloaded.firewall_rules.len(), 1);
+        assert_eq!(reloaded.firewall_rules[0].id, "fw-rule-1");
+        assert!(reloaded.firewall_enforcement_enabled);
+
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_firewall_rule_mutations_and_validation() {
+        use netcenter_core::{
+            FirewallAction, FirewallDirection, FirewallEndpoint, FirewallPortSpec,
+            FirewallProtocol, FirewallRule, FirewallTarget, validate_firewall_rule,
+        };
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "netcenter-test-fw-mutations-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let path = temp_dir.join("rules_test.json");
+
+        let mut state = DaemonState::load(path.clone()).unwrap();
+
+        // 1. Valid rule is accepted
+        let rule_valid = FirewallRule {
+            id: "fw-rule-1".to_string(),
+            target: FirewallTarget::Global,
+            direction: FirewallDirection::Outbound,
+            action: FirewallAction::Block,
+            protocol: FirewallProtocol::Tcp,
+            endpoint: FirewallEndpoint::Any,
+            port: FirewallPortSpec::Single(80),
+            priority: 0,
+            enabled: true,
+            description: None,
+        };
+        assert!(validate_firewall_rule(&rule_valid).is_ok());
+
+        // 2. Invalid rule is rejected (empty ID or port 0)
+        let rule_invalid = FirewallRule {
+            id: "".to_string(),
+            target: FirewallTarget::Global,
+            direction: FirewallDirection::Outbound,
+            action: FirewallAction::Block,
+            protocol: FirewallProtocol::Tcp,
+            endpoint: FirewallEndpoint::Any,
+            port: FirewallPortSpec::Single(0),
+            priority: 0,
+            enabled: true,
+            description: None,
+        };
+        assert!(validate_firewall_rule(&rule_invalid).is_err());
+
+        // 3. Add valid rule
+        state.firewall_rules.push(rule_valid.clone());
+        state.save().unwrap();
+        assert_eq!(state.firewall_rules.len(), 1);
+
+        // 4. Duplicate ID replaces existing rule (logic check)
+        let rule_dup = FirewallRule {
+            id: "fw-rule-1".to_string(),
+            target: FirewallTarget::Global,
+            direction: FirewallDirection::Outbound,
+            action: FirewallAction::Allow, // change action
+            protocol: FirewallProtocol::Tcp,
+            endpoint: FirewallEndpoint::Any,
+            port: FirewallPortSpec::Single(80),
+            priority: 0,
+            enabled: true,
+            description: None,
+        };
+        state
+            .firewall_rules
+            .retain(|existing| existing.id != rule_dup.id);
+        state.firewall_rules.push(rule_dup.clone());
+        state.save().unwrap();
+        assert_eq!(state.firewall_rules.len(), 1);
+        assert_eq!(state.firewall_rules[0].action, FirewallAction::Allow);
+
+        // 5. Toggle existing rule changes enabled
+        let rule_to_toggle_id = "fw-rule-1";
+        if let Some(r) = state
+            .firewall_rules
+            .iter_mut()
+            .find(|r| r.id == rule_to_toggle_id)
+        {
+            r.enabled = false;
+        }
+        state.save().unwrap();
+        let loaded = DaemonState::load(path.clone()).unwrap();
+        assert_eq!(loaded.firewall_rules.len(), 1);
+        assert!(!loaded.firewall_rules[0].enabled);
+
+        // 6. Remove existing rule -> true (logic check)
+        let remove_id = "fw-rule-1";
+        let existed = if let Some(pos) = state.firewall_rules.iter().position(|r| r.id == remove_id)
+        {
+            state.firewall_rules.remove(pos);
+            true
+        } else {
+            false
+        };
+        assert!(existed);
+        state.save().unwrap();
+
+        // 7. Remove missing rule -> false
+        let remove_missing_id = "fw-rule-missing";
+        let existed_missing = if let Some(pos) = state
+            .firewall_rules
+            .iter()
+            .position(|r| r.id == remove_missing_id)
+        {
+            state.firewall_rules.remove(pos);
+            true
+        } else {
+            false
+        };
+        assert!(!existed_missing);
 
         let _ = std::fs::remove_dir_all(temp_dir);
     }

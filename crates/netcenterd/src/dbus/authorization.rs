@@ -5,9 +5,14 @@ pub(crate) const MODIFY_RULES_ACTION_ID: &str = "io.github.netcenter.modify-rule
 pub(crate) const MODIFY_DOWNLOAD_BACKEND_ACTION_ID: &str =
     "io.github.netcenter.modify-download-backend";
 pub(crate) const CLEANUP_STATE_ACTION_ID: &str = "io.github.netcenter.cleanup-state";
+pub(crate) const MODIFY_FIREWALL_ACTION_ID: &str = "io.github.netcenter.modify-firewall";
 
 pub(crate) fn authorize_rule_change(header: &Header<'_>) -> Result<(), zbus::fdo::Error> {
     authorize_action(header, MODIFY_RULES_ACTION_ID)
+}
+
+pub(crate) fn authorize_firewall_change(header: &Header<'_>) -> Result<(), zbus::fdo::Error> {
+    authorize_action(header, MODIFY_FIREWALL_ACTION_ID)
 }
 
 pub(crate) fn authorize_download_backend_change(
