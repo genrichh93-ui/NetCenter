@@ -14,6 +14,7 @@ pub(crate) enum UiMessage {
     BackendRestartRequested(Result<(), String>),
     DiagnosticsResult(Result<String, String>),
     CleanupResult(Result<String, String>),
+    FirewallMutation(Result<String, String>),
 }
 
 pub(crate) fn request_snapshot(sender: mpsc::Sender<UiMessage>) {
@@ -22,6 +23,40 @@ pub(crate) fn request_snapshot(sender: mpsc::Sender<UiMessage>) {
             runtime.block_on(crate::client::snapshot::fetch_snapshot()),
         ))
     });
+}
+
+pub(crate) fn save_firewall_rule(
+    sender: mpsc::Sender<UiMessage>,
+    rule: netcenter_core::FirewallRule,
+) {
+    run_async_firewall(sender, move |runtime| {
+        UiMessage::FirewallMutation(runtime.block_on(operations::save_firewall_rule(rule)))
+    });
+}
+
+pub(crate) fn remove_firewall_rule(sender: mpsc::Sender<UiMessage>, rule_id: String) {
+    run_async_firewall(sender, move |runtime| {
+        UiMessage::FirewallMutation(runtime.block_on(operations::remove_firewall_rule(rule_id)))
+    });
+}
+
+pub(crate) fn set_firewall_rule_enabled(
+    sender: mpsc::Sender<UiMessage>,
+    rule_id: String,
+    enabled: bool,
+) {
+    run_async_firewall(sender, move |runtime| {
+        UiMessage::FirewallMutation(
+            runtime.block_on(operations::set_firewall_rule_enabled(rule_id, enabled)),
+        )
+    });
+}
+
+fn run_async_firewall(
+    sender: mpsc::Sender<UiMessage>,
+    operation: impl FnOnce(&tokio::runtime::Runtime) -> UiMessage + Send + 'static,
+) {
+    run_async_with_fallback(sender, UiMessage::FirewallMutation, operation);
 }
 
 pub(crate) fn apply_global_limits(

@@ -1,5 +1,5 @@
 use super::proxy::manager_proxy;
-use netcenter_core::{AppIdentity, Direction, LimitMode, Rule, RuleTarget};
+use netcenter_core::{AppIdentity, Direction, FirewallRule, LimitMode, Rule, RuleTarget};
 use std::time::Duration;
 
 pub(crate) const GLOBAL_UPLOAD_RULE_ID: &str = "global-upload";
@@ -18,6 +18,9 @@ pub(crate) fn application_rule_id(identity: &AppIdentity, direction: Direction) 
 
 fn user_facing_error(error: impl std::fmt::Display) -> String {
     let message = error.to_string();
+    if message.contains("authorization denied") || message.contains("AccessDenied") {
+        return "Authentication failed or was denied.".to_string();
+    }
     if message.contains(
         "application upload limits cannot be enabled while a global upload limit is active",
     ) {
@@ -29,6 +32,50 @@ fn user_facing_error(error: impl std::fmt::Display) -> String {
         return "Global upload limits cannot be enabled while application upload limits are active. Disable application upload limits first.".to_string();
     }
     message
+}
+
+pub(crate) async fn save_firewall_rule(rule: FirewallRule) -> Result<String, String> {
+    netcenter_core::validate_firewall_rule(&rule)?;
+    let rule_json = serde_json::to_string(&rule).map_err(|error| error.to_string())?;
+    let proxy = manager_proxy().await?;
+    proxy
+        .set_firewall_rule(&rule_json)
+        .await
+        .map_err(user_facing_error)?;
+    Ok("Saved firewall rule.".to_string())
+}
+
+pub(crate) async fn remove_firewall_rule(rule_id: String) -> Result<String, String> {
+    let proxy = manager_proxy().await?;
+    if proxy
+        .remove_firewall_rule(&rule_id)
+        .await
+        .map_err(user_facing_error)?
+    {
+        Ok("Removed firewall rule.".to_string())
+    } else {
+        Ok("Firewall rule was already removed.".to_string())
+    }
+}
+
+pub(crate) async fn set_firewall_rule_enabled(
+    rule_id: String,
+    enabled: bool,
+) -> Result<String, String> {
+    let proxy = manager_proxy().await?;
+    if proxy
+        .set_firewall_rule_enabled(&rule_id, enabled)
+        .await
+        .map_err(user_facing_error)?
+    {
+        Ok(if enabled {
+            "Enabled firewall rule.".to_string()
+        } else {
+            "Disabled firewall rule.".to_string()
+        })
+    } else {
+        Err("Firewall rule not found.".to_string())
+    }
 }
 
 pub(crate) async fn set_global_limits(

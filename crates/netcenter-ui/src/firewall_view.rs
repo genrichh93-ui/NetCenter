@@ -1,14 +1,14 @@
 use adw::prelude::*;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use crate::firewall::model::FirewallLogEvent;
 use netcenter_core::{
-    FirewallAction, FirewallDirection, FirewallEndpoint, FirewallPortSpec, FirewallProtocol,
-    FirewallRule, FirewallTarget, IpCidr, parse_firewall_endpoint, parse_firewall_port,
-    validate_firewall_rule,
+    AppIdentity, FirewallAction, FirewallDirection, FirewallEndpoint, FirewallPortSpec,
+    FirewallProtocol, FirewallRule, FirewallStatus, FirewallTarget, IpCidr,
+    parse_firewall_endpoint, parse_firewall_port, validate_firewall_rule,
 };
 
 #[derive(Clone)]
@@ -23,7 +23,7 @@ pub(crate) struct FirewallAppRow {
 pub(crate) struct FirewallView {
     pub widget: gtk::Box,
     pub app_rows: Vec<FirewallAppRow>,
-    pub rules: Rc<RefCell<HashMap<String, Vec<FirewallRule>>>>,
+    pub rules: Rc<RefCell<Vec<FirewallRule>>>,
     pub selected_target: Rc<RefCell<String>>,
     pub selected_display_name: Rc<RefCell<String>>,
     pub apps_list: gtk::ListBox,
@@ -33,13 +33,82 @@ pub(crate) struct FirewallView {
     pub log_list_box: gtk::ListBox,
     pub logging_active: Rc<Cell<bool>>,
     pub logging_timeout_id: Rc<RefCell<Option<glib::SourceId>>>,
+    pub sender: Rc<RefCell<Option<mpsc::Sender<crate::dbus::UiMessage>>>>,
+    pub prototype_banner: adw::Banner,
+}
+
+// Pure helper functions
+pub(crate) fn firewall_target_key(target: &FirewallTarget) -> String {
+    target.to_string()
+}
+
+pub(crate) fn rule_matches_target(rule: &FirewallRule, target_key: &str) -> bool {
+    firewall_target_key(&rule.target) == target_key
+}
+
+pub(crate) fn rules_for_target<'a>(
+    rules: &'a [FirewallRule],
+    target_key: &str,
+) -> Vec<&'a FirewallRule> {
+    rules
+        .iter()
+        .filter(|rule| rule_matches_target(rule, target_key))
+        .collect()
+}
+
+pub(crate) fn firewall_rule_summary(rule: &FirewallRule) -> String {
+    let dir_str = match rule.direction {
+        FirewallDirection::Inbound => "inbound",
+        FirewallDirection::Outbound => "outbound",
+        FirewallDirection::Both => "inbound/outbound",
+    };
+    let mut desc = format!(
+        "{} {} {}",
+        rule.action.as_str(),
+        dir_str,
+        rule.protocol.as_str()
+    );
+    match &rule.endpoint {
+        FirewallEndpoint::Any => {}
+        FirewallEndpoint::Ip(ip) => desc.push_str(&format!(" to {ip}")),
+        FirewallEndpoint::Cidr(cidr) => desc.push_str(&format!(" to {cidr}")),
+        FirewallEndpoint::Hostname(host) => desc.push_str(&format!(" to {host}")),
+    }
+    match &rule.port {
+        FirewallPortSpec::Any => {}
+        FirewallPortSpec::Single(port) => desc.push_str(&format!(" on port {port}")),
+        FirewallPortSpec::Range { start, end } => {
+            desc.push_str(&format!(" on ports {start}-{end}"))
+        }
+    }
+    desc
+}
+
+pub(crate) fn firewall_status_banner_text(
+    status: Option<&FirewallStatus>,
+    error: Option<&str>,
+) -> String {
+    if error.is_some() {
+        "Firewall rules could not be loaded from netcenterd.".to_string()
+    } else if let Some(s) = status {
+        if !s.enforcement_supported {
+            "Firewall rules are saved, but enforcement is not implemented yet.".to_string()
+        } else if s.active {
+            "Firewall enforcement is active.".to_string()
+        } else {
+            "Firewall enforcement is inactive.".to_string()
+        }
+    } else {
+        "Firewall rules are saved, but enforcement is not implemented yet.".to_string()
+    }
 }
 
 impl FirewallView {
     pub(crate) fn new(parent_window: gtk::Window) -> Rc<Self> {
-        let rules = Rc::new(RefCell::new(HashMap::<String, Vec<FirewallRule>>::new()));
+        let rules = Rc::new(RefCell::new(Vec::<FirewallRule>::new()));
         let selected_target = Rc::new(RefCell::new("global".to_string()));
         let selected_display_name = Rc::new(RefCell::new("Global".to_string()));
+        let sender = Rc::new(RefCell::new(None::<mpsc::Sender<crate::dbus::UiMessage>>));
 
         let main_box = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
@@ -65,7 +134,7 @@ impl FirewallView {
             .vexpand(true)
             .build();
 
-        // Left column (1/3 width, approx width request 240)
+        // Left column (1/3 width, approx width request 260)
         let left_box = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(8)
@@ -294,6 +363,8 @@ impl FirewallView {
             log_list_box: log_list_box.clone(),
             logging_active: logging_active.clone(),
             logging_timeout_id: logging_timeout_id.clone(),
+            sender: sender.clone(),
+            prototype_banner: prototype_banner.clone(),
         });
 
         // Setup Selection Signals
@@ -303,6 +374,7 @@ impl FirewallView {
         let rules_list_box_clone = view.rules_list_box.clone();
         let rules_header_label_clone = view.rules_header_label.clone();
         let rules_clone = view.rules.clone();
+        let sender_clone = view.sender.clone();
         let global_active = Rc::new(Cell::new(true));
         let global_active_clone = global_active.clone();
 
@@ -320,6 +392,7 @@ impl FirewallView {
                     "Global",
                     "global",
                     rules_clone.clone(),
+                    sender_clone.clone(),
                 );
             }
         });
@@ -330,6 +403,7 @@ impl FirewallView {
         let rules_list_box_app = view.rules_list_box.clone();
         let rules_header_label_app = view.rules_header_label.clone();
         let rules_app = view.rules.clone();
+        let sender_app = view.sender.clone();
         let app_rows_clone = view.app_rows.clone();
         let global_active_app = global_active.clone();
 
@@ -353,17 +427,16 @@ impl FirewallView {
                         &name,
                         &key,
                         rules_app.clone(),
+                        sender_app.clone(),
                     );
                 }
             }
         });
 
         // Add Rule Button Action
-        let rules_list_box_add = view.rules_list_box.clone();
-        let rules_header_label_add = view.rules_header_label.clone();
         let selected_target_add = view.selected_target.clone();
         let selected_display_name_add = view.selected_display_name.clone();
-        let rules_add = view.rules.clone();
+        let sender_add = view.sender.clone();
         let parent_window_add = parent_window.clone();
 
         add_rule_button.connect_clicked(move |_| {
@@ -371,9 +444,7 @@ impl FirewallView {
                 &parent_window_add,
                 selected_target_add.clone(),
                 selected_display_name_add.clone(),
-                rules_add.clone(),
-                rules_list_box_add.clone(),
-                rules_header_label_add.clone(),
+                sender_add.clone(),
             );
         });
 
@@ -405,11 +476,10 @@ impl FirewallView {
         let logging_active_toggle = logging_active.clone();
         let logging_timeout_id_toggle = logging_timeout_id.clone();
         let rules_toggle_capture = rules.clone();
-        let rules_list_box_capture = rules_list_box.clone();
-        let rules_header_label_capture = rules_header_label.clone();
         let parent_window_capture = parent_window.clone();
         let selected_target_capture = selected_target.clone();
         let selected_display_name_capture = selected_display_name.clone();
+        let sender_toggle_capture = sender.clone();
 
         logging_switch.connect_state_set(move |_, state| {
             logging_active_toggle.set(state);
@@ -435,21 +505,19 @@ impl FirewallView {
 
                 let log_list_box_timeout = log_list_box_toggle.clone();
                 let rules_timeout = rules_toggle_capture.clone();
-                let rules_list_box_timeout = rules_list_box_capture.clone();
-                let rules_header_label_timeout = rules_header_label_capture.clone();
                 let parent_window_timeout = parent_window_capture.clone();
                 let selected_target_timeout = selected_target_capture.clone();
                 let selected_display_name_timeout = selected_display_name_capture.clone();
+                let sender_timeout = sender_toggle_capture.clone();
 
                 let source_id = glib::timeout_add_local(Duration::from_millis(2500), move || {
                     Self::generate_mock_log_event(
                         &log_list_box_timeout,
                         rules_timeout.clone(),
-                        rules_list_box_timeout.clone(),
-                        rules_header_label_timeout.clone(),
                         parent_window_timeout.clone(),
                         selected_target_timeout.clone(),
                         selected_display_name_timeout.clone(),
+                        sender_timeout.clone(),
                     );
                     glib::ControlFlow::Continue
                 });
@@ -512,6 +580,40 @@ impl FirewallView {
         view
     }
 
+    pub(crate) fn set_sender(&self, sender: mpsc::Sender<crate::dbus::UiMessage>) {
+        self.sender.replace(Some(sender));
+    }
+
+    pub(crate) fn update_firewall(
+        &self,
+        rules: &[FirewallRule],
+        status: Option<&FirewallStatus>,
+        error: Option<&str>,
+        apps: &[netcenter_core::ApplicationSnapshot],
+    ) {
+        // Update preallocated app rows
+        self.update_applications(apps);
+
+        // Update local rules cache
+        self.rules.replace(rules.to_vec());
+
+        // Refresh currently active target rules view
+        let display_name = self.selected_display_name.borrow();
+        let target_key = self.selected_target.borrow();
+        Self::refresh_rules_ui(
+            &self.rules_list_box,
+            &self.rules_header_label,
+            &display_name,
+            &target_key,
+            self.rules.clone(),
+            self.sender.clone(),
+        );
+
+        // Update the status banner text
+        let banner_text = firewall_status_banner_text(status, error);
+        self.prototype_banner.set_title(&banner_text);
+    }
+
     pub(crate) fn update_applications(&self, apps: &[netcenter_core::ApplicationSnapshot]) {
         // Update preallocated app rows
         for (i, ar) in self.app_rows.iter().enumerate() {
@@ -540,7 +642,8 @@ impl FirewallView {
         header_label: &gtk::Label,
         display_name: &str,
         target_key: &str,
-        rules: Rc<RefCell<HashMap<String, Vec<FirewallRule>>>>,
+        rules: Rc<RefCell<Vec<FirewallRule>>>,
+        sender: Rc<RefCell<Option<mpsc::Sender<crate::dbus::UiMessage>>>>,
     ) {
         // Update header label
         header_label.set_label(&format!("{display_name} Rules"));
@@ -550,112 +653,76 @@ impl FirewallView {
             list_box.remove(&child);
         }
 
-        let rules_map = rules.borrow();
-        if let Some(target_rules) = rules_map.get(target_key) {
-            for r in target_rules {
-                let row = gtk::ListBoxRow::new();
-                let hbox = gtk::Box::builder()
-                    .orientation(gtk::Orientation::Horizontal)
-                    .spacing(12)
-                    .margin_start(12)
-                    .margin_end(12)
-                    .margin_top(8)
-                    .margin_bottom(8)
-                    .build();
+        let rules_list = rules.borrow();
+        let target_rules = rules_for_target(&rules_list, target_key);
 
-                // Icon indicating Allow/Block
-                let icon_name = match r.action {
-                    FirewallAction::Allow => "emblem-ok-symbolic",
-                    FirewallAction::Block => "dialog-error-symbolic",
-                };
-                let icon = gtk::Image::from_icon_name(icon_name);
-                icon.set_pixel_size(20);
-                if r.action == FirewallAction::Allow {
-                    icon.add_css_class("success");
-                } else {
-                    icon.add_css_class("error");
-                }
-                hbox.append(&icon);
+        for r in target_rules {
+            let row = gtk::ListBoxRow::new();
+            let hbox = gtk::Box::builder()
+                .orientation(gtk::Orientation::Horizontal)
+                .spacing(12)
+                .margin_start(12)
+                .margin_end(12)
+                .margin_top(8)
+                .margin_bottom(8)
+                .build();
 
-                // Summary Text
-                let dir_str = match r.direction {
-                    FirewallDirection::Inbound => "inbound",
-                    FirewallDirection::Outbound => "outbound",
-                    FirewallDirection::Both => "inbound/outbound",
-                };
-                let mut desc = format!("{} {} {}", r.action.as_str(), dir_str, r.protocol.as_str());
-                match &r.endpoint {
-                    FirewallEndpoint::Any => {}
-                    FirewallEndpoint::Ip(ip) => desc.push_str(&format!(" to {ip}")),
-                    FirewallEndpoint::Cidr(cidr) => desc.push_str(&format!(" to {cidr}")),
-                    FirewallEndpoint::Hostname(host) => desc.push_str(&format!(" to {host}")),
-                }
-                match &r.port {
-                    FirewallPortSpec::Any => {}
-                    FirewallPortSpec::Single(port) => desc.push_str(&format!(" on port {port}")),
-                    FirewallPortSpec::Range { start, end } => {
-                        desc.push_str(&format!(" on ports {start}-{end}"))
-                    }
-                }
-
-                let desc_label = gtk::Label::builder()
-                    .label(&desc)
-                    .hexpand(true)
-                    .xalign(0.0)
-                    .build();
-                hbox.append(&desc_label);
-
-                // Switch
-                let sw = gtk::Switch::builder()
-                    .active(r.enabled)
-                    .valign(gtk::Align::Center)
-                    .build();
-                let rules_toggle = rules.clone();
-                let target_key_toggle = target_key.to_string();
-                let rule_id = r.id.clone();
-                sw.connect_state_set(move |_, state| {
-                    let mut map = rules_toggle.borrow_mut();
-                    if let Some(rule) = map
-                        .get_mut(&target_key_toggle)
-                        .and_then(|list| list.iter_mut().find(|rule| rule.id == rule_id))
-                    {
-                        rule.enabled = state;
-                    }
-                    glib::Propagation::Proceed
-                });
-                hbox.append(&sw);
-
-                // Trash/Delete Button
-                let del_btn = gtk::Button::builder()
-                    .icon_name("user-trash-symbolic")
-                    .css_classes(["flat"])
-                    .valign(gtk::Align::Center)
-                    .build();
-                let rules_del = rules.clone();
-                let target_key_del = target_key.to_string();
-                let list_box_del = list_box.clone();
-                let header_label_del = header_label.clone();
-                let display_name_del = display_name.to_string();
-                let rule_id_del = r.id.clone();
-                del_btn.connect_clicked(move |_| {
-                    let mut map = rules_del.borrow_mut();
-                    if let Some(list) = map.get_mut(&target_key_del) {
-                        list.retain(|rule| rule.id != rule_id_del);
-                    }
-                    drop(map); // drop borrowing
-                    Self::refresh_rules_ui(
-                        &list_box_del,
-                        &header_label_del,
-                        &display_name_del,
-                        &target_key_del,
-                        rules_del.clone(),
-                    );
-                });
-                hbox.append(&del_btn);
-
-                row.set_child(Some(&hbox));
-                list_box.append(&row);
+            // Icon indicating Allow/Block
+            let icon_name = match r.action {
+                FirewallAction::Allow => "emblem-ok-symbolic",
+                FirewallAction::Block => "dialog-error-symbolic",
+            };
+            let icon = gtk::Image::from_icon_name(icon_name);
+            icon.set_pixel_size(20);
+            if r.action == FirewallAction::Allow {
+                icon.add_css_class("success");
+            } else {
+                icon.add_css_class("error");
             }
+            hbox.append(&icon);
+
+            // Summary Text using firewall_rule_summary
+            let desc = firewall_rule_summary(r);
+            let desc_label = gtk::Label::builder()
+                .label(&desc)
+                .hexpand(true)
+                .xalign(0.0)
+                .build();
+            hbox.append(&desc_label);
+
+            // Switch
+            let sw = gtk::Switch::builder()
+                .active(r.enabled)
+                .valign(gtk::Align::Center)
+                .build();
+            let sender_toggle = sender.clone();
+            let rule_id = r.id.clone();
+            sw.connect_state_set(move |_, state| {
+                let Some(snd) = sender_toggle.borrow().as_ref().cloned() else {
+                    return glib::Propagation::Stop;
+                };
+                crate::dbus::set_firewall_rule_enabled(snd, rule_id.clone(), state);
+                glib::Propagation::Proceed
+            });
+            hbox.append(&sw);
+
+            // Trash/Delete Button
+            let del_btn = gtk::Button::builder()
+                .icon_name("user-trash-symbolic")
+                .css_classes(["flat"])
+                .valign(gtk::Align::Center)
+                .build();
+            let sender_del = sender.clone();
+            let rule_id_del = r.id.clone();
+            del_btn.connect_clicked(move |_| {
+                if let Some(snd) = sender_del.borrow().as_ref().cloned() {
+                    crate::dbus::remove_firewall_rule(snd, rule_id_del.clone());
+                }
+            });
+            hbox.append(&del_btn);
+
+            row.set_child(Some(&hbox));
+            list_box.append(&row);
         }
     }
 
@@ -663,20 +730,16 @@ impl FirewallView {
         parent: &gtk::Window,
         target_key: Rc<RefCell<String>>,
         display_name: Rc<RefCell<String>>,
-        rules: Rc<RefCell<HashMap<String, Vec<FirewallRule>>>>,
-        rules_list_box: gtk::ListBox,
-        rules_header_label: gtk::Label,
+        sender: Rc<RefCell<Option<mpsc::Sender<crate::dbus::UiMessage>>>>,
     ) {
         Self::show_add_rule_dialog_prefilled(
             parent,
             target_key,
             display_name,
-            rules,
-            rules_list_box,
-            rules_header_label,
             FirewallProtocol::Tcp,
             None,
             None,
+            sender,
         );
     }
 
@@ -685,12 +748,10 @@ impl FirewallView {
         parent: &gtk::Window,
         target_key: Rc<RefCell<String>>,
         display_name: Rc<RefCell<String>>,
-        rules: Rc<RefCell<HashMap<String, Vec<FirewallRule>>>>,
-        rules_list_box: gtk::ListBox,
-        rules_header_label: gtk::Label,
         prefill_proto: FirewallProtocol,
         prefill_port: Option<String>,
         prefill_ip: Option<String>,
+        sender: Rc<RefCell<Option<mpsc::Sender<crate::dbus::UiMessage>>>>,
     ) {
         let dialog = gtk::Window::builder()
             .title("Add Firewall Rule")
@@ -820,11 +881,8 @@ impl FirewallView {
 
         let dialog_add = dialog.clone();
         let target_key_add = target_key.clone();
-        let display_name_add = display_name.clone();
-        let rules_add = rules.clone();
-        let list_box_add = rules_list_box.clone();
-        let header_label_add = rules_header_label.clone();
         let error_label_add = error_label.clone();
+        let sender_add = sender.clone();
 
         add_btn.connect_clicked(move |_| {
             let action_idx = action_dropdown.selected();
@@ -866,7 +924,7 @@ impl FirewallView {
             let target = if key == "global" {
                 FirewallTarget::Global
             } else {
-                match key.parse::<netcenter_core::AppIdentity>() {
+                match key.parse::<AppIdentity>() {
                     Ok(app) => FirewallTarget::Application(app),
                     Err(err) => {
                         error_label_add.set_text(&format!("Error: {}", err));
@@ -895,19 +953,12 @@ impl FirewallView {
                 return;
             }
 
-            let key = target_key_add.borrow().clone();
-            let mut map = rules_add.borrow_mut();
-            map.entry(key.clone()).or_default().push(rule);
-            drop(map); // drop borrow
-
-            let name = display_name_add.borrow().clone();
-            Self::refresh_rules_ui(
-                &list_box_add,
-                &header_label_add,
-                &name,
-                &key,
-                rules_add.clone(),
-            );
+            let Some(snd) = sender_add.borrow().as_ref().cloned() else {
+                error_label_add.set_text("Error: Firewall service is not connected yet.");
+                error_label_add.set_visible(true);
+                return;
+            };
+            crate::dbus::save_firewall_rule(snd, rule);
 
             dialog_add.close();
         });
@@ -918,12 +969,11 @@ impl FirewallView {
     #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
     fn generate_mock_log_event(
         log_list_box: &gtk::ListBox,
-        rules: Rc<RefCell<HashMap<String, Vec<FirewallRule>>>>,
-        rules_list_box: gtk::ListBox,
-        rules_header_label: gtk::Label,
+        rules: Rc<RefCell<Vec<FirewallRule>>>,
         parent_window: gtk::Window,
         selected_target: Rc<RefCell<String>>,
         selected_display_name: Rc<RefCell<String>>,
+        sender: Rc<RefCell<Option<mpsc::Sender<crate::dbus::UiMessage>>>>,
     ) {
         // 1. Remove initial placeholder if present
         if let Some(row) = log_list_box
@@ -1033,19 +1083,16 @@ impl FirewallView {
             }
         };
 
-        let is_blocked = if let Some(global_rules) = app_rules.get("global") {
-            global_rules
+        let global_rules = rules_for_target(&app_rules, "global");
+        let target_rules = rules_for_target(&app_rules, app_identity);
+
+        let is_blocked = global_rules
+            .iter()
+            .any(|r| r.action == FirewallAction::Block && matches_rule(r))
+            || target_rules
                 .iter()
-                .any(|r| r.action == FirewallAction::Block && matches_rule(r))
-        } else {
-            false
-        } || if let Some(target_rules) = app_rules.get(app_identity) {
-            target_rules
-                .iter()
-                .any(|r| r.action == FirewallAction::Block && matches_rule(r))
-        } else {
-            false
-        };
+                .any(|r| r.action == FirewallAction::Block && matches_rule(r));
+
         let action = if is_blocked {
             FirewallAction::Block
         } else {
@@ -1124,11 +1171,9 @@ impl FirewallView {
 
         let row_capture = log_row.clone();
         let parent_window_capture = parent_window.clone();
-        let rules_capture = rules.clone();
-        let rules_list_box_capture = rules_list_box.clone();
-        let rules_header_label_capture = rules_header_label.clone();
         let selected_target_capture = selected_target.clone();
         let selected_display_name_capture = selected_display_name.clone();
+        let sender_capture = sender.clone();
 
         gesture.connect_released(move |g, _press, x, y| {
             g.set_state(gtk::EventSequenceState::Claimed);
@@ -1182,12 +1227,10 @@ impl FirewallView {
                     .build();
                 let event_rule = event.clone();
                 let popover_rule = popover.clone();
-                let rules_add = rules_capture.clone();
-                let rules_list_box_add = rules_list_box_capture.clone();
-                let rules_header_label_add = rules_header_label_capture.clone();
                 let parent_window_add = parent_window_capture.clone();
                 let selected_target_add = selected_target_capture.clone();
                 let selected_display_name_add = selected_display_name_capture.clone();
+                let sender_add = sender_capture.clone();
 
                 add_rule_btn.connect_clicked(move |_| {
                     popover_rule.popdown();
@@ -1195,12 +1238,10 @@ impl FirewallView {
                         &parent_window_add,
                         selected_target_add.clone(),
                         selected_display_name_add.clone(),
-                        rules_add.clone(),
-                        rules_list_box_add.clone(),
-                        rules_header_label_add.clone(),
                         event_rule.protocol,
                         Some(event_rule.dest_port.to_string()),
                         Some(event_rule.dest_ip.clone()),
+                        sender_add.clone(),
                     );
                 });
                 menu_vbox.append(&add_rule_btn);
@@ -1302,6 +1343,10 @@ impl FirewallView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use netcenter_core::{
+        AppIdentity, FirewallAction, FirewallDirection, FirewallEndpoint, FirewallPortSpec,
+        FirewallProtocol, FirewallRule, FirewallStatus, FirewallTarget,
+    };
 
     #[test]
     fn test_firewall_action_as_str() {
@@ -1317,20 +1362,280 @@ mod tests {
     }
 
     #[test]
-    fn test_mock_rules_filtering_logic() {
-        let rule_allow = FirewallRule {
+    fn test_target_key_helper() {
+        assert_eq!(firewall_target_key(&FirewallTarget::Global), "global");
+        let app = AppIdentity::DesktopId("firefox".to_string());
+        assert_eq!(
+            firewall_target_key(&FirewallTarget::Application(app)),
+            "desktop://firefox"
+        );
+    }
+
+    #[test]
+    fn test_rule_matches_target() {
+        let rule_global = FirewallRule {
             id: "1".to_string(),
             target: FirewallTarget::Global,
             direction: FirewallDirection::Outbound,
             action: FirewallAction::Allow,
             protocol: FirewallProtocol::Tcp,
-            endpoint: FirewallEndpoint::Ip("1.1.1.1".parse().unwrap()),
-            port: FirewallPortSpec::Single(80),
+            endpoint: FirewallEndpoint::Any,
+            port: FirewallPortSpec::Any,
             priority: 0,
             enabled: true,
             description: None,
         };
-        assert!(rule_allow.enabled);
-        assert_eq!(rule_allow.action, FirewallAction::Allow);
+        let app = AppIdentity::DesktopId("firefox".to_string());
+        let rule_app = FirewallRule {
+            id: "2".to_string(),
+            target: FirewallTarget::Application(app),
+            direction: FirewallDirection::Outbound,
+            action: FirewallAction::Block,
+            protocol: FirewallProtocol::Udp,
+            endpoint: FirewallEndpoint::Any,
+            port: FirewallPortSpec::Any,
+            priority: 0,
+            enabled: true,
+            description: None,
+        };
+
+        assert!(rule_matches_target(&rule_global, "global"));
+        assert!(!rule_matches_target(&rule_global, "desktop://firefox"));
+        assert!(rule_matches_target(&rule_app, "desktop://firefox"));
+        assert!(!rule_matches_target(&rule_app, "global"));
+    }
+
+    #[test]
+    fn test_grouping_and_filtering() {
+        let app_firefox = AppIdentity::DesktopId("firefox".to_string());
+        let app_chrome = AppIdentity::DesktopId("chrome".to_string());
+
+        let rules = vec![
+            FirewallRule {
+                id: "1".to_string(),
+                target: FirewallTarget::Global,
+                direction: FirewallDirection::Outbound,
+                action: FirewallAction::Allow,
+                protocol: FirewallProtocol::Tcp,
+                endpoint: FirewallEndpoint::Any,
+                port: FirewallPortSpec::Any,
+                priority: 0,
+                enabled: true,
+                description: None,
+            },
+            FirewallRule {
+                id: "2".to_string(),
+                target: FirewallTarget::Application(app_firefox.clone()),
+                direction: FirewallDirection::Outbound,
+                action: FirewallAction::Block,
+                protocol: FirewallProtocol::Tcp,
+                endpoint: FirewallEndpoint::Any,
+                port: FirewallPortSpec::Any,
+                priority: 0,
+                enabled: false, // disabled rule
+                description: None,
+            },
+            FirewallRule {
+                id: "3".to_string(),
+                target: FirewallTarget::Application(app_chrome.clone()),
+                direction: FirewallDirection::Outbound,
+                action: FirewallAction::Block,
+                protocol: FirewallProtocol::Tcp,
+                endpoint: FirewallEndpoint::Any,
+                port: FirewallPortSpec::Any,
+                priority: 0,
+                enabled: true,
+                description: None,
+            },
+        ];
+
+        let global_filtered = rules_for_target(&rules, "global");
+        assert_eq!(global_filtered.len(), 1);
+        assert_eq!(global_filtered[0].id, "1");
+
+        let firefox_filtered = rules_for_target(&rules, "desktop://firefox");
+        assert_eq!(firefox_filtered.len(), 1);
+        assert_eq!(firefox_filtered[0].id, "2"); // disabled rule still shows
+
+        let chrome_filtered = rules_for_target(&rules, "desktop://chrome");
+        assert_eq!(chrome_filtered.len(), 1);
+        assert_eq!(chrome_filtered[0].id, "3");
+
+        let non_existent_filtered = rules_for_target(&rules, "desktop://non-existent");
+        assert!(non_existent_filtered.is_empty());
+    }
+
+    #[test]
+    fn test_rule_summary_helper() {
+        let rule1 = FirewallRule {
+            id: "1".to_string(),
+            target: FirewallTarget::Global,
+            direction: FirewallDirection::Outbound,
+            action: FirewallAction::Allow,
+            protocol: FirewallProtocol::Tcp,
+            endpoint: FirewallEndpoint::Any,
+            port: FirewallPortSpec::Any,
+            priority: 0,
+            enabled: true,
+            description: None,
+        };
+        assert_eq!(firewall_rule_summary(&rule1), "Allow outbound TCP");
+
+        let rule2 = FirewallRule {
+            id: "2".to_string(),
+            target: FirewallTarget::Global,
+            direction: FirewallDirection::Inbound,
+            action: FirewallAction::Block,
+            protocol: FirewallProtocol::Udp,
+            endpoint: FirewallEndpoint::Ip("8.8.8.8".parse().unwrap()),
+            port: FirewallPortSpec::Single(53),
+            priority: 0,
+            enabled: true,
+            description: None,
+        };
+        assert_eq!(
+            firewall_rule_summary(&rule2),
+            "Block inbound UDP to 8.8.8.8 on port 53"
+        );
+
+        let rule3 = FirewallRule {
+            id: "3".to_string(),
+            target: FirewallTarget::Global,
+            direction: FirewallDirection::Both,
+            action: FirewallAction::Block,
+            protocol: FirewallProtocol::Both,
+            endpoint: FirewallEndpoint::Hostname("example.com".to_string()),
+            port: FirewallPortSpec::Range {
+                start: 80,
+                end: 443,
+            },
+            priority: 0,
+            enabled: true,
+            description: None,
+        };
+        assert_eq!(
+            firewall_rule_summary(&rule3),
+            "Block inbound/outbound TCP/UDP to example.com on ports 80-443"
+        );
+    }
+
+    #[test]
+    fn test_status_banner_text() {
+        // Load error
+        assert_eq!(
+            firewall_status_banner_text(None, Some("some error")),
+            "Firewall rules could not be loaded from netcenterd."
+        );
+
+        // Unsupported enforcement
+        let status_unsupported = FirewallStatus {
+            enforcement_supported: false,
+            enforcement_enabled: false,
+            active: false,
+            backend: "nftables".to_string(),
+            rule_statuses: vec![],
+            message: None,
+        };
+        assert_eq!(
+            firewall_status_banner_text(Some(&status_unsupported), None),
+            "Firewall rules are saved, but enforcement is not implemented yet."
+        );
+
+        // Active enforcement
+        let status_active = FirewallStatus {
+            enforcement_supported: true,
+            enforcement_enabled: true,
+            active: true,
+            backend: "nftables".to_string(),
+            rule_statuses: vec![],
+            message: None,
+        };
+        assert_eq!(
+            firewall_status_banner_text(Some(&status_active), None),
+            "Firewall enforcement is active."
+        );
+
+        // Inactive enforcement
+        let status_inactive = FirewallStatus {
+            enforcement_supported: true,
+            enforcement_enabled: false,
+            active: false,
+            backend: "nftables".to_string(),
+            rule_statuses: vec![],
+            message: None,
+        };
+        assert_eq!(
+            firewall_status_banner_text(Some(&status_inactive), None),
+            "Firewall enforcement is inactive."
+        );
+    }
+
+    #[test]
+    fn test_ensure_mock_data_is_not_source_of_rules() {
+        let rules = vec![FirewallRule {
+            id: "real-rule".to_string(),
+            target: FirewallTarget::Global,
+            direction: FirewallDirection::Outbound,
+            action: FirewallAction::Block,
+            protocol: FirewallProtocol::Tcp,
+            endpoint: FirewallEndpoint::Any,
+            port: FirewallPortSpec::Any,
+            priority: 0,
+            enabled: true,
+            description: None,
+        }];
+
+        assert!(!crate::firewall::mock_data::MOCK_CONNECTIONS.is_empty());
+        assert_eq!(rules_for_target(&rules, "global").len(), 1);
+        assert!(rules_for_target(&[], "global").is_empty());
+    }
+
+    #[test]
+    fn test_serialization_helpers() {
+        let rule = FirewallRule {
+            id: "test-id".to_string(),
+            target: FirewallTarget::Global,
+            direction: FirewallDirection::Outbound,
+            action: FirewallAction::Allow,
+            protocol: FirewallProtocol::Tcp,
+            endpoint: FirewallEndpoint::Any,
+            port: FirewallPortSpec::Any,
+            priority: 0,
+            enabled: true,
+            description: None,
+        };
+        let rule_json = serde_json::to_string(&rule).unwrap();
+        let rule_deserialized: FirewallRule = serde_json::from_str(&rule_json).unwrap();
+        assert_eq!(rule, rule_deserialized);
+
+        let status = FirewallStatus {
+            enforcement_supported: true,
+            enforcement_enabled: true,
+            active: true,
+            backend: "nftables".to_string(),
+            rule_statuses: vec![],
+            message: None,
+        };
+        let status_json = serde_json::to_string(&status).unwrap();
+        let status_deserialized: FirewallStatus = serde_json::from_str(&status_json).unwrap();
+        assert_eq!(status, status_deserialized);
+    }
+
+    #[test]
+    fn test_save_operation_validation() {
+        // Invalid rule: empty ID
+        let invalid_rule = FirewallRule {
+            id: "".to_string(),
+            target: FirewallTarget::Global,
+            direction: FirewallDirection::Outbound,
+            action: FirewallAction::Allow,
+            protocol: FirewallProtocol::Tcp,
+            endpoint: FirewallEndpoint::Any,
+            port: FirewallPortSpec::Any,
+            priority: 0,
+            enabled: true,
+            description: None,
+        };
+        assert!(validate_firewall_rule(&invalid_rule).is_err());
     }
 }

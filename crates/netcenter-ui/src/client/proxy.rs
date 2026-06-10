@@ -21,6 +21,11 @@ pub(crate) trait NetCenterManager {
     fn set_enforcement_paused(&self, paused: bool) -> zbus::Result<()>;
     fn run_diagnostics(&self) -> zbus::Result<String>;
     fn cleanup_net_center_state(&self) -> zbus::Result<String>;
+    fn get_firewall_rules(&self) -> zbus::Result<String>;
+    fn set_firewall_rule(&self, rule_json: &str) -> zbus::Result<bool>;
+    fn remove_firewall_rule(&self, rule_id: &str) -> zbus::Result<bool>;
+    fn set_firewall_rule_enabled(&self, rule_id: &str, enabled: bool) -> zbus::Result<bool>;
+    fn get_firewall_status(&self) -> zbus::Result<String>;
 }
 
 pub(crate) async fn manager_proxy() -> Result<NetCenterManagerProxy<'static>, String> {

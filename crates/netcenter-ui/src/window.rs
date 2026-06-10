@@ -90,9 +90,8 @@ pub(crate) fn build_ui(app: &adw::Application) {
     let limiter_page = view_stack.add_titled(&content_scroller, Some("limiter"), "Limiter");
     limiter_page.set_icon_name(Some("network-wireless-symbolic"));
 
-    let firewall_view = Rc::new(crate::firewall_view::FirewallView::new(
-        window.clone().upcast::<gtk::Window>(),
-    ));
+    let firewall_view =
+        crate::firewall_view::FirewallView::new(window.clone().upcast::<gtk::Window>());
     let firewall_page = view_stack.add_titled(&firewall_view.widget, Some("firewall"), "Firewall");
     firewall_page.set_icon_name(Some("security-high-symbolic"));
 
@@ -306,6 +305,7 @@ pub(crate) fn build_ui(app: &adw::Application) {
     applications_group.add(&application_scroller);
 
     let (sender, receiver) = mpsc::channel::<crate::dbus::UiMessage>();
+    firewall_view.set_sender(sender.clone());
     crate::dbus::request_snapshot(sender.clone());
 
     let banner_sender = sender.clone();
@@ -582,7 +582,12 @@ pub(crate) fn build_ui(app: &adw::Application) {
                                 force_collapse: false,
                             },
                         );
-                        firewall_view_snapshot.update_applications(&latest_applications.borrow());
+                        firewall_view_snapshot.update_firewall(
+                            &snapshot.firewall_rules,
+                            snapshot.firewall_status.as_ref(),
+                            snapshot.firewall_error.as_deref(),
+                            &latest_applications.borrow(),
+                        );
                     }
                     Err(error) => {
                         timeout_banner.set_revealed(false);
@@ -612,7 +617,7 @@ pub(crate) fn build_ui(app: &adw::Application) {
                         latest_applications.borrow_mut().clear();
                         latest_rules.borrow_mut().clear();
                         update_application_filter_counts(&apps_button, &services_button, &[]);
-                        firewall_view_snapshot.update_applications(&[]);
+                        firewall_view_snapshot.update_firewall(&[], None, Some(&error), &[]);
                     }
                 },
                 crate::dbus::UiMessage::Mutation(Ok(message)) => {
@@ -623,6 +628,16 @@ pub(crate) fn build_ui(app: &adw::Application) {
                 crate::dbus::UiMessage::Mutation(Err(error)) => {
                     feedback.set_text(&error);
                     feedback.set_css_classes(&["error"]);
+                }
+                crate::dbus::UiMessage::FirewallMutation(Ok(message)) => {
+                    feedback.set_text(&message);
+                    feedback.set_css_classes(&["success"]);
+                    crate::dbus::request_snapshot(status_sender.clone());
+                }
+                crate::dbus::UiMessage::FirewallMutation(Err(error)) => {
+                    feedback.set_text(&error);
+                    feedback.set_css_classes(&["error"]);
+                    crate::dbus::request_snapshot(status_sender.clone());
                 }
                 crate::dbus::UiMessage::ExitPauseFinished(result) => {
                     if let Err(error) = result {

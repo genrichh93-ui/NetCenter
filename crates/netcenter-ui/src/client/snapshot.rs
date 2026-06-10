@@ -2,7 +2,8 @@ use super::operations::GLOBAL_DOWNLOAD_RULE_ID;
 use super::operations::GLOBAL_UPLOAD_RULE_ID;
 use super::proxy::manager_proxy;
 use netcenter_core::{
-    ApplicationSnapshot, DownloadBackendStatus, LimitMode, Rule, ServiceDiagnostics,
+    ApplicationSnapshot, DownloadBackendStatus, FirewallRule, FirewallStatus, LimitMode, Rule,
+    ServiceDiagnostics,
 };
 
 pub(crate) struct ServiceSnapshot {
@@ -15,6 +16,9 @@ pub(crate) struct ServiceSnapshot {
     pub applications: Vec<ApplicationSnapshot>,
     pub download_backend_status: Option<DownloadBackendStatus>,
     pub enforcement_paused: bool,
+    pub firewall_rules: Vec<FirewallRule>,
+    pub firewall_status: Option<FirewallStatus>,
+    pub firewall_error: Option<String>,
 }
 
 pub(crate) async fn fetch_snapshot() -> Result<ServiceSnapshot, String> {
@@ -68,6 +72,30 @@ pub(crate) async fn fetch_snapshot() -> Result<ServiceSnapshot, String> {
             LimitMode::Unlimited => None,
         });
 
+    let mut firewall_rules = Vec::new();
+    let mut firewall_status = None;
+    let mut firewall_error = None;
+
+    match proxy.get_firewall_rules().await {
+        Ok(rules_json) => match serde_json::from_str::<Vec<FirewallRule>>(&rules_json) {
+            Ok(r) => firewall_rules = r,
+            Err(err) => firewall_error = Some(format!("failed to parse firewall rules: {}", err)),
+        },
+        Err(err) => firewall_error = Some(format!("failed to fetch firewall rules: {}", err)),
+    }
+
+    if firewall_error.is_none() {
+        match proxy.get_firewall_status().await {
+            Ok(status_json) => match serde_json::from_str::<FirewallStatus>(&status_json) {
+                Ok(s) => firewall_status = Some(s),
+                Err(err) => {
+                    firewall_error = Some(format!("failed to parse firewall status: {}", err))
+                }
+            },
+            Err(err) => firewall_error = Some(format!("failed to fetch firewall status: {}", err)),
+        }
+    }
+
     Ok(ServiceSnapshot {
         version,
         interface,
@@ -78,5 +106,8 @@ pub(crate) async fn fetch_snapshot() -> Result<ServiceSnapshot, String> {
         applications,
         download_backend_status,
         enforcement_paused,
+        firewall_rules,
+        firewall_status,
+        firewall_error,
     })
 }
