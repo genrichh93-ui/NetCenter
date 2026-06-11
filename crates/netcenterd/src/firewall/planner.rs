@@ -16,8 +16,17 @@ pub fn plan_firewall(
     let app_input_rules = Vec::new();
 
     let mut rule_statuses = Vec::new();
+    let mut ordered_rules = rules.iter().collect::<Vec<_>>();
+    ordered_rules.sort_by(|left, right| {
+        left.priority
+            .cmp(&right.priority)
+            .then_with(|| {
+                firewall_action_order(left.action).cmp(&firewall_action_order(right.action))
+            })
+            .then_with(|| left.id.cmp(&right.id))
+    });
 
-    for rule in rules {
+    for rule in ordered_rules {
         if !rule.enabled {
             rule_statuses.push(FirewallRuleStatus {
                 rule_id: rule.id.clone(),
@@ -155,6 +164,13 @@ pub fn plan_firewall(
     (plan, rule_statuses)
 }
 
+fn firewall_action_order(action: FirewallAction) -> u8 {
+    match action {
+        FirewallAction::Block => 0,
+        FirewallAction::Allow => 1,
+    }
+}
+
 fn plan_single_rule(
     rule: &FirewallRule,
     chain_name: &str,
@@ -240,14 +256,15 @@ fn plan_single_rule(
             }
         }
 
-        // Action
-        let action_str = match rule.action {
-            FirewallAction::Allow => "accept",
-            FirewallAction::Block => "drop",
-        };
-        argv.push(action_str.to_string());
+        argv.push(match rule.action {
+            FirewallAction::Allow => "accept".to_string(),
+            FirewallAction::Block => "drop".to_string(),
+        });
         argv.push("comment".to_string());
-        argv.push(format!("netcenter:firewall:{}", rule.id));
+        argv.push(nft_string_literal(&format!(
+            "netcenter:firewall:{}",
+            rule.id
+        )));
 
         plans.push(FirewallNftRulePlan {
             rule_id: rule.id.clone(),
@@ -337,7 +354,7 @@ mod tests {
                 "80",
                 "drop",
                 "comment",
-                "netcenter:firewall:test-rule-id"
+                "\"netcenter:firewall:test-rule-id\""
             ]
         );
         assert_eq!(chain.rules[0].target, FirewallTarget::Global);
@@ -377,7 +394,7 @@ mod tests {
                 "8000-8010",
                 "drop",
                 "comment",
-                "netcenter:firewall:test-rule-id"
+                "\"netcenter:firewall:test-rule-id\""
             ]
         );
     }
@@ -441,7 +458,7 @@ mod tests {
                 "tcp",
                 "drop",
                 "comment",
-                "netcenter:firewall:test-rule-id"
+                "\"netcenter:firewall:test-rule-id\""
             ]
         );
     }
@@ -565,7 +582,7 @@ mod tests {
                 "tcp",
                 "drop",
                 "comment",
-                "netcenter:firewall:test-rule-id"
+                "\"netcenter:firewall:test-rule-id\""
             ]
         );
     }
@@ -614,5 +631,45 @@ mod tests {
                 &"\"user.slice/user-1000.slice/user@1000.service/app.slice\"".to_string()
             ))
         );
+    }
+
+    #[test]
+    fn test_rule_ordering_uses_priority_action_and_id() {
+        let mut allow_low_priority = make_test_rule(FirewallTarget::Global);
+        allow_low_priority.id = "c-allow-low".to_string();
+        allow_low_priority.priority = 20;
+        allow_low_priority.action = FirewallAction::Allow;
+
+        let mut allow_same_priority = make_test_rule(FirewallTarget::Global);
+        allow_same_priority.id = "b-allow".to_string();
+        allow_same_priority.priority = 10;
+        allow_same_priority.action = FirewallAction::Allow;
+
+        let mut block_same_priority = make_test_rule(FirewallTarget::Global);
+        block_same_priority.id = "a-block".to_string();
+        block_same_priority.priority = 10;
+        block_same_priority.action = FirewallAction::Block;
+
+        let (plan, statuses) = plan_firewall(
+            &[allow_low_priority, allow_same_priority, block_same_priority],
+            &[],
+        );
+        let status_ids = statuses
+            .iter()
+            .map(|status| status.rule_id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(status_ids, vec!["a-block", "b-allow", "c-allow-low"]);
+
+        let chain = plan
+            .chains
+            .iter()
+            .find(|chain| chain.name == "global_output")
+            .unwrap();
+        let rule_ids = chain
+            .rules
+            .iter()
+            .map(|rule| rule.rule_id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(rule_ids, vec!["a-block", "b-allow", "c-allow-low"]);
     }
 }

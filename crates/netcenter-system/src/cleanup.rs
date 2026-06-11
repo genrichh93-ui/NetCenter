@@ -6,6 +6,7 @@ pub struct CleanupConfig {
     pub tc: String,
     pub ip: String,
     pub bpftool: String,
+    pub nft: String,
     pub pin_dir: std::path::PathBuf,
     pub cgroup_root: std::path::PathBuf,
     pub preserve_bpf_runtime: bool,
@@ -254,6 +255,22 @@ pub fn run_cleanup_netcenter_logic(interface: &str, config: &CleanupConfig) -> C
         }
     };
 
+    let (state, detail) = run_mutation(
+        &config.nft,
+        &["delete", "table", "inet", "netcenter_firewall"],
+    );
+    let firewall_table_step = CleanupStep {
+        title: "Firewall Table".to_string(),
+        state,
+        detail: if state == CleanupStepState::Removed {
+            "removed nftables firewall table inet netcenter_firewall".to_string()
+        } else if state == CleanupStepState::AlreadyAbsent {
+            "nftables firewall table inet netcenter_firewall already absent".to_string()
+        } else {
+            detail
+        },
+    };
+
     let steps = vec![
         redirect_step,
         ifb_root_qdisc_step,
@@ -262,6 +279,7 @@ pub fn run_cleanup_netcenter_logic(interface: &str, config: &CleanupConfig) -> C
         bpf_cgroup_socket_step,
         bpf_tcx_hook_step,
         bpf_pin_dir_step,
+        firewall_table_step,
     ];
     let success = steps
         .iter()
@@ -382,6 +400,9 @@ mod tests {
             "netcenter_ingress_mark",
         );
 
+        let nft_args = temp_dir.join("nft-args");
+        let nft_path = make_fake_ip(&temp_dir, &nft_args);
+
         let pin_dir = temp_dir.join("bpf-pin");
         fs::create_dir_all(&pin_dir).unwrap();
         let cgroup_root = temp_dir.join("cgroup-root");
@@ -391,6 +412,7 @@ mod tests {
             tc: tc_path,
             ip: ip_path,
             bpftool: bpftool_path,
+            nft: nft_path,
             pin_dir: pin_dir.clone(),
             cgroup_root: cgroup_root.clone(),
             preserve_bpf_runtime: false,
@@ -442,6 +464,12 @@ mod tests {
             "bpf pin dir: {:?}",
             report.steps[6]
         );
+        assert_eq!(
+            report.steps[7].state,
+            CleanupStepState::Removed,
+            "firewall table: {:?}",
+            report.steps[7]
+        );
 
         let tc_lines: Vec<_> = tc_log.trim().lines().collect();
         let filter_del_pos = tc_lines
@@ -475,6 +503,9 @@ mod tests {
 
         assert!(!pin_dir.exists());
 
+        let nft_log = fs::read_to_string(&nft_args).unwrap();
+        assert!(nft_log.contains("delete table inet netcenter_firewall"));
+
         fs::remove_dir_all(temp_dir).unwrap();
     }
 
@@ -494,10 +525,14 @@ mod tests {
         let pin_dir = temp_dir.join("bpf-pin");
         let cgroup_root = temp_dir.join("cgroup-root");
 
+        let nft_args = temp_dir.join("nft-args");
+        let nft_path = make_fake_ip(&temp_dir, &nft_args);
+
         let config = CleanupConfig {
             tc: tc_path,
             ip: ip_path,
             bpftool: bpftool_path,
+            nft: nft_path,
             pin_dir,
             cgroup_root,
             preserve_bpf_runtime: false,
@@ -561,10 +596,23 @@ mod tests {
         let pin_dir = temp_dir.join("bpf-pin-nonexistent");
         let cgroup_root = temp_dir.join("cgroup-root");
 
+        let script_path = temp_dir.join("fake-nft");
+        let nft_args = temp_dir.join("nft-args");
+        let args_path = nft_args.display();
+        write_executable_script(
+            &script_path,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{args_path}'\n\
+                 echo \"Error: No such file or directory\" >&2 ; exit 1\n"
+            ),
+        );
+        let nft_path = script_path.to_string_lossy().into_owned();
+
         let config = CleanupConfig {
             tc: temp_dir.join("fake-tc").to_string_lossy().into_owned(),
             ip: temp_dir.join("fake-ip").to_string_lossy().into_owned(),
             bpftool: bpftool_path,
+            nft: nft_path,
             pin_dir,
             cgroup_root,
             preserve_bpf_runtime: false,
@@ -614,6 +662,12 @@ mod tests {
             "bpf pin dir: {:?}",
             report.steps[6]
         );
+        assert_eq!(
+            report.steps[7].state,
+            CleanupStepState::AlreadyAbsent,
+            "firewall table: {:?}",
+            report.steps[7]
+        );
 
         fs::remove_dir_all(temp_dir).unwrap();
     }
@@ -655,10 +709,14 @@ mod tests {
         let cgroup_root = temp_dir.join("cgroup-root");
         fs::create_dir_all(&cgroup_root).unwrap();
 
+        let nft_args = temp_dir.join("nft-args");
+        let nft_path = make_fake_ip(&temp_dir, &nft_args);
+
         let config = CleanupConfig {
             tc: tc_path,
             ip: ip_path,
             bpftool: bpftool_path,
+            nft: nft_path,
             pin_dir,
             cgroup_root,
             preserve_bpf_runtime: true,
@@ -708,6 +766,12 @@ mod tests {
             "bpf pin dir: {:?}",
             report.steps[6]
         );
+        assert_eq!(
+            report.steps[7].state,
+            CleanupStepState::Removed,
+            "firewall table: {:?}",
+            report.steps[7]
+        );
 
         fs::remove_dir_all(temp_dir).unwrap();
     }
@@ -736,10 +800,14 @@ mod tests {
         let pin_dir = temp_dir.join("bpf-pin");
         let cgroup_root = temp_dir.join("cgroup-root");
 
+        let nft_args = temp_dir.join("nft-args");
+        let nft_path = make_fake_ip(&temp_dir, &nft_args);
+
         let config = CleanupConfig {
             tc: fake_tc_path.to_string_lossy().into_owned(),
             ip: ip_path,
             bpftool: bpftool_path,
+            nft: nft_path,
             pin_dir,
             cgroup_root,
             preserve_bpf_runtime: false,
@@ -782,10 +850,14 @@ mod tests {
         let ip_path = make_fake_ip(&temp_dir, &ip_args);
         let bpftool_path = make_fake_bpftool(&temp_dir, &bpftool_args, "", "");
 
+        let nft_args = temp_dir.join("nft-args");
+        let nft_path = make_fake_ip(&temp_dir, &nft_args);
+
         let config = CleanupConfig {
             tc: fake_tc_path.to_string_lossy().into_owned(),
             ip: ip_path,
             bpftool: bpftool_path,
+            nft: nft_path,
             pin_dir: temp_dir.join("bpf-pin"),
             cgroup_root: temp_dir.join("cgroup-root"),
             preserve_bpf_runtime: false,
@@ -868,5 +940,121 @@ mod tests {
         permissions.set_mode(0o755);
         fs::set_permissions(&temp_path, permissions).unwrap();
         fs::rename(&temp_path, script_path).unwrap();
+    }
+
+    #[test]
+    fn cleanup_removes_firewall_table() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("netcenter-cleanup-fw-{}", std::process::id()));
+        fs::create_dir_all(&temp_dir).unwrap();
+        let tc_args = temp_dir.join("tc-args");
+        let ip_args = temp_dir.join("ip-args");
+        let bpftool_args = temp_dir.join("bpftool-args");
+        let nft_args = temp_dir.join("nft-args");
+
+        let tc_path = make_fake_tc(&temp_dir, &tc_args, "");
+        let ip_path = make_fake_ip(&temp_dir, &ip_args);
+        let bpftool_path = make_fake_bpftool(&temp_dir, &bpftool_args, "", "");
+        let nft_path = make_fake_ip(&temp_dir, &nft_args);
+
+        let config = CleanupConfig {
+            tc: tc_path,
+            ip: ip_path,
+            bpftool: bpftool_path,
+            nft: nft_path,
+            pin_dir: temp_dir.join("bpf-pin"),
+            cgroup_root: temp_dir.join("cgroup-root"),
+            preserve_bpf_runtime: false,
+        };
+
+        let report = run_cleanup_netcenter_logic("wlan0", &config);
+        assert!(report.success);
+        let nft_log = fs::read_to_string(&nft_args).unwrap();
+        assert!(nft_log.contains("delete table inet netcenter_firewall"));
+        fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn cleanup_treats_missing_firewall_table_as_absent() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "netcenter-cleanup-fw-absent-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&temp_dir).unwrap();
+        let tc_args = temp_dir.join("tc-args");
+        let ip_args = temp_dir.join("ip-args");
+        let bpftool_args = temp_dir.join("bpftool-args");
+        let nft_args = temp_dir.join("nft-args");
+
+        let tc_path = make_fake_tc(&temp_dir, &tc_args, "");
+        let ip_path = make_fake_ip(&temp_dir, &ip_args);
+        let bpftool_path = make_fake_bpftool(&temp_dir, &bpftool_args, "", "");
+
+        let script_path = temp_dir.join("fake-nft");
+        let args_path = nft_args.display();
+        write_executable_script(
+            &script_path,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{args_path}'\n\
+                 echo \"Error: No such file or directory\" >&2 ; exit 1\n"
+            ),
+        );
+        let nft_path = script_path.to_string_lossy().into_owned();
+
+        let config = CleanupConfig {
+            tc: tc_path,
+            ip: ip_path,
+            bpftool: bpftool_path,
+            nft: nft_path,
+            pin_dir: temp_dir.join("bpf-pin"),
+            cgroup_root: temp_dir.join("cgroup-root"),
+            preserve_bpf_runtime: false,
+        };
+
+        let report = run_cleanup_netcenter_logic("wlan0", &config);
+        assert!(report.success);
+        assert_eq!(report.steps[7].state, CleanupStepState::AlreadyAbsent);
+        fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn cleanup_reports_firewall_delete_failure() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("netcenter-cleanup-fw-fail-{}", std::process::id()));
+        fs::create_dir_all(&temp_dir).unwrap();
+        let tc_args = temp_dir.join("tc-args");
+        let ip_args = temp_dir.join("ip-args");
+        let bpftool_args = temp_dir.join("bpftool-args");
+        let nft_args = temp_dir.join("nft-args");
+
+        let tc_path = make_fake_tc(&temp_dir, &tc_args, "");
+        let ip_path = make_fake_ip(&temp_dir, &ip_args);
+        let bpftool_path = make_fake_bpftool(&temp_dir, &bpftool_args, "", "");
+
+        let script_path = temp_dir.join("fake-nft");
+        let args_path = nft_args.display();
+        write_executable_script(
+            &script_path,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{args_path}'\n\
+                 echo \"Error: connection refused\" >&2 ; exit 1\n"
+            ),
+        );
+        let nft_path = script_path.to_string_lossy().into_owned();
+
+        let config = CleanupConfig {
+            tc: tc_path,
+            ip: ip_path,
+            bpftool: bpftool_path,
+            nft: nft_path,
+            pin_dir: temp_dir.join("bpf-pin"),
+            cgroup_root: temp_dir.join("cgroup-root"),
+            preserve_bpf_runtime: false,
+        };
+
+        let report = run_cleanup_netcenter_logic("wlan0", &config);
+        assert!(!report.success);
+        assert_eq!(report.steps[7].state, CleanupStepState::Failed);
+        fs::remove_dir_all(temp_dir).unwrap();
     }
 }

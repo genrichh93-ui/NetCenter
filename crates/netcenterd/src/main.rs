@@ -17,6 +17,7 @@ use crate::applications::collect_application_state;
 use crate::daemon::{
     ApplicationSnapshotCache, NetCenterManager, spawn_application_snapshot_sampler,
 };
+use crate::firewall::planner::plan_firewall;
 use crate::sampling::reconciliation::{
     application_download_signature, application_upload_signature, clear_enforcement,
     sync_application_download_bpf,
@@ -231,6 +232,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let application_download_signature = Arc::new(std::sync::Mutex::new(
         initial_application_download_signature,
     ));
+    let firewall_apply_report = Arc::new(std::sync::Mutex::new(None));
+    {
+        let state_guard = state.lock().await;
+        if state_guard.firewall_enforcement_enabled {
+            let (plan, planned_statuses) = plan_firewall(&state_guard.firewall_rules, &[]);
+            let enforcer =
+                firewall::enforcement::FirewallEnforcer::new(&traffic_control.nft_binary);
+            let report = enforcer.apply_plan(&plan, &planned_statuses);
+            *firewall_apply_report.lock().unwrap() = Some(report);
+            println!("netcenterd: restored firewall rules at startup");
+        }
+    }
+
     let _application_snapshot_sampler = spawn_application_snapshot_sampler(
         state.clone(),
         traffic_control.clone(),
@@ -251,6 +265,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         bpf_download_backend,
         download_backend_status,
         startup_effective_mode,
+        firewall_apply_report,
     };
     let _connection = zbus::connection::Builder::system()?
         .name("io.github.netcenter.NetCenter1")?

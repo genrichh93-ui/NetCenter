@@ -50,6 +50,8 @@ pub struct NetCenterManager {
     pub bpf_download_backend: Option<BpfBackend>,
     pub download_backend_status: DownloadBackendStatus,
     pub startup_effective_mode: DownloadBackendMode,
+    pub firewall_apply_report:
+        Arc<std::sync::Mutex<Option<crate::firewall::enforcement::FirewallApplyReport>>>,
 }
 
 #[derive(Default)]
@@ -198,6 +200,32 @@ fn sample_application_snapshot(
 }
 
 impl NetCenterManager {
+    async fn reapply_firewall_if_enabled(&self) -> Result<(), zbus::fdo::Error> {
+        let (rules, enabled) = {
+            let state = self.state.lock().await;
+            (
+                state.firewall_rules.clone(),
+                state.firewall_enforcement_enabled,
+            )
+        };
+        if enabled {
+            let applications = self
+                .application_cache
+                .lock()
+                .ok()
+                .and_then(|cache| cache.applications().ok())
+                .unwrap_or_default();
+            let (plan, planned_statuses) = plan_firewall(&rules, &applications);
+            let enforcer = crate::firewall::enforcement::FirewallEnforcer::new(
+                &self.traffic_control.nft_binary,
+            );
+            let report = enforcer.apply_plan(&plan, &planned_statuses);
+            let mut report_guard = self.firewall_apply_report.lock().unwrap();
+            *report_guard = Some(report);
+        }
+        Ok(())
+    }
+
     async fn build_download_backend_status(&self) -> DownloadBackendStatus {
         let state = self.state.lock().await;
         let mut status = self.download_backend_status.clone();
@@ -441,6 +469,7 @@ impl NetCenterManager {
             tc: "tc".to_string(),
             ip: "ip".to_string(),
             bpftool: "bpftool".to_string(),
+            nft: "nft".to_string(),
             pin_dir,
             cgroup_root,
             preserve_bpf_runtime: true,
@@ -1095,7 +1124,9 @@ impl NetCenterManager {
         #[zbus(header)] header: Header<'_>,
     ) -> Result<bool, zbus::fdo::Error> {
         authorize_firewall_change(&header)?;
-        self.persist_firewall_rule_json(rule_json).await
+        let res = self.persist_firewall_rule_json(rule_json).await?;
+        self.reapply_firewall_if_enabled().await?;
+        Ok(res)
     }
 
     async fn remove_firewall_rule(
@@ -1104,7 +1135,9 @@ impl NetCenterManager {
         #[zbus(header)] header: Header<'_>,
     ) -> Result<bool, zbus::fdo::Error> {
         authorize_firewall_change(&header)?;
-        self.remove_persisted_firewall_rule(rule_id).await
+        let res = self.remove_persisted_firewall_rule(rule_id).await?;
+        self.reapply_firewall_if_enabled().await?;
+        Ok(res)
     }
 
     async fn set_firewall_rule_enabled(
@@ -1114,8 +1147,68 @@ impl NetCenterManager {
         #[zbus(header)] header: Header<'_>,
     ) -> Result<bool, zbus::fdo::Error> {
         authorize_firewall_change(&header)?;
-        self.set_persisted_firewall_rule_enabled(rule_id, enabled)
-            .await
+        let res = self
+            .set_persisted_firewall_rule_enabled(rule_id, enabled)
+            .await?;
+        self.reapply_firewall_if_enabled().await?;
+        Ok(res)
+    }
+
+    async fn set_firewall_enforcement_enabled(
+        &self,
+        enabled: bool,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<bool, zbus::fdo::Error> {
+        authorize_firewall_change(&header)?;
+
+        {
+            let mut state = self.state.lock().await;
+            state.firewall_enforcement_enabled = enabled;
+            state.save().map_err(zbus::fdo::Error::Failed)?;
+        }
+
+        if enabled {
+            // Apply plan
+            let (rules, applications) = {
+                let state = self.state.lock().await;
+                let apps = self
+                    .application_cache
+                    .lock()
+                    .ok()
+                    .and_then(|cache| cache.applications().ok())
+                    .unwrap_or_default();
+                (state.firewall_rules.clone(), apps)
+            };
+
+            let (plan, planned_statuses) = plan_firewall(&rules, &applications);
+            let enforcer = crate::firewall::enforcement::FirewallEnforcer::new(
+                &self.traffic_control.nft_binary,
+            );
+            let report = enforcer.apply_plan(&plan, &planned_statuses);
+
+            {
+                let mut report_guard = self.firewall_apply_report.lock().unwrap();
+                *report_guard = Some(report);
+            }
+        } else {
+            // Clear
+            let enforcer = crate::firewall::enforcement::FirewallEnforcer::new(
+                &self.traffic_control.nft_binary,
+            );
+            if let Err(e) = enforcer.clear() {
+                return Err(zbus::fdo::Error::Failed(format!(
+                    "failed to clear firewall: {}",
+                    e
+                )));
+            }
+
+            {
+                let mut report_guard = self.firewall_apply_report.lock().unwrap();
+                *report_guard = None;
+            }
+        }
+
+        Ok(true)
     }
 
     async fn get_firewall_status(&self) -> Result<String, zbus::fdo::Error> {
@@ -1134,7 +1227,29 @@ impl NetCenterManager {
             .and_then(|cache| cache.applications().ok())
             .unwrap_or_default();
         let (_plan, rule_statuses) = plan_firewall(&rules, &applications);
-        let status = build_firewall_status(enforcement_enabled, rule_statuses);
+
+        let status = {
+            let report_opt = self.firewall_apply_report.lock().unwrap().clone();
+            if enforcement_enabled {
+                if let Some(report) = report_opt {
+                    build_firewall_status(
+                        true,
+                        report.active,
+                        report.rule_statuses,
+                        report.setup_error,
+                    )
+                } else {
+                    build_firewall_status(
+                        true,
+                        false,
+                        rule_statuses,
+                        Some("Firewall status not applied yet".to_string()),
+                    )
+                }
+            } else {
+                build_firewall_status(false, false, rule_statuses, None)
+            }
+        };
 
         serde_json::to_string(&status).map_err(|e| {
             zbus::fdo::Error::Failed(format!("failed to serialize firewall status: {e}"))
@@ -1410,6 +1525,7 @@ mod tests {
                 bpf_download_backend: None,
                 download_backend_status: status,
                 startup_effective_mode: DownloadBackendMode::Auto,
+                firewall_apply_report: Arc::new(std::sync::Mutex::new(None)),
             };
 
             let built = manager.build_download_backend_status().await;
@@ -1461,6 +1577,7 @@ mod tests {
                 bpf_download_backend: None,
                 download_backend_status: status,
                 startup_effective_mode: DownloadBackendMode::Legacy,
+                firewall_apply_report: Arc::new(std::sync::Mutex::new(None)),
             };
 
             let built = manager.build_download_backend_status().await;
@@ -1624,6 +1741,7 @@ mod tests {
                 environment_override_active: false,
             },
             startup_effective_mode: DownloadBackendMode::Auto,
+            firewall_apply_report: Arc::new(std::sync::Mutex::new(None)),
         };
 
         // 1. Keine Regeln -> Ok / All checks passed
@@ -1801,6 +1919,7 @@ mod tests {
                 environment_override_active: false,
             },
             startup_effective_mode: DownloadBackendMode::Auto,
+            firewall_apply_report: Arc::new(std::sync::Mutex::new(None)),
         };
 
         // Create a dummy message to get a zbus::message::Header
@@ -1813,14 +1932,60 @@ mod tests {
         // 1. GetFirewallStatus (Read-only, no auth check)
         let status_str = manager.get_firewall_status().await.unwrap();
         let status: netcenter_core::FirewallStatus = serde_json::from_str(&status_str).unwrap();
-        assert!(!status.enforcement_supported);
+        assert!(status.enforcement_supported);
         assert!(!status.enforcement_enabled);
         assert!(!status.active);
-        assert_eq!(status.backend, "not implemented");
+        assert_eq!(status.backend, "nftables");
+        assert!(status.message.is_none());
+
+        // 1b. SetFirewallEnforcementEnabled should fail with AccessDenied because authorize_firewall_change will fail (missing sender in header)
+        let enable_enforce_res = manager
+            .set_firewall_enforcement_enabled(true, header.clone())
+            .await;
+        assert!(matches!(
+            enable_enforce_res,
+            Err(zbus::fdo::Error::AccessDenied(_))
+        ));
+
+        // 1c. Get status when enabled but no report yet
+        {
+            let mut state_guard = manager.state.lock().await;
+            state_guard.firewall_enforcement_enabled = true;
+        }
+        let status_str = manager.get_firewall_status().await.unwrap();
+        let status: netcenter_core::FirewallStatus = serde_json::from_str(&status_str).unwrap();
+        assert!(status.enforcement_supported);
+        assert!(status.enforcement_enabled);
+        assert!(!status.active);
+        assert_eq!(status.backend, "nftables");
         assert_eq!(
             status.message.as_deref(),
-            Some("Firewall enforcement is not implemented yet.")
+            Some("Firewall status not applied yet")
         );
+
+        // 1d. Get status when enabled and successful report exists
+        {
+            let mut report_guard = manager.firewall_apply_report.lock().unwrap();
+            *report_guard = Some(crate::firewall::enforcement::FirewallApplyReport {
+                active: true,
+                setup_error: None,
+                rule_statuses: vec![],
+            });
+        }
+        let status_str = manager.get_firewall_status().await.unwrap();
+        let status: netcenter_core::FirewallStatus = serde_json::from_str(&status_str).unwrap();
+        assert!(status.active);
+        assert!(status.message.is_none());
+
+        // Reset state
+        {
+            let mut state_guard = manager.state.lock().await;
+            state_guard.firewall_enforcement_enabled = false;
+        }
+        {
+            let mut report_guard = manager.firewall_apply_report.lock().unwrap();
+            *report_guard = None;
+        }
 
         // 2. SetFirewallRule should fail with AccessDenied because authorize_firewall_change will fail (missing sender in header)
         let rule = netcenter_core::FirewallRule {
@@ -1908,6 +2073,7 @@ mod tests {
                 environment_override_active: false,
             },
             startup_effective_mode: DownloadBackendMode::Auto,
+            firewall_apply_report: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -2032,5 +2198,76 @@ mod tests {
         assert_eq!(reloaded.firewall_rules[0].id, "fw-rule-2");
 
         let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    fn write_fake_nft(temp_dir: &std::path::Path, log_file: &std::path::Path) -> String {
+        let fake_nft = temp_dir.join("fake-nft");
+        std::fs::write(
+            &fake_nft,
+            format!(
+                "#!/bin/sh\nprintf 'nft %s\\n' \"$*\" >> '{}'\nexit 0\n",
+                log_file.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&fake_nft).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_nft, perms).unwrap();
+        fake_nft.to_string_lossy().into_owned()
+    }
+
+    #[tokio::test]
+    async fn test_startup_restores_firewall_when_enabled() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("netcenter-test-fw-startup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let state_path = temp_dir.join("state.json");
+
+        {
+            let mut state = DaemonState::load(state_path.clone()).unwrap();
+            state.firewall_enforcement_enabled = true;
+            state.firewall_rules = vec![netcenter_core::FirewallRule {
+                id: "fw-rule-1".to_string(),
+                target: netcenter_core::FirewallTarget::Global,
+                direction: netcenter_core::FirewallDirection::Outbound,
+                action: netcenter_core::FirewallAction::Block,
+                protocol: netcenter_core::FirewallProtocol::Tcp,
+                endpoint: netcenter_core::FirewallEndpoint::Any,
+                port: netcenter_core::FirewallPortSpec::Single(443),
+                priority: 5,
+                enabled: true,
+                description: Some("Block outgoing HTTPS".to_string()),
+            }];
+            state.save().unwrap();
+        }
+
+        let state = Arc::new(Mutex::new(DaemonState::load(state_path.clone()).unwrap()));
+        let nft_args = temp_dir.join("nft-args");
+        let nft_path = write_fake_nft(&temp_dir, &nft_args);
+
+        let firewall_apply_report = Arc::new(std::sync::Mutex::new(None));
+        {
+            let state_guard = state.lock().await;
+            if state_guard.firewall_enforcement_enabled {
+                let (plan, planned_statuses) = plan_firewall(&state_guard.firewall_rules, &[]);
+                let enforcer = crate::firewall::enforcement::FirewallEnforcer::new(&nft_path);
+                let report = enforcer.apply_plan(&plan, &planned_statuses);
+                *firewall_apply_report.lock().unwrap() = Some(report);
+            }
+        }
+
+        let report = firewall_apply_report.lock().unwrap().clone().unwrap();
+        assert!(report.active);
+        assert_eq!(
+            report.rule_statuses[0].state,
+            netcenter_core::FirewallRuleState::Active
+        );
+
+        let nft_log = std::fs::read_to_string(&nft_args).unwrap();
+        assert!(nft_log.contains("add table inet netcenter_firewall"));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

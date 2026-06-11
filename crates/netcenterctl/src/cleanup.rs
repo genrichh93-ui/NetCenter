@@ -97,6 +97,7 @@ pub(crate) struct CleanupCommands {
     pub(crate) tc: String,
     pub(crate) ip: String,
     pub(crate) bpftool: String,
+    pub(crate) nft: String,
     pub(crate) pin_dir: PathBuf,
     pub(crate) cgroup_root: PathBuf,
 }
@@ -107,6 +108,7 @@ impl CleanupCommands {
             tc: std::env::var("NETCENTER_TC").unwrap_or_else(|_| "tc".to_string()),
             ip: std::env::var("NETCENTER_IP").unwrap_or_else(|_| "ip".to_string()),
             bpftool: std::env::var("NETCENTER_BPFTOOL").unwrap_or_else(|_| "bpftool".to_string()),
+            nft: std::env::var("NETCENTER_NFT").unwrap_or_else(|_| "nft".to_string()),
             pin_dir: bpf_pin_dir_from_environment(),
             cgroup_root: bpf_cgroup_root_from_environment(),
         }
@@ -119,6 +121,7 @@ impl From<&CleanupCommands> for netcenter_system::cleanup::CleanupConfig {
             tc: cmds.tc.clone(),
             ip: cmds.ip.clone(),
             bpftool: cmds.bpftool.clone(),
+            nft: cmds.nft.clone(),
             pin_dir: cmds.pin_dir.clone(),
             cgroup_root: cmds.cgroup_root.clone(),
             preserve_bpf_runtime: false,
