@@ -1,8 +1,10 @@
 mod application_enforcement;
 mod applications;
 mod bpf_backend;
+mod cgroup_match;
 mod daemon;
 mod dbus;
+mod firewall;
 mod sampling;
 mod service;
 mod startup_reconciliation;

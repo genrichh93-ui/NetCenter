@@ -7,6 +7,8 @@ use crate::dbus::authorization::{
     authorize_cleanup_state, authorize_download_backend_change, authorize_firewall_change,
     authorize_rule_change,
 };
+use crate::firewall::planner::plan_firewall;
+use crate::firewall::status::build_firewall_status;
 use crate::sampling::reconciliation::{
     ApplicationDownloadSignatureCache, ApplicationUploadSignatureCache, active_global_limit,
     clear_enforcement, enrich_application_download_class_telemetry, reconcile_application_download,
@@ -1117,33 +1119,22 @@ impl NetCenterManager {
     }
 
     async fn get_firewall_status(&self) -> Result<String, zbus::fdo::Error> {
-        let state = self.state.lock().await;
-
-        let rule_statuses = state
-            .firewall_rules
-            .iter()
-            .map(|r| {
-                let rule_state = if !r.enabled {
-                    netcenter_core::FirewallRuleState::Inactive
-                } else {
-                    netcenter_core::FirewallRuleState::Unsupported
-                };
-                netcenter_core::FirewallRuleStatus {
-                    rule_id: r.id.clone(),
-                    state: rule_state,
-                    message: None,
-                }
-            })
-            .collect();
-
-        let status = netcenter_core::FirewallStatus {
-            enforcement_supported: false,
-            enforcement_enabled: state.firewall_enforcement_enabled,
-            active: false,
-            backend: "not implemented".to_string(),
-            rule_statuses,
-            message: Some("Firewall enforcement is not implemented yet.".to_string()),
+        let (rules, enforcement_enabled) = {
+            let state = self.state.lock().await;
+            (
+                state.firewall_rules.clone(),
+                state.firewall_enforcement_enabled,
+            )
         };
+
+        let applications = self
+            .application_cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.applications().ok())
+            .unwrap_or_default();
+        let (_plan, rule_statuses) = plan_firewall(&rules, &applications);
+        let status = build_firewall_status(enforcement_enabled, rule_statuses);
 
         serde_json::to_string(&status).map_err(|e| {
             zbus::fdo::Error::Failed(format!("failed to serialize firewall status: {e}"))
@@ -2005,7 +1996,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             fw_rule_1_status.state,
-            netcenter_core::FirewallRuleState::Unsupported
+            netcenter_core::FirewallRuleState::Active
         );
 
         let mut invalid_rule =

@@ -3,6 +3,7 @@ use crate::application_enforcement::{
     ApplicationUploadPlan, ApplicationUploadPlanEntry, TransportProtocol,
 };
 use crate::bpf_backend::{DEFAULT_PIN_DIR as DEFAULT_BPF_PIN_DIR, INGRESS_ACTION_PROGRAM_NAME};
+use crate::cgroup_match::{cgroup_level, cgroup_path_candidates, nft_string_literal};
 use crate::state::{DaemonState, validate_global_rule};
 use netcenter_core::{DiagnosticState, Direction, RuleTarget, ServiceDiagnostics};
 use std::collections::{BTreeMap, HashSet};
@@ -1392,103 +1393,6 @@ fn stable_rule_hash(value: &str) -> u32 {
     hash
 }
 
-fn normalized_cgroup_path(path: &str) -> Result<String, String> {
-    let normalized = path.trim().trim_start_matches('/').trim_end_matches('/');
-    if normalized.is_empty() {
-        Err("application cgroup path is empty".to_string())
-    } else {
-        Ok(normalized.to_string())
-    }
-}
-
-fn cgroup_path_candidates(path: &str) -> Result<Vec<String>, String> {
-    let normalized = normalized_cgroup_path(path)?;
-    let mut candidates = Vec::new();
-    push_precise_cgroup_candidate(&mut candidates, normalized.clone());
-    for ancestor in application_cgroup_ancestors(&normalized) {
-        push_precise_cgroup_candidate(&mut candidates, ancestor);
-    }
-    if let Ok(unescaped) = unescape_cgroup_path(&normalized)
-        && unescaped != normalized
-    {
-        push_precise_cgroup_candidate(&mut candidates, unescaped.clone());
-        for ancestor in application_cgroup_ancestors(&unescaped) {
-            push_precise_cgroup_candidate(&mut candidates, ancestor);
-        }
-    }
-    Ok(candidates)
-}
-
-fn push_precise_cgroup_candidate(candidates: &mut Vec<String>, candidate: String) {
-    if is_broad_application_cgroup_match(&candidate) {
-        return;
-    }
-    if !candidates.contains(&candidate) {
-        candidates.push(candidate);
-    }
-}
-
-fn application_cgroup_ancestors(path: &str) -> Vec<String> {
-    let parts = path
-        .split('/')
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>();
-    if parts.len() <= 1 {
-        return Vec::new();
-    }
-
-    let mut ancestors = Vec::new();
-    for level in (1..parts.len()).rev() {
-        let ancestor = parts[..level].join("/");
-        if ancestor.ends_with("/app.slice") {
-            break;
-        }
-        if ancestor.contains("/app.slice/") {
-            ancestors.push(ancestor);
-        }
-    }
-    ancestors
-}
-
-fn is_broad_application_cgroup_match(path: &str) -> bool {
-    path.ends_with("/app.slice")
-}
-
-fn unescape_cgroup_path(path: &str) -> Result<String, String> {
-    let bytes = path.as_bytes();
-    let mut unescaped = String::with_capacity(path.len());
-    let mut index = 0;
-
-    while index < bytes.len() {
-        if bytes[index] == b'\\' && bytes.get(index + 1) == Some(&b'x') {
-            let Some(hex) = path.get(index + 2..index + 4) else {
-                return Err(format!("invalid cgroup escape in {path}"));
-            };
-            let value = u8::from_str_radix(hex, 16)
-                .map_err(|_| format!("invalid cgroup escape \\x{hex} in {path}"))?;
-            unescaped.push(value as char);
-            index += 4;
-        } else {
-            let Some(character) = path[index..].chars().next() else {
-                break;
-            };
-            unescaped.push(character);
-            index += character.len_utf8();
-        }
-    }
-
-    Ok(unescaped)
-}
-
-fn cgroup_level(path: &str) -> Result<usize, String> {
-    let level = path.split('/').filter(|part| !part.is_empty()).count();
-    if level == 0 {
-        Err("application cgroup path is empty".to_string())
-    } else {
-        Ok(level)
-    }
-}
-
 fn download_parent_bits_per_second(global_limit: Option<u64>) -> Result<String, String> {
     global_limit
         .map(|bytes_per_second| {
@@ -1498,19 +1402,6 @@ fn download_parent_bits_per_second(global_limit: Option<u64>) -> Result<String, 
                 .ok_or_else(|| "download limit is too large".to_string())
         })
         .unwrap_or_else(|| Ok(APP_DOWNLOAD_UNLIMITED_BITS_PER_SECOND.to_string()))
-}
-
-fn nft_string_literal(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len() + 2);
-    escaped.push('"');
-    for character in value.chars() {
-        match character {
-            '"' => escaped.push_str("\\\""),
-            _ => escaped.push(character),
-        }
-    }
-    escaped.push('"');
-    escaped
 }
 
 fn command_error(binary: &str, args: &[&str], output: &std::process::Output) -> String {
@@ -1621,6 +1512,7 @@ pub fn reapply_persisted_rules(state: &DaemonState, tc: &TrafficControl) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cgroup_match::{application_cgroup_ancestors, normalized_cgroup_path};
     use netcenter_core::AppIdentity;
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
