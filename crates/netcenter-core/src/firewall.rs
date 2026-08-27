@@ -212,6 +212,34 @@ pub struct FirewallEvent {
     pub reason: Option<String>,
 }
 
+/// Coalesces adjacent events emitted for the same rule and kernel reason.
+///
+/// Kernel enforcement may report one event per packet while a connection is
+/// being rejected. The activity feed is easier to read when such bursts are
+/// represented by one row. Input order is preserved; events are only merged
+/// when their timestamps are monotonic and at most `window_secs` apart.
+pub fn aggregate_firewall_events(events: &[FirewallEvent], window_secs: u64) -> Vec<FirewallEvent> {
+    let mut aggregated: Vec<FirewallEvent> = Vec::with_capacity(events.len());
+
+    for event in events {
+        if let Some(previous) = aggregated.last_mut()
+            && previous.rule_id == event.rule_id
+            && previous.reason == event.reason
+            && event.timestamp >= previous.timestamp
+            && event.timestamp.saturating_sub(previous.timestamp) <= window_secs
+        {
+            previous.timestamp = event.timestamp;
+            previous.packets_delta = previous.packets_delta.saturating_add(event.packets_delta);
+            previous.bytes_delta = previous.bytes_delta.saturating_add(event.bytes_delta);
+            continue;
+        }
+
+        aggregated.push(event.clone());
+    }
+
+    aggregated
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct FirewallStatus {
     pub enforcement_supported: bool,
@@ -857,5 +885,66 @@ mod tests {
         rule.port = FirewallPortSpec::Single(443);
         rule.id.clear();
         assert!(validate_firewall_rule(&rule).is_err());
+    }
+
+    #[test]
+    fn aggregates_adjacent_firewall_event_bursts() {
+        let events = vec![
+            FirewallEvent {
+                rule_id: "rule-a".to_string(),
+                timestamp: 100,
+                packets_delta: 1,
+                bytes_delta: 10,
+                reason: Some("sni_block".to_string()),
+            },
+            FirewallEvent {
+                rule_id: "rule-a".to_string(),
+                timestamp: 102,
+                packets_delta: 2,
+                bytes_delta: 20,
+                reason: Some("sni_block".to_string()),
+            },
+            FirewallEvent {
+                rule_id: "rule-a".to_string(),
+                timestamp: 103,
+                packets_delta: 1,
+                bytes_delta: 30,
+                reason: Some("learned_block".to_string()),
+            },
+            FirewallEvent {
+                rule_id: "rule-a".to_string(),
+                timestamp: 110,
+                packets_delta: 4,
+                bytes_delta: 40,
+                reason: Some("learned_block".to_string()),
+            },
+        ];
+
+        let aggregated = aggregate_firewall_events(&events, 5);
+        assert_eq!(aggregated.len(), 3);
+        assert_eq!(aggregated[0].timestamp, 102);
+        assert_eq!(aggregated[0].packets_delta, 3);
+        assert_eq!(aggregated[0].bytes_delta, 30);
+        assert_eq!(aggregated[1].timestamp, 103);
+        assert_eq!(aggregated[2].timestamp, 110);
+    }
+
+    #[test]
+    fn aggregation_does_not_merge_interleaved_or_out_of_order_events() {
+        let event = |rule_id: &str, timestamp| FirewallEvent {
+            rule_id: rule_id.to_string(),
+            timestamp,
+            packets_delta: 1,
+            bytes_delta: 0,
+            reason: None,
+        };
+        let events = vec![
+            event("rule-a", 100),
+            event("rule-b", 101),
+            event("rule-a", 102),
+            event("rule-a", 99),
+        ];
+
+        assert_eq!(aggregate_firewall_events(&events, 5), events);
     }
 }

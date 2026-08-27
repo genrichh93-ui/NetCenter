@@ -44,6 +44,7 @@
 #define FIREWALL_RULE_FLAG_STRICT 0x01
 #define FIREWALL_DNS_TTL_CAP_SECS 300
 #define FIREWALL_MAX_SNI FP_MAX_SNI
+#define FIREWALL_DOMAIN_SCOPE_BYTES 8
 #define FIREWALL_TLS_INSPECTION_BYTES 4096
 #define FIREWALL_VERDICT_BLOCK 0
 #define FIREWALL_VERDICT_ALLOW 1
@@ -51,7 +52,7 @@
 struct firewall_config {
     __u8 enabled;
     __u8 domain_rules_active;
-    __u8 strict_global; /* ADR-11: drop uninspectable :443 sessions */
+    __u8 strict_global; /* legacy status byte; scope map is authoritative */
     __u8 debug;         /* emit an event on every inspected :443 session */
     __u8 _pad[4];
 };
@@ -103,11 +104,12 @@ struct {
     __uint(max_entries, 256 * 1024);
 } firewall_events_map SEC(".maps");
 
-/* Character-reversed LPM trie for domain rules (ADR-5). Keys are produced by
- * the userspace encoder in netcenter-core/src/domain_trie.rs and mirrored
- * in-kernel from SNI/DNS names. */
+/* Character-reversed LPM trie for domain rules (ADR-5). The first eight data
+ * bytes scope a rule to a cgroup (zero means global); app and global lookups
+ * are performed separately so an app rule can never leak across targets. */
 struct domain_trie_key {
     __u32 prefix_len; /* bits */
+    __u8 cgroup_id[FIREWALL_DOMAIN_SCOPE_BYTES];
     __u8 name[128];
 };
 
@@ -126,8 +128,24 @@ struct {
     __type(value, struct domain_rule_verdict);
 } domain_rules_map SEC(".maps");
 
-/* Learned IP verdicts (DNS snooping ADR-9). */
+struct domain_scope_value {
+    __u8 active;
+    __u8 strict;
+    __u8 _pad[6];
+};
+
+/* Per-target fast path for QUIC/ECH/strict decisions that happen before a
+ * hostname is available. Global scope (key zero) is evaluated as fallback. */
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 8192);
+    __type(key, __u64);
+    __type(value, struct domain_scope_value);
+} domain_scope_map SEC(".maps");
+
+/* Short-lived IP verdicts learned after a matching TLS SNI. */
 struct ip_cache_key {
+    __u64 cgroup_id; /* zero = global */
     __u8 family;
     __u8 _pad[7];
     __u8 addr[16];
@@ -150,9 +168,12 @@ struct {
 static __always_inline int domain_key_verdict(
     struct domain_trie_key *key,
     __u32 key_len,
+    __u64 cgroup_id,
     __u32 *rule_id_out)
 {
-    key->prefix_len = key_len * 8;
+    __builtin_memcpy(
+        key->cgroup_id, &cgroup_id, FIREWALL_DOMAIN_SCOPE_BYTES);
+    key->prefix_len = (FIREWALL_DOMAIN_SCOPE_BYTES + key_len) * 8;
     struct domain_rule_verdict *verdict =
         bpf_map_lookup_elem(&domain_rules_map, key);
     if (!verdict)
@@ -194,6 +215,7 @@ static long reverse_domain_character(__u32 index, void *opaque)
 __attribute__((noinline)) static int domain_rule_lookup_dotted(
     const __u8 *dotted,
     __u32 dotted_len,
+    __u64 cgroup_id,
     __u32 *rule_id_out)
 {
     struct domain_trie_key key = {};
@@ -211,16 +233,47 @@ __attribute__((noinline)) static int domain_rule_lookup_dotted(
     if (iterations < 0 || reverse.failed)
         return -1;
     key.name[dotted_len] = 0;
-    return domain_key_verdict(&key, dotted_len + 1u, rule_id_out);
+    int action = domain_key_verdict(
+        &key, dotted_len + 1u, cgroup_id, rule_id_out);
+    if (action != -1 || cgroup_id == 0)
+        return action;
+    return domain_key_verdict(&key, dotted_len + 1u, 0, rule_id_out);
+}
+
+static __always_inline int domain_scope_active(
+    __u64 cgroup_id,
+    __u8 *strict_out)
+{
+    __u8 active = 0;
+    __u8 strict = 0;
+    if (cgroup_id != 0) {
+        struct domain_scope_value *app =
+            bpf_map_lookup_elem(&domain_scope_map, &cgroup_id);
+        if (app) {
+            active |= app->active;
+            strict |= app->strict;
+        }
+    }
+    __u64 global_id = 0;
+    struct domain_scope_value *global =
+        bpf_map_lookup_elem(&domain_scope_map, &global_id);
+    if (global) {
+        active |= global->active;
+        strict |= global->strict;
+    }
+    *strict_out = strict;
+    return active != 0;
 }
 
 /* Timed LRU lookup (ADR-4): expired entries are a cache miss. */
-static __always_inline int ip_cache_lookup(
+static __always_inline int ip_cache_lookup_one(
+    __u64 cgroup_id,
     __u8 family,
     const __u8 *addr,
     __u32 *rule_id_out)
 {
     struct ip_cache_key key = {};
+    key.cgroup_id = cgroup_id;
     key.family = family;
     __builtin_memcpy(key.addr, addr, 16);
     struct ip_cache_value *value =
@@ -231,6 +284,19 @@ static __always_inline int ip_cache_lookup(
         return -1;
     *rule_id_out = value->rule_id;
     return value->verdict;
+}
+
+static __always_inline int ip_cache_lookup(
+    __u64 cgroup_id,
+    __u8 family,
+    const __u8 *addr,
+    __u32 *rule_id_out)
+{
+    int verdict = ip_cache_lookup_one(
+        cgroup_id, family, addr, rule_id_out);
+    if (verdict != -1 || cgroup_id == 0)
+        return verdict;
+    return ip_cache_lookup_one(0, family, addr, rule_id_out);
 }
 
 static __always_inline int lookup_rule(
@@ -340,12 +406,14 @@ static __always_inline void emit_event_generic(
 }
 
 static __always_inline void ip_cache_write_block(
+    __u64 cgroup_id,
     __u8 family,
     const __u8 *addr,
     __u32 rule_id,
     __u32 ttl_secs)
 {
     struct ip_cache_key key = {};
+    key.cgroup_id = cgroup_id;
     key.family = family;
     __builtin_memcpy(key.addr, addr, 16);
     struct ip_cache_value value = {};
@@ -469,6 +537,8 @@ static __always_inline int firewall_decide(
     if (ctx->type != SOCK_STREAM && ctx->type != SOCK_DGRAM)
         return 1;
 
+    __u64 cgroup_id = bpf_get_current_cgroup_id();
+
     __u8 effective_proto = proto;
     if (effective_proto == 0) {
         effective_proto =
@@ -477,7 +547,7 @@ static __always_inline int firewall_decide(
 
     /* Learned verdicts from DNS snooping (ADR-9) deny at connect time. */
     __u32 learned_rule_id = 0;
-    if (ip_cache_lookup(family, addr, &learned_rule_id) ==
+    if (ip_cache_lookup(cgroup_id, family, addr, &learned_rule_id) ==
         FIREWALL_VERDICT_BLOCK) {
         emit_event(
             ctx, family, effective_proto, port, addr, learned_rule_id,
@@ -486,8 +556,9 @@ static __always_inline int firewall_decide(
     }
 
     /* ADR-1: force QUIC back to TCP while domain rules exist. */
-    if (config->domain_rules_active && effective_proto == IPPROTO_UDP &&
-        port == FIREWALL_QUIC_PORT) {
+    __u8 strict = 0;
+    if (effective_proto == IPPROTO_UDP && port == FIREWALL_QUIC_PORT &&
+        domain_scope_active(cgroup_id, &strict)) {
         emit_event(
             ctx, family, effective_proto, port, addr, 0,
             FIREWALL_EVENT_REASON_QUIC_FALLBACK);
@@ -496,7 +567,7 @@ static __always_inline int firewall_decide(
 
     __u32 rule_id = 0;
     int action = rule_action_for(
-        bpf_get_current_cgroup_id(), family, addr, port, &rule_id);
+        cgroup_id, family, addr, port, &rule_id);
     if (action == FIREWALL_VERDICT_BLOCK) {
         emit_event(
             ctx, family, effective_proto, port, addr, rule_id,
@@ -563,6 +634,11 @@ int firewall_sni_filter(struct __sk_buff *skb)
     if (!config || !config->enabled || !config->domain_rules_active)
         return TC_ACT_PIPE;
 
+    __u64 cgroup_id = bpf_skb_cgroup_id(skb);
+    __u8 strict = 0;
+    if (!domain_scope_active(cgroup_id, &strict))
+        return TC_ACT_PIPE;
+
     __u8 family = 0;
     __u8 proto = 0;
     __u16 dst_port = 0;
@@ -572,7 +648,7 @@ int firewall_sni_filter(struct __sk_buff *skb)
         skb, &family, &payload, &proto, &dst_port, addr);
     if (config->debug) {
         emit_event_generic(
-            bpf_get_current_cgroup_id(),
+            cgroup_id,
             bpf_get_current_pid_tgid() >> 32,
             (__u32)(transported ? 1 : 0), family, proto, dst_port, addr,
             FIREWALL_EVENT_REASON_DEBUG);
@@ -605,20 +681,44 @@ int firewall_sni_filter(struct __sk_buff *skb)
         &sni_len);
 
     if (parsed == FP_ECH_PRESENT) {
-        /* ADR-2: force the browser to retry without ECH. */
-        emit_event_generic(
-            bpf_get_current_cgroup_id(),
-            bpf_get_current_pid_tgid() >> 32,
-            0, family, proto, dst_port, addr,
-            FIREWALL_EVENT_REASON_ECH_DROP);
-        return TC_ACT_SHOT;
+        /* ECH still carries a public outer SNI. Enforce a rule when that
+         * visible name itself matches (for example *.microsoft.com), without
+         * penalizing unrelated ECH connections. */
+        __u32 outer_rule_id = 0;
+        if (sni_len > 0 &&
+            domain_rule_lookup_dotted(
+                sni, sni_len, cgroup_id, &outer_rule_id) ==
+                FIREWALL_VERDICT_BLOCK) {
+            emit_event_generic(
+                cgroup_id,
+                bpf_get_current_pid_tgid() >> 32,
+                outer_rule_id, family, proto, dst_port, addr,
+                FIREWALL_EVENT_REASON_SNI_BLOCK);
+            ip_cache_write_block(
+                cgroup_id, family, addr, outer_rule_id,
+                FIREWALL_DNS_TTL_CAP_SECS);
+            return TC_ACT_SHOT;
+        }
+        /* A silent packet drop does not provide the ECH retry configuration
+         * required by TLS and can cause repeated ClientHello retransmits.
+         * Best-effort mode therefore fails open; strict mode treats ECH as
+         * intentionally uninspectable TLS and closes the connection. */
+        if (strict) {
+            emit_event_generic(
+                cgroup_id,
+                bpf_get_current_pid_tgid() >> 32,
+                0, family, proto, dst_port, addr,
+                FIREWALL_EVENT_REASON_ECH_DROP);
+            return TC_ACT_SHOT;
+        }
+        return TC_ACT_PIPE;
     }
 
     if (parsed == FP_NO_SNI || parsed == FP_TRUNCATED) {
-        /* ADR-11: strict global mode drops uninspectable :443 sessions. */
-        if (config->strict_global) {
+        /* ADR-11: strict mode is evaluated for this app plus global scope. */
+        if (strict) {
             emit_event_generic(
-                bpf_get_current_cgroup_id(),
+                cgroup_id,
                 bpf_get_current_pid_tgid() >> 32,
                 0, family, proto, dst_port, addr,
                 FIREWALL_EVENT_REASON_NO_SNI_STRICT);
@@ -628,81 +728,20 @@ int firewall_sni_filter(struct __sk_buff *skb)
     }
 
     __u32 rule_id = 0;
-    if (domain_rule_lookup_dotted(sni, sni_len, &rule_id) ==
+    if (domain_rule_lookup_dotted(sni, sni_len, cgroup_id, &rule_id) ==
         FIREWALL_VERDICT_BLOCK) {
         emit_event_generic(
-            bpf_get_current_cgroup_id(),
+            cgroup_id,
             bpf_get_current_pid_tgid() >> 32,
             rule_id, family, proto, dst_port, addr,
             FIREWALL_EVENT_REASON_SNI_BLOCK);
         /* ADR-6: learn the verdict so reconnects die at connect(). */
-        ip_cache_write_block(family, addr, rule_id, FIREWALL_DNS_TTL_CAP_SECS);
+        ip_cache_write_block(
+            cgroup_id, family, addr, rule_id,
+            FIREWALL_DNS_TTL_CAP_SECS);
         return TC_ACT_SHOT;
     }
 
-    return TC_ACT_PIPE;
-}
-
-/* ----------------- TC ingress: DNS snarf (ADR-9) ------------------------- */
-
-SEC("classifier")
-int firewall_dns_snarf(struct __sk_buff *skb)
-{
-    __u32 config_key = 0;
-    struct firewall_config *config =
-        bpf_map_lookup_elem(&firewall_config_map, &config_key);
-    if (!config || !config->enabled || !config->domain_rules_active)
-        return TC_ACT_PIPE;
-
-    __u8 family = 0;
-    __u8 proto = 0;
-    __u16 dst_port = 0;
-    __u8 addr[16] = {};
-    void *payload = NULL;
-    if (!parse_to_transport(skb, &family, &payload, &proto, &dst_port, addr))
-        return TC_ACT_PIPE;
-    if (proto != IPPROTO_UDP)
-        return TC_ACT_PIPE;
-
-    void *data = (void *)(long)skb->data;
-    void *data_end = (void *)(long)skb->data_end;
-    /* Responses arrive from a resolver: source port 53 (UDP header ends at
-     * the payload, so sport lives at payload-4). */
-    if (payload < data + 4 || payload + 12 > data_end)
-        return TC_ACT_PIPE;
-    __u16 sport = bpf_ntohs(*(__be16 *)((void *)payload - 4));
-    if (sport != 53)
-        return TC_ACT_PIPE;
-
-    __u8 qname[FP_DNS_MAX_NAME] = {};
-    __u32 qname_len = 0;
-    struct fp_dns_answer answers[FP_DNS_MAX_ANSWERS] = {};
-    (void)qname;
-    __u32 answer_count = 0;
-    if (!parse_dns_response(
-            (void *)skb,
-            (__u32)((const __u8 *)payload - (const __u8 *)data),
-            (__u32)(data_end - data),
-            qname,
-            sizeof(qname),
-            &qname_len,
-            answers,
-            FP_DNS_MAX_ANSWERS,
-            &answer_count))
-        return TC_ACT_PIPE;
-
-    __u32 rule_id = 0;
-    if (domain_rule_lookup_dotted(qname, qname_len, &rule_id) !=
-        FIREWALL_VERDICT_BLOCK)
-        return TC_ACT_PIPE;
-
-    /* ADR-9: BLOCK-only learning with capped TTL. */
-    for (__u32 i = 0; i < FP_DNS_MAX_ANSWERS; i++) {
-        if (i >= answer_count)
-            break;
-        ip_cache_write_block(
-            answers[i].family, answers[i].addr, rule_id, answers[i].ttl);
-    }
     return TC_ACT_PIPE;
 }
 

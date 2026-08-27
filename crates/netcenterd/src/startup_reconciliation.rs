@@ -210,9 +210,9 @@ mod tests {
             &temp_dir,
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
-                 if [ \"$*\" = \"filter show dev wlan0 parent ffff:\" ] && [ ! -f '{}' ]; then echo 'filter protocol all pref 49152 u32 action mirred Egress Redirect to device ifb-netcenter'; fi\n\
-                 if [ \"$*\" = \"filter del dev wlan0 parent ffff: pref 49152\" ]; then touch '{}'; fi\n\
-                 if [ \"$*\" = \"filter show dev tun0 parent ffff:\" ]; then echo 'filter protocol ip pref 1 bpf action pass'; fi\n\
+                 if [ \"$*\" = \"filter show dev wlan0 ingress\" ] && [ ! -f '{}' ]; then echo 'filter protocol all pref 49152 u32 action mirred Egress Redirect to device ifb-netcenter'; fi\n\
+                 if [ \"$*\" = \"filter del dev wlan0 ingress pref 49152\" ]; then touch '{}'; fi\n\
+                 if [ \"$*\" = \"filter show dev tun0 ingress\" ]; then echo 'filter protocol ip pref 1 bpf action pass'; fi\n\
                  exit 0\n",
                 tc_log.display(),
                 redirect_removed.display(),
@@ -258,7 +258,7 @@ mod tests {
             &temp_dir,
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
-                 if [ \"$*\" = \"filter show dev eth0 parent ffff:\" ]; then echo 'filter protocol all pref 49152 u32 action pass'; fi\n\
+                 if [ \"$*\" = \"filter show dev eth0 ingress\" ]; then echo 'filter protocol all pref 49152 u32 action pass'; fi\n\
                  exit 0\n",
                 tc_log.display()
             ),
@@ -318,7 +318,7 @@ mod tests {
         let tc = traffic_control(
             &temp_dir,
             "#!/bin/sh\n\
-             if [ \"$*\" = \"filter show dev wlan0 parent ffff:\" ]; then echo 'permission denied' >&2; exit 2; fi\n\
+             if [ \"$*\" = \"filter show dev wlan0 ingress\" ]; then echo 'permission denied' >&2; exit 2; fi\n\
              exit 0\n"
                 .to_string(),
             format!(
@@ -380,8 +380,8 @@ mod tests {
             &temp_dir,
             format!(
                 "#!/bin/sh\n\
-                 if [ \"$*\" = \"filter show dev eth0 parent ffff:\" ] && [ ! -f '{}' ]; then echo 'filter protocol all pref 49152 u32 action mirred Egress Redirect to device ifb-netcenter'; fi\n\
-                 if [ \"$*\" = \"filter del dev eth0 parent ffff: pref 49152\" ]; then touch '{}'; fi\n\
+                 if [ \"$*\" = \"filter show dev eth0 ingress\" ] && [ ! -f '{}' ]; then echo 'filter protocol all pref 49152 u32 action mirred Egress Redirect to device ifb-netcenter'; fi\n\
+                 if [ \"$*\" = \"filter del dev eth0 ingress pref 49152\" ]; then touch '{}'; fi\n\
                  exit 0\n",
                 redirect_removed.display(),
                 redirect_removed.display(),

@@ -8,7 +8,7 @@ use crate::dbus::authorization::{
     authorize_cleanup_state, authorize_download_backend_change, authorize_firewall_change,
     authorize_rule_change,
 };
-use crate::firewall::status::build_firewall_status;
+use crate::firewall::status::{apply_event_activity, build_firewall_status};
 use crate::sampling::reconciliation::{
     ApplicationDownloadSignatureCache, ApplicationUploadSignatureCache, active_global_limit,
     clear_enforcement, enrich_application_download_class_telemetry, reconcile_application_download,
@@ -157,7 +157,7 @@ pub(crate) fn effective_firewall_backend(
 
 /// Applies the live eBPF hook state to the API status. Hostname rules are
 /// not enforceable with the connect hooks alone: they also need the TC SNI
-/// and DNS programs attached to the active interface.
+/// program attached to the active interface.
 fn apply_firewall_bpf_hook_status(
     status: &mut netcenter_core::FirewallStatus,
     enforcement_enabled: bool,
@@ -296,16 +296,21 @@ pub(crate) fn sync_firewall_bpf_with(
     if let Err(error) = enforcer.set_config(true, domain_active, strict_global, debug) {
         eprintln!("netcenterd: firewall eBPF config sync failed: {error}");
     }
-    let domain_entries =
-        crate::firewall::bpf_enforcer::build_domain_entries(&rules, &handles, &strict_targets);
-    if let Err(error) = enforcer.sync_domain_rules(&domain_entries) {
-        eprintln!("netcenterd: firewall eBPF domain sync failed: {error}");
-    }
     let applications = application_cache
         .lock()
         .ok()
         .and_then(|cache| cache.applications().ok())
         .unwrap_or_default();
+    let domain_entries = crate::firewall::bpf_enforcer::build_domain_entries(
+        &rules,
+        &applications,
+        cgroup_root,
+        &handles,
+        &strict_targets,
+    );
+    if let Err(error) = enforcer.sync_domain_rules(&domain_entries) {
+        eprintln!("netcenterd: firewall eBPF domain sync failed: {error}");
+    }
     let resolutions = hostname_state.snapshot();
     let entries = crate::firewall::bpf_enforcer::build_l4_entries_with_resolutions(
         &rules,
@@ -899,6 +904,7 @@ impl NetCenterManager {
             .iter()
             .cloned()
             .collect();
+        apply_event_activity(&mut firewall_status, &self.firewall_event_store.snapshot());
         let firewall_table_present = std::process::Command::new(&self.traffic_control.nft_binary)
             .args(["list", "table", "inet", "netcenter_firewall"])
             .output()
@@ -921,7 +927,7 @@ impl NetCenterManager {
         {
             if let netcenter_core::DiagnosticState::Ok = tc_diag.netcenter_redirect_filter {
                 self.traffic_control
-                    .tc_output(&["filter", "show", "dev", &interface, "parent", "ffff:"])
+                    .tc_output(&["filter", "show", "dev", &interface, "ingress"])
                     .map(|out| out.contains("bpf") || out.contains("netcenter_ingress_action"))
                     .unwrap_or(false)
             } else {
@@ -968,6 +974,16 @@ impl NetCenterManager {
             None
         };
 
+        let stale_firewall_tc_filters = self
+            .traffic_control
+            .tc_output(&["-j", "filter", "show", "dev", &interface, "egress"])
+            .ok()
+            .and_then(|output| {
+                netcenter_system::firewall_tc::netcenter_firewall_filter_preferences(&output).ok()
+            })
+            .map(|preferences| preferences.len())
+            .unwrap_or(0);
+
         let probe = crate::service::diagnostics::DiagnosticsProbeData {
             enforcement_paused,
             has_download_rules,
@@ -984,6 +1000,7 @@ impl NetCenterManager {
             nft_app_upload_active,
             upload_qdisc_output,
             upload_filter_output,
+            stale_firewall_tc_filters,
         };
 
         let report = crate::service::diagnostics::build_report(&probe, &self.traffic_control);
@@ -1857,7 +1874,7 @@ impl NetCenterManager {
 
         // ADR-12: in eBPF mode there is no nft apply report.  Connect hooks
         // are sufficient for L3/L4 rules, but hostname rules additionally
-        // require both TC classifiers (SNI egress and DNS ingress).
+        // require the TC SNI egress classifier.
         if effective_backend == netcenter_core::FirewallBackendMode::Bpf {
             let (connect_hooks_attached, tc_hooks_attached) = self
                 .firewall_bpf
@@ -1901,6 +1918,7 @@ impl NetCenterManager {
             let state = self.state.lock().await;
             state.firewall_strict_targets.iter().cloned().collect()
         };
+        apply_event_activity(&mut status, &self.firewall_event_store.snapshot());
 
         serde_json::to_string(&status).map_err(|e| {
             zbus::fdo::Error::Failed(format!("failed to serialize firewall status: {e}"))

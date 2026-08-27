@@ -73,7 +73,11 @@ pub enum FirewallCommand {
     /// Show firewall enforcement status
     Status,
     /// Show recent firewall rule-match events
-    Events,
+    Events {
+        /// Include unaggregated internal eBPF mechanism events and Unix timestamps
+        #[arg(long)]
+        raw: bool,
+    },
     /// Show or set the firewall backend (auto, bpf, nftables)
     Backend {
         /// Omit to show the current mode
@@ -210,5 +214,17 @@ mod tests {
                 Commands::Firewall { action } if std::mem::discriminant(&action) == std::mem::discriminant(&expected)
             ));
         }
+    }
+
+    #[test]
+    fn parses_firewall_events_raw_flag() {
+        let cli = Cli::parse_from(["netcenterctl", "firewall", "events", "--raw"]);
+
+        assert!(matches!(
+            cli.command,
+            Commands::Firewall {
+                action: FirewallCommand::Events { raw: true }
+            }
+        ));
     }
 }

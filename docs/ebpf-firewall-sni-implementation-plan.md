@@ -18,25 +18,28 @@ Realisierung einer **robusten, latenzfreien L3/L4/L7-Firewall** auf Basis von **
   - Sobald für ein Ziel (App oder Global) aktive Domain-Regeln existieren, blockiert eBPF an `cgroup/connect4` / `cgroup/connect6` ausgehenden UDP-Traffic auf Port 443 (`QUIC`).
   - **RFC 9000 Konformität:** Browser bemerken den sofortigen UDP-Drop und fallen innerhalb von ~150–300 ms transparent und ohne Nutzerfehlermeldung auf HTTPS via TCP/TLS zurück. Dort greift die SNI-Inspektion.
   - Reiner IP/Port-UDP-Traffic auf anderen Ports bleibt unberührt.
-  - **Bekannte Grenze:** `cgroup/connect4/6` feuert nur bei *connected* UDP-Sockets. Chromium und Firefox/NEQO verbinden ihre QUIC-Sockets und sind damit abgedeckt; Stacks, die unconnected `sendto()` nutzen (z. B. Teile von quic-go/msquic), werden erst durch den nachzulagernden `cgroup/sendmsg`/`sendmsg6`-Hook (M6, gleiche Map-Lookups) abgedeckt.
+  - `cgroup/connect4/6` deckt verbundene UDP-Sockets ab; die in M6 ergänzten
+    `cgroup/sendmsg4/6`-Hooks schließen dieselbe Policy-Lücke für unverbundene
+    `sendto()`-/`sendmsg()`-Aufrufe.
 
 ---
 
 ### ADR-2: Encrypted Client Hello (ECH) Mitigation & Policy
 * **Problem:** Bei ECH (Draft IETF TLS ECH) verschlüsselt der Client den inneren Hostnamen (`inner SNI`). Der sichtbare `outer SNI` ist ein generischer Provider-Name (z. B. `cloudflare-ech.com`).
-* **Entscheidung:** **ECH-Downgrade-Trigger & DNS HTTPS-Record Filter.**
-  1. **DNS Type 65 (HTTPS-RR) Filtering:** eBPF fängt lokale DNS-Antworten ab und filtert das `ech`-Parameterfeld aus `HTTPS`-Records heraus. Browser verhandeln dadurch Standard-TLS-1.3 ohne ECH.
-  2. **Extension Check im ClientHello:** Erkennt der TC-Filter die ECH-Extension (`0xfe0d`) bei aktiviertem Domain-Filter, wird das Paket via `TC_ACT_SHOT` verworfen. Der Browser initiiert den Retry ohne ECH.
-  - **Grenze:** Das HTTPS-RR-Filtering wirkt nur auf Klartext-UDP-DNS. Bei DoH/DoT entfällt Schritt 1; die Garantie bleibt Schritt 2 (siehe ADR-10).
+* **Entscheidung:** **ECH als explizit uninspektierbarer Restfall.**
+  - Der öffentliche äußere SNI bleibt sichtbar und wird zuerst gegen Exact-/Wildcard-Regeln geprüft. Matcht er, wird die Verbindung regulär als `sni_block` geschlossen.
+  - Ein still verworfenes ECH-ClientHello liefert dem Client keine TLS-Retry-Konfiguration und führt in der Praxis zu Retransmits und langen Timeouts. Im Best-Effort-Modus wird ECH deshalb durchgelassen.
+  - Im ausdrücklich aktivierten Strict-Modus wird ECH als uninspektierbares TLS via `TC_ACT_SHOT` geschlossen und als `ech_drop` protokolliert.
+  - Das ursprünglich geplante Umschreiben von DNS-Type-65-Antworten ist nicht Bestandteil des geladenen BPF-Objekts: Der zusätzliche Ingress-Parser überschritt auf realen Kerneln das Verifier-Komplexitätsbudget.
 
 ---
 
 ### ADR-3: Post-Quantum TLS & ClientHello-Fragmentierung (ML-KEM / Kyber)
 * **Problem:** Post-Quantum Key Exchanges (z. B. `X25519MLKEM768`, Chrome/Firefox Default) vergrößern das ClientHello auf 1,7–2,2 KB, wodurch es über 2 TCP-Segmente fragmentiert wird. TCP-Reassembly im BPF-Verifier ist nicht trivial abbildbar.
-* **Entscheidung:** **Kombinierte Inspektions- und Pre-Learning-Strategie.**
+* **Entscheidung:** **Begrenzte Inspektion plus explizite Restfall-Policy.**
   1. **Inspektions-Fenster:** Der TC-Parser scannt das erste Segment bis zur TCP-MSS (1460 Bytes). Bei Standard-TLS-Aufbau liegt die SNI-Extension innerhalb der ersten 512 Bytes.
-  2. **DNS-Snooping Pre-Learning (Fast-Path):** Beim DNS-Lookup der App (`A`/`AAAA`-Antwort) liest ein Socket-Filter die Zuordnung `IP <-> Domain` mit und trägt die IP vorab in die LRU-Map ein. Dadurch greift die Blockierung bereits beim `connect()`-Call, bevor überhaupt ein fragmentiertes TLS-Paket gesendet wird.
-  3. **Restfall-Policy:** Liegt die SNI ausnahmsweise im 2. Segment **und** das Pre-Learning greift nicht (z. B. DoH), entscheidet das Strict-Mode-Flag des Ziels (ADR-11): `strict` verwirft die uninspektierbare :443-Session, `best-effort` (Default) lässt sie einmalig zu und loggt ein Ringbuf-Event `reason=NO_SNI`.
+  2. **SNI-Learning:** Nach einem Domain-Treffer wird die Ziel-IP kurzzeitig und cgroup-scoped als BLOCK in der LRU-Map gespeichert. Folgeverbindungen werden damit bereits am Socket-Hook abgewiesen.
+  3. **Restfall-Policy:** Liegt die SNI außerhalb des Inspektionsfensters, entscheidet das Strict-Mode-Flag des Ziels (ADR-11): `strict` verwirft die uninspektierbare :443-Session, `best-effort` (Default) lässt sie zu.
 
 ---
 
@@ -102,22 +105,17 @@ Referenz-Implementierung: `netcenter-core/src/domain_trie.rs` (6 Unit-Tests).
 
 ---
 
-### ADR-9: DNS-Snooping über TC-Ingress (BLOCK-only)
-* **Problem:** Pre-Learning (ADR-3) und ECH-Strip (ADR-2) benötigen Sicht auf DNS-**Antworten**. Diese laufen ingress, der SNI-Filter hängt jedoch egress.
-* **Entscheidung:** **Eigener Minimal-Hook `firewall_dns_snarf` (TC-Ingress, UDP sport 53).**
-  1. Parsen der Antworten (inkl. DNS-Namenskompression mit `0xC0`-Pointern, bounded loops) und Matching der qname gegen die Reverse-Label-Trie.
-  2. **Nur `BLOCK`-Verdicts werden ins LRU geschrieben** – niemals `ALLOW`. Damit kann DNS-Poisoning den Filter nicht öffnen und das Shared-CDN-IP-Problem (ADR-4) wird im DNS-Pfad gar nicht erst berührt.
-  3. TTL = `min(DNS-Antwort-TTL, 300 s)`, gespeichert als `expires_at_ktime`.
-  4. Der Hook wird nur attacht, wenn mindestens eine aktive Domain-Regel existiert (Null-Kosten sonst) und folgt dem Interface-Reconciler (ADR-7) – auch der Ingress-Bein.
-  5. Grenze: wirkt nur bei Klartext-UDP-DNS (siehe ADR-10).
+### ADR-9: DNS-Snooping über TC-Ingress (zurückgestellt)
+* **Problem:** Ein zusätzlicher DNS-Antwortparser vervielfachte die Verifier-Zustände des bereits komplexen TC-Programms und überschritt auf dem Zielkernel das Limit von einer Million verarbeiteten Instruktionen.
+* **Entscheidung:** Der Parser bleibt als native Fixture-Teststrecke in `firewall_parser.h`, aber `firewall_dns_snarf` wird nicht gebaut oder geladen. Die produktive Durchsetzung beruht auf Socket-L3/L4, TC-SNI/ECH, cgroup-scoped SNI-Learning und Strict-Mode. So bleibt der zentrale Sicherheits-Pfad verifier-stabil.
 
 ---
 
 ### ADR-10: DoH/DoT – dokumentierte Grenze statt Blocker
-* **Problem:** Läuft das Betriebssystem/Browser-Setup über DoH oder DoT, ist DNS für Snooping (ADR-9) und ECH-Strip (ADR-2) unsichtbar.
+* **Problem:** Läuft das Betriebssystem/Browser-Setup über DoH oder DoT, ist DNS für NetCenter grundsätzlich unsichtbar.
 * **Entscheidung:** **Keine DoH-Blockierung in v1.**
   - DoH-Resolver-Blocklisten sind Whack-a-Mole, brechen legitime Setups und verletzen das NetCenter-Prinzip der vorhersagbaren Netzwerkeffekte.
-  - Die Verteidigungstiefe bleibt vollständig wirksam: ECH-Extension-Drop am TC (unabhängig vom DNS-Pfad), SNI-Inspektionsfenster, Strict-Mode (ADR-11).
+  - Die Durchsetzung bleibt vom DNS-Pfad unabhängig: ECH-Extension-Drop am TC, SNI-Inspektionsfenster und Strict-Mode (ADR-11).
   - UI formuliert ehrlich „Domain-Blockierung: best effort"; `doctor` zeigt erkannte DoH-Resolver als Hinweis (ohne Enforcement). Eine optionale DoH-Strategie ist ein eigenständiges zukünftiges Projekt.
 
 ---
@@ -134,7 +132,7 @@ Referenz-Implementierung: `netcenter-core/src/domain_trie.rs` (6 Unit-Tests).
 ### ADR-12: Backend-Fallback & Regel-States im SNI-Zeitalter
 * **Problem:** Ein eBPF-Backend ohne Rückfallweg und mit DNS-basierten Regel-States (`Pending`/`Stale`) ist betrieblich fragil und widerspricht dem bewährten Limiter-Muster.
 * **Entscheidung:**
-  1. **`FirewallBackendMode { Auto, Bpf, Nftables }`** in `DaemonState` (analog `DownloadBackendMode`). `Auto` wählt BPF, wenn der Feature-Check besteht (connect-Hook attachbar, Ringbuf, LPM-Trie, Kernel ≥ 5.8 für Ringbuf; connect-Hooks ab 4.17), sonst nftables. Der nft-Pfad bleibt voll funktionsfähig und ist der Rollback.
+  1. **`FirewallBackendMode { Auto, Bpf, Nftables }`** in `DaemonState` (analog `DownloadBackendMode`). `Auto` wählt BPF, wenn der Feature-Check besteht (connect-Hook attachbar, Ringbuf, LPM-Trie und TCX; Kernel ≥ 6.6), sonst nftables. Der nft-Pfad bleibt voll funktionsfähig und ist der Rollback.
   2. **Regel-States:** Die DNS-basierten Zustände `Pending`/`Stale` entfallen mit M5. Neu: `Armed` (Regel synchronisiert, wartet auf erste Verbindung/Cache-Lernung) und die vorhandenen `Active`/`Failed`/`Unsupported`. Wahrheitsquelle sind Ringbuf-Events und BPF-Counter, nicht DNS.
   3. `doctor` zeigt: gewähltes Backend, gelernte LRU-Einträge (Count), Strict-Flags, Attach-Punkte.
 
@@ -145,8 +143,9 @@ Referenz-Implementierung: `netcenter-core/src/domain_trie.rs` (6 Unit-Tests).
 ```c
 // Reverse-Domain Trie Key
 struct domain_trie_key {
-    __u32 prefix_len;       // Bit-Länge des Schlüssels
-    __u8  reversed_name[256]; // z.B. "\x02de\x0bnexusstream"
+    __u32 prefix_len;       // Bit-Länge von Scope + Domain-Präfix
+    __u8  cgroup_id[8];     // 0 = Global, sonst App-Cgroup (little endian)
+    __u8  reversed_name[128]; // z.B. "\x02de\x0bnexusstream"
 };
 
 // Regel-Payload
@@ -154,16 +153,18 @@ struct firewall_rule_value {
     __u32 rule_id;          // persistenter numerischer Handle (bpf_handle aus DaemonState, restart-stabil)
     __u8  action;           // 0 = BLOCK, 1 = ALLOW
     __u8  flags;            // Bit 0 = STRICT (ADR-11)
-    __u64 target_cgroup_id; // 0 = Global, sonst spezifische App-Cgroup (Sync aus application_cache, wie im Limiter-eBPF-Backend)
-    __u32 hits_count;
-    __u64 hits_bytes;
+};
+
+struct domain_scope_value {
+    __u8 active;            // Ziel besitzt mindestens eine Domain-Regel
+    __u8 strict;            // Ziel blockiert nicht inspizierbares TLS
 };
 
 // LRU IP-Cache Key & Value
 struct ip_cache_key {
     __u64 cgroup_id;        // Cgroup-Isolierung für App-Regeln
-    __u32 daddr_v4;         // Ziel-IPv4 (oder IPv6 Array)
-    __u16 dport;            // Ziel-Port
+    __u8  family;
+    __u8  addr[16];         // Ziel-IPv4 oder IPv6
 };
 
 struct ip_cache_value {
@@ -245,7 +246,7 @@ mit `just build-bpf-firewall`, geladen über **aya** (`CgroupSockAddr`) in
 - [x] L3/L4-Filterung (Hash-Map `firewall_l4_rules_map`, App-Scope vor Global;
       Varianten exakt / any-port / any-addr+any-port) mit direktem Verdict-0-Return (`EPERM`).
 - [x] Sperrung von UDP/443 für Ziele mit aktiven Domain-Regeln (ADR-1) via
-      `firewall_config_map.domain_rules_active`.
+      cgroup-scoped `domain_scope_map` mit separatem Global-Fallback.
 - [x] Ringbuf-Events für Drops (`firewall_events_map`, Consumer folgt in M3).
 - [x] Userspace-Anbindung: aya-Loader, Config-/Regel-Sync, env-gegate Aktivierung
       (seit M5 via `FirewallBackendMode` aktiviert — `netcenterctl firewall backend bpf` —,
@@ -258,15 +259,19 @@ mit `just build-bpf-firewall`, geladen über **aya** (`CgroupSockAddr`) in
 
 Status: implementiert (M2).
 
-- [x] `domain_rules_map` als `BPF_MAP_TYPE_LPM_TRIE` (`BPF_F_NO_PREALLOC`, 4096 Einträge).
+- [x] `domain_rules_map` als cgroup-scoped `BPF_MAP_TYPE_LPM_TRIE`
+      (`BPF_F_NO_PREALLOC`, 4096 Einträge). App-Lookup vor Global-Fallback;
+      eine App-Domain-Regel kann nicht auf andere Anwendungen übergreifen.
 - [x] Userspace-Encoder `netcenter-core/src/domain_trie.rs` (Reverse-Labels mit Längenpräfix + Terminator; Cap 128 Bytes wegen BPF-Stack-Budget; Validierung: Trailing-Dot, leere/überlange Labels, Wildcard-Form `*.`).
 - [x] `parse_firewall_endpoint` akzeptiert Wildcard-Domains (`*.example.com`).
-- [x] BPF TC-Egress Classifier `firewall_sni_filter`: TLS-ClientHello-Parsing (Content-Type, Legacy-Version, Handshake-Type, Session/Cipher/Compression-Skips, Extensions), SNI-Extraktion, Inline-Lowercasing, Trie-Lookup → `TC_ACT_SHOT` + LRU-Lernung (ADR-6) + Ringbuf-Event; ECH-Extension (`0xfe0d`) → Drop (ADR-2). Single-Pass-Extension-Scan: ECH hat Vorrang unabhängig von der Position im Hello.
+- [x] BPF TC-Egress Classifier `firewall_sni_filter`: TLS-ClientHello-Parsing (Content-Type, Legacy-Version, Handshake-Type, Session/Cipher/Compression-Skips, Extensions), SNI-Extraktion, Inline-Lowercasing, Trie-Lookup → `TC_ACT_SHOT` + LRU-Lernung (ADR-6) + Ringbuf-Event; ECH-Extension (`0xfe0d`) wird in Best-Effort durchgelassen und nur in Strict geblockt (ADR-2).
 - [x] Parser als **pure-C-Header** (`bpf/firewall_parser.h`, keine BPF-Helfer) — identische Quelle für Verifier und Native-Tests.
 - [x] **Fixture-Tests** (`just test-bpf-firewall-parser`): minimaler Hello, PQ-gepolstert (~1,9 KB), auf erstes MSS fragmentiert (→ Miss), ECH, ohne SNI, uppercase SNI, DNS-Response mit Kompressions-Pointern + A/AAAA, Query-Abwehr.
-- [x] **TC-Ingress-Hook `firewall_dns_snarf` (ADR-9):** DNS-Antwort-Parsing (Kompressions-Pointer, bounded), qname-Trie-Match, **BLOCK-only**-Lernung ins LRU mit TTL-Cap 300 s; bedingter Attach (nur bei aktiven Domain-Regeln via Config-Map).
+- [x] DNS-Parser-Fixtures bleiben nativ getestet; der experimentelle
+      TC-Ingress-Hook wurde nach realen Verifier-Limitüberschreitungen aus dem
+      produktiven Objekt entfernt (ADR-9).
 - [x] Connect-Hooks prüfen zusätzlich den gelernten LRU-Verdict (timed, ADR-4) → gelernte Blocks greifen bereits beim `connect()`.
-- [x] Userspace-Sync: `build_domain_entries` + `sync_domain_rules` (remove-then-insert mit Tracking), TC-Attach (clsact + Egress/Ingress) am aktuellen Default-Interface; Interface-Lifecycle folgt in M4.
+- [x] Userspace-Sync: `build_domain_entries` + `sync_domain_rules` (remove-then-insert mit Tracking), cgroup-scoped Domain-/Strict-Sync und TCX-Egress-Attach am aktuellen Default-Interface; Interface-Lifecycle folgt in M4.
 
 ### Meilenstein 2b: Regel-Synchronisation
 
@@ -274,14 +279,14 @@ Status: implementiert (M2b).
 
 - [x] Persistente `bpf_handle: u32` pro Firewall-Regel: `DaemonState.firewall_rule_handles` (HashMap rule_id→handle) + `firewall_handle_next`-Zähler, serialisiert über rules.json (`#[serde(default)]`, Legacy-States laden mit Defaults). Handles starten bei 1, werden nie wiederverwendet, Zähler bleibt nach Reload vor Max. Allocation bei Regel-Persistierung, Freigabe bei Regel-Löschung. Fallback im Sync: deterministischer FNV-Hash, falls kein Handle existiert.
 - [x] Cgroup-ID-Sync für App-Regeln: `sync_firewall_bpf_with` (freie Funktion, von Manager-Methode **und** neuem 2-s-Loop `spawn_firewall_bpf_sync_loop` genutzt) aktualisiert die cgroup-scoped L4-Einträge bei App-Churn ohne Warten auf Regel-Mutationen; App beendet → Einträge entfernt.
-- [x] `flags`-Byte (ADR-11): `DaemonState.firewall_strict_targets` (persistiertes Set, Key = `global` oder AppIdentity-String) → Sync in `firewall_rule_verdict.flags`/`domain_rule_verdict.flags` (Bit 0) und `firewall_config_map.strict_global` (nur Global-Ziel wirkt am TC-Layer, App-Strict wird dokumentiert ignoriert). SNI-Filter droppt bei `strict_global` uninspektierbare :443-Sessions (`NO_SNI_STRICT`-Event). D-Bus: `GetFirewallStrictTargets`, `SetFirewallStrict(target_key, strict)` (+ Packaging-Policy), `FirewallStatus.strict_targets` für UI/CLI (M5-Wiring folgt).
+- [x] `flags`-Byte (ADR-11): `DaemonState.firewall_strict_targets` (persistiertes Set, Key = `global` oder AppIdentity-String) → Sync in `firewall_rule_verdict.flags`/`domain_rule_verdict.flags` (Bit 0) und `domain_scope_map`. Global- und App-Strict wirken am TC-Layer jeweils nur im passenden Cgroup-Scope. D-Bus: `GetFirewallStrictTargets`, `SetFirewallStrict(target_key, strict)` (+ Packaging-Policy), `FirewallStatus.strict_targets` für UI/CLI.
 
 ### Meilenstein 3: Timed LRU-Cache & Ringbuffer-Telemetrie
 
 Status: implementiert (M3; LRU + Precedence teilweise bereits mit M2).
 
 - [x] `ip_verdict_lru_map` mit `expires_at_ktime`-Validierung (M2): abgelaufene Einträge sind Cache-Miss.
-- [x] Precedence: das LRU speichert **ausschließlich** `BLOCK`-Verdicts (DNS-Snooping und SNI-Treffer schreiben nur BLOCK, ADR-9) — `BLOCK` kann `ALLOW` damit konstruktiv nie unterlaufen; Nicht-Block-Verdicts werden nicht gecacht, jede Session auf einer Shared-CDN-IP wird erneut per SNI geprüft (`SHARED_REINSPECT`-Semantik ohne eigenen Verdict-Typ).
+- [x] Precedence: das LRU speichert **ausschließlich** cgroup-scoped `BLOCK`-Verdicts nach SNI-Treffern — `BLOCK` kann `ALLOW` damit konstruktiv nie unterlaufen; Nicht-Block-Verdicts werden nicht gecacht, jede Session auf einer Shared-CDN-IP wird erneut per SNI geprüft (`SHARED_REINSPECT`-Semantik ohne eigenen Verdict-Typ).
 - [x] Ringbuf-Einbindung: `FirewallBpfEnforcer::spawn_ringbuf_consumer` nimmt die Map per `take_map` und betreibt einen dedizierten Consumer-Thread (50 ms Poll, kein Async-Fd-Bedarf); Mehrfach-Attach ist durch `take_map` geschützt.
 - [x] Async-Verarbeitung: Kernel-Records (`struct firewall_event`, 48-Byte-Layout) werden zu `FirewallEvent` geparst (`kernel_event_from_bytes`, Unit-getestet inkl. Short-Record-Abwehr), der numerische BPF-Handle wird über `firewall_rule_handles` zurück zur Regel-UUID aufgelöst (Fallback `bpf:<id>`), Reason-Labels sind stabil (`sni_block`, `quic_fallback`, `learned_block`, `ech_drop`, `l4_rule`, `no_sni_strict`).
 - [x] Streaming: Events landen im bestehenden `FirewallEventStore` → D-Bus `GetFirewallEvents` → UI-Aktivitätsfeed und `netcenterctl firewall events` zeigen nun **echte Kernel-Drops** inkl. Reason-Tag (UI-Subtitle `· sni_block`, CLI-Suffix).
@@ -302,13 +307,15 @@ Parser + alle vier Programmnamen).
 BPF nicht in den Stack gesichert und wieder geladen werden — der Verifier
 invalidiert die Bounds (EACCES beim PROG_LOAD). Die Parser nutzen deshalb
 skalare Positions-Cursor mit unmittelbaren Bounds-Prüfen (FP_READ-Makros);
-`fp_cursor` wurde entfernt. Additionally: `qdisc_add_clsact` schlägt mit
-`NLM_F_EXCL` fehl, wenn clsact schon existiert (Limiter/NetworkManager) — der
-Attach prüft dann `tc qdisc show` und fährt fort.
+`fp_cursor` wurde entfernt. Eine weitere Live-Erkenntnis: klassische Netlink-
+TC-Filter überleben den Prozess und sammelten sich bei Neustarts an. Die
+Firewall verlangt deshalb TCX (Linux ≥ 6.6); dessen ungepinnter Link-FD wird
+beim Prozessende garantiert geschlossen. Ein Startup-Reconciler entfernt
+gezielt Altfilter mit dem BPF-Namen `firewall_sni_filter`.
 
-- [x] Unpinned `bpf_link`: seit M1 Standard — aya-Loader, Links werden vom
-  Daemon gehalten (`take_map`-Ringbuf ebenso); Crash/SIGKILL detacht alle
-  Hooks in 0 ms (Fail-Open, ADR-8).
+- [x] Unpinned `bpf_link`: cgroup- und TCX-Links werden vom Daemon gehalten;
+  Crash/SIGKILL detacht alle Hooks sofort (Fail-Open, ADR-8). Ein expliziter
+  `Drop` deckt kontrollierte Backend-/Interface-Wechsel ab.
 - [x] Interface-Lifecycle (ADR-7): `FirewallBpfEnforcer::ensure_tc_interface`
   vergleicht im 2-s-Sync-Loop die aktuelle Default-Route (`default_interface`)
   mit der attachierten Schnittstelle und zieht die TC-Filter bei
@@ -318,7 +325,8 @@ Attach prüft dann `tc qdisc show` und fährt fort.
 - [x] `netcenterctl doctor emergency-flush`: entfernt die nftables-Tabelle
   `inet netcenter_firewall` (Abwesenheit = INFO), meldet geladene
   Firewall-eBPF-Programme aus `bpftool prog show` (WARN, falls ein Daemon
-  noch läuft — niemals kill), räumt ein ggf. verbliebenes Pin-Verzeichnis
+  noch läuft — niemals kill), entfernt gezielt alte klassische Netlink-TC-
+  Filter, räumt ein ggf. verbliebenes Pin-Verzeichnis
   `/sys/fs/bpf/netcenter_firewall` weg und weist darauf hin, dass die
   ungepinnten Hooks mit dem Daemon sterben und Limiter-Artefakte unberührt
   bleiben. Reiner Report-Kern ist unit-getestet (`summarize_firewall_programs`,
@@ -337,17 +345,18 @@ Status: implementiert (M5; E2E-Verifikation = manuelle Matrix unten).
   Hostname-Refresh-Loop (`getaddrinfo`, 60-s-Jitter) laufen **ausschließlich**
   bei effektivem Nftables-Backend (`uses_nftables_firewall_backend`-Gate am
   Startup-Apply, Loop-Spawn und DNS-Refresh); im Bpf-Modus warten
-  Hostname-Regeln auf DNS-Snooping/SNI statt resolviert zu werden.
+  Hostname-Regeln auf SNI-Treffer statt resolviert zu werden.
 - [x] UI-Regel-States: neues `FirewallRuleState::Armed` — im Bpf-Modus werden
   `Pending`-Hostname-Regeln (kein Userspace-DNS mehr) als „Synced into kernel
-  maps; waits for the first connection" gemeldet. Doctor (Counts, Labels,
-  Finding), CLI-State-Label und Status-JSON führen `Armed` durch.
+  maps; waits for the first connection" gemeldet. Der erste echte Kernel-
+  Treffer befördert die zugehörige Regel zu `Active`; synthetische `bpf:0`-
+  Events zählen nicht. Doctor (Counts, Labels, Finding), CLI-State-Label und
+  Status-JSON führen `Armed` durch.
 - [x] `FirewallStatus.backend` meldet den **effektiven** Backend-String
   (`ebpf`/`nftables`); Backend-Wechsel detacht sofort die BPF-Hooks und
   reapplyt den anderen Pfad.
 - [x] Koexistenz: Firewall-SNI-Drop läuft am TC-Egress **vor** dem Qdisc-
-  Shaping (spart Bandbreite); der Limiter nutzt TCX-Ingress + qdiscs,
-  der Firewall-Ingress-Snarf liest nur DNS (nie blockierend) — keine
+  Shaping (spart Bandbreite); der Limiter nutzt TCX-Ingress + qdiscs — keine
   Prioritätskonflikte; Cgroup-Hooks sind unabhängig.
 - [ ] Manuelle E2E-Matrix (Live-Host, siehe `docs/manual-firewall-test.md`):
   fragmentierter PQ-ClientHello (X25519MLKEM768), Cloudflare-Anycast-Rotation,
@@ -373,14 +382,16 @@ Status: implementiert (M6).
 | Testfall | Testmethode | Erwartetes Ergebnis |
 | :--- | :--- | :--- |
 | **QUIC Bypass** | `curl --http3 https://blocked.de` | UDP/443 gedroppt $\rightarrow$ Fallback auf TCP $\rightarrow$ Blockiert |
-| **ECH Test** | Chrome mit `--enable-features=EncryptedClientHello` | ECH-Downgrade $\rightarrow$ Standard-SNI erkannt $\rightarrow$ Blockiert |
-| **Post-Quantum TLS** | TLS 1.3 Handshake mit `X25519MLKEM768` (1,8 KB Hello) | SNI im 1. MSS-Fenster erkannt oder Pre-Learning Cache greift |
+| **ECH Best-Effort** | Chrome mit aktiviertem ECH, Strict aus | Sichtbarer Outer-SNI wird gefiltert; unbekannter Inner-SNI läuft ohne künstliche Retransmit-Timeouts |
+| **ECH Strict** | Chrome mit aktiviertem ECH, Strict an | Uninspektierbare Verbindung wird geschlossen und als `ech_drop` protokolliert |
+| **Post-Quantum TLS** | TLS 1.3 Handshake mit `X25519MLKEM768` (1,8 KB Hello) | SNI im Inspektionsfenster erkannt; Strict blockiert den uninspektierbaren Restfall |
 | **Shared CDN-IP** | `blocked-site.com` und `allowed-site.com` auf gleicher IP | `blocked-site.com` = Block, `allowed-site.com` = Allow |
 | **Crash Safety** | `kill -9 $(pidof netcenterd)` | Alle BPF-Links detachen sofort $\rightarrow$ Netzwerk bleibt 100 % offen |
 | **Startup Latenz** | `netcenterctl firewall enable` Zeitmessung | Aktivierung in **< 10 ms** ohne DNS-Wartezeit |
 | **Strict-Mode** | Domain-Regel + Strict + PQ/DoH-Szenario | Uninspektierbare :443-Session wird gedroppt, Event `NO_SNI_STRICT` |
 | **Best-Effort Default** | dgl. ohne Strict | Session läuft einmalig, Event `NO_SNI`, keine dauerhafte Öffnung |
-| **DNS-Snooping Poisoning** | Manipulierte DNS-Antwort für geblockte Domain mit gefälschter TTL | BLOCK-Eintrag respektiert TTL-Cap (300 s); kein ALLOW aus DNS möglich |
+| **App-Isolation** | App-Regel `*.example.com`, Abruf aus Ziel-App und zweiter App | Ziel-App wird blockiert; zweite App bleibt unbeeinflusst |
+| **Unconnected UDP** | `sendto()` an UDP/443 bei aktiver Domain-Regel | `sendmsg4/6` liefert sofort `EPERM` |
 | **Backend-Rollback** | `FirewallBackendMode=Nftables` erzwingen | nft-Pfad übernimmt vollständig, BPF-Hooks detach |
 | **Crash während Aktiv** | `kill -9` mit aktiven Domain-Regeln | Hooks detach (Fail-Open), Regeln bleiben persistiert, Neustart armed sofort |
 
@@ -395,9 +406,10 @@ Status: implementiert (M6).
 | `BPF_MAP_TYPE_LRU_HASH` | 4.10 | ✓ |
 | Bounded Loops (Verifier) | 5.3 | ✓ |
 | `BPF_MAP_TYPE_RINGBUF` | 5.8 | ✓ |
+| TCX (`BPF_LINK_TYPE_TCX`) | 6.6 | ✓ |
 
 Integrationsnotizen:
 
-- **Map-Lifecycle:** Firewall-Maps werden **nicht** gepinnt (ADR-8). `domain_rules_map` wird bei jedem Daemon-Start vollständig aus `rules.json` rebuildet; der LRU-Inhalt ist bewusst flüchtig (Re-Learning in < 1 s durch ersten Traffic bzw. DNS-Snooping).
-- **Koexistenz mit dem Limiter:** Die bestehenden Programme in `bpf/netcenter_mark.bpf.c` (`cgroup/sock_create`, tc action) und der neue Firewall-Code teilen sich eine Objektdatei, aber eigene Maps und Sektionen. TC-Prioritäten: Firewall-Drop **vor** Shaping-Strukturen (spart Bandbreite); exakte Handles werden in M4 festgelegt und in `docs/architecture.md` dokumentiert.
+- **Map-Lifecycle:** Firewall-Maps werden **nicht** gepinnt (ADR-8). `domain_rules_map` und `domain_scope_map` werden bei jedem Daemon-Start vollständig aus `rules.json` und den laufenden App-Cgroups rebuildet; der LRU-Inhalt ist bewusst flüchtig.
+- **Koexistenz mit dem Limiter:** `bpf/netcenter_mark.bpf.c` und `bpf/netcenter_firewall.bpf.c` sind getrennte Objektdateien mit eigenen Maps und Sektionen. TC-Priorität: Firewall-Drop **vor** Shaping-Strukturen (spart Bandbreite).
 - **pkcheck-Fix (2026-08):** Der blockierende `pkcheck`-Aufruf im Async-Executor wurde auf `spawn_blocking` umgestellt. Er war die Hauptursache der beobachteten Aktivierungs-Latenzen neben dem DNS-Polling; letzteres entfällt mit M5 vollständig.

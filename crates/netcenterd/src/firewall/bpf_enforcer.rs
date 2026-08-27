@@ -1,15 +1,17 @@
 //! eBPF socket-layer firewall enforcement (M1).
 //!
 //! Loads `netcenter_firewall.bpf.o` via aya and attaches the
-//! `cgroup/connect4`/`connect6` hooks with **unpinned** links (ADR-8): the
-//! daemon owns the file descriptors, so a crash detaches every hook
+//! cgroup and TC hooks with **unpinned** links (ADR-8): on modern kernels the
+//! daemon owns TCX file descriptors, so a crash detaches every hook
 //! immediately (fail-open). Dropping [`FirewallBpfEnforcer`] detaches as well.
 
 use aya::maps::{Array, HashMap as AyaHashMap, LpmTrie};
 use aya::programs::Link;
 use aya::programs::tc::SchedClassifierLinkId;
+use aya::programs::tc::TcAttachOptions;
 use aya::programs::{
-    CgroupAttachMode, CgroupSockAddr, CgroupSockAddrAttachType, SchedClassifier, TcAttachType,
+    CgroupAttachMode, CgroupSockAddr, CgroupSockAddrAttachType, LinkOrder, SchedClassifier,
+    TcAttachType,
 };
 use netcenter_core::{
     ApplicationSnapshot, FirewallEndpoint, FirewallPortSpec, FirewallRule, FirewallTarget,
@@ -29,7 +31,10 @@ const SNI_FILTER_PROGRAM: &str = "firewall_sni_filter";
 const CONFIG_MAP: &str = "firewall_config_map";
 const L4_RULES_MAP: &str = "firewall_l4_rules_map";
 const DOMAIN_RULES_MAP: &str = "domain_rules_map";
-const DOMAIN_KEY_DATA_SIZE: usize = 128;
+const DOMAIN_SCOPE_MAP: &str = "domain_scope_map";
+const DOMAIN_CGROUP_BYTES: usize = 8;
+const DOMAIN_NAME_BYTES: usize = 128;
+const DOMAIN_KEY_DATA_SIZE: usize = DOMAIN_CGROUP_BYTES + DOMAIN_NAME_BYTES;
 const GLOBAL_CGROUP_ID: u64 = 0;
 pub const FAMILY_INET: u8 = 2;
 pub const FAMILY_INET6: u8 = 10;
@@ -203,6 +208,7 @@ pub fn build_l4_entries_with_resolutions(
 /// One domain trie entry (exact or wildcard suffix rule).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DomainEntry {
+    pub cgroup_id: u64,
     pub key: Vec<u8>,
     pub prefix_len_bits: u32,
     pub rule_id: u32,
@@ -213,6 +219,8 @@ pub struct DomainEntry {
 /// Hostnames starting with `*.` become suffix (wildcard) rules.
 pub fn build_domain_entries(
     rules: &[FirewallRule],
+    apps: &[ApplicationSnapshot],
+    cgroup_root: &Path,
     handles: &HashMap<String, u32>,
     strict_targets: &HashSet<String>,
 ) -> Vec<DomainEntry> {
@@ -229,22 +237,74 @@ pub fn build_domain_entries(
             Ok(key) => key,
             Err(_) => continue,
         };
-        let prefix_len_bits = key.len() as u32 * 8;
-        entries.push(DomainEntry {
-            key,
-            prefix_len_bits,
-            rule_id: handles
-                .get(&rule.id)
-                .copied()
-                .unwrap_or_else(|| rule_bpf_handle(rule)),
-            strict: strict_targets.contains(&rule.target.to_string()),
-        });
+        let cgroup_ids: Vec<u64> = match &rule.target {
+            FirewallTarget::Global => vec![GLOBAL_CGROUP_ID],
+            FirewallTarget::Application(identity) => apps
+                .iter()
+                .filter(|app| &app.identity == identity)
+                .filter_map(|app| cgroup_id_for_path(cgroup_root, &app.cgroup_path).ok())
+                .collect(),
+        };
+        let prefix_len_bits = (DOMAIN_CGROUP_BYTES + key.len()) as u32 * 8;
+        let rule_id = handles
+            .get(&rule.id)
+            .copied()
+            .unwrap_or_else(|| rule_bpf_handle(rule));
+        let strict = strict_targets.contains(&rule.target.to_string());
+        for cgroup_id in cgroup_ids {
+            entries.push(DomainEntry {
+                cgroup_id,
+                key: key.clone(),
+                prefix_len_bits,
+                rule_id,
+                strict,
+            });
+        }
     }
+    entries.sort_by(|left, right| {
+        left.cgroup_id
+            .cmp(&right.cgroup_id)
+            .then_with(|| left.prefix_len_bits.cmp(&right.prefix_len_bits))
+            .then_with(|| left.key.cmp(&right.key))
+            .then_with(|| left.rule_id.cmp(&right.rule_id))
+    });
     entries
 }
 
-/// Stable numeric handle for a rule (M2b will persist this in DaemonState;
-/// for M1 the handle is derived deterministically from the rule id).
+fn domain_key_data(entry: &DomainEntry) -> Option<[u8; DOMAIN_KEY_DATA_SIZE]> {
+    if entry.key.len() > DOMAIN_NAME_BYTES {
+        return None;
+    }
+    let mut data = [0u8; DOMAIN_KEY_DATA_SIZE];
+    data[..DOMAIN_CGROUP_BYTES].copy_from_slice(&entry.cgroup_id.to_le_bytes());
+    data[DOMAIN_CGROUP_BYTES..DOMAIN_CGROUP_BYTES + entry.key.len()].copy_from_slice(&entry.key);
+    Some(data)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DomainScopeEntry {
+    pub cgroup_id: u64,
+    pub strict: bool,
+}
+
+/// Collapses domain rules into the per-target fast path used by the kernel
+/// before a hostname is available (QUIC, ECH and strict-mode decisions).
+pub fn build_domain_scopes(entries: &[DomainEntry]) -> Vec<DomainScopeEntry> {
+    let mut scopes = std::collections::BTreeMap::<u64, bool>::new();
+    for entry in entries {
+        scopes
+            .entry(entry.cgroup_id)
+            .and_modify(|strict| *strict |= entry.strict)
+            .or_insert(entry.strict);
+    }
+    scopes
+        .into_iter()
+        .map(|(cgroup_id, strict)| DomainScopeEntry { cgroup_id, strict })
+        .collect()
+}
+
+/// Deterministic fallback handle for legacy state without the persistent M2b
+/// rule-handle mapping. New rules receive a persisted handle in DaemonState.
 pub fn rule_bpf_handle(rule: &FirewallRule) -> u32 {
     let mut hash: u32 = 0x811c9dc5;
     for byte in rule.id.as_bytes() {
@@ -279,6 +339,7 @@ pub struct FirewallBpfEnforcer {
     bpf: aya::Ebpf,
     previous_entries: Vec<FirewallL4Entry>,
     previous_domain_keys: Vec<(u32, [u8; DOMAIN_KEY_DATA_SIZE])>,
+    previous_domain_scopes: Vec<u64>,
     tc_attachment: Option<TcAttachment>,
 }
 
@@ -322,6 +383,7 @@ impl FirewallBpfEnforcer {
             bpf,
             previous_entries: Vec::new(),
             previous_domain_keys: Vec::new(),
+            previous_domain_scopes: Vec::new(),
             tc_attachment: None,
         };
 
@@ -363,26 +425,22 @@ impl FirewallBpfEnforcer {
     }
 
     /// Attaches the SNI filter (egress) and records its link for the M4
-    /// interface lifecycle. Hostname IPs are refreshed in userspace; the
-    /// optional DNS sniffer is deliberately not loaded because its parser
-    /// exceeds the verifier complexity budget on real-world kernels.
+    /// interface lifecycle. The experimental DNS sniffer is deliberately not
+    /// part of the loaded object because it exceeds the verifier complexity
+    /// budget on real-world kernels.
     fn attach_tc(&mut self, interface: &str) -> Result<(), String> {
-        // aya creates clsact with NLM_F_EXCL: when the qdisc already exists
-        // (limiter, NetworkManager, ...), the kernel answers EEXIST and aya
-        // surfaces "Exclusivity flag on". clsact being present is exactly
-        // what we need — verify and continue.
-        if let Err(error) = aya::programs::tc::qdisc_add_clsact(interface) {
-            let clsact_present = std::process::Command::new("tc")
-                .args(["qdisc", "show", "dev", interface])
-                .output()
-                .map(|output| String::from_utf8_lossy(&output.stdout).contains("clsact"))
-                .unwrap_or(false);
-            if !clsact_present {
-                return Err(format!(
-                    "failed to add clsact qdisc on {interface}: {error}"
-                ));
-            }
+        // Builds before the TCX migration used classic netlink attachments.
+        // Those survive process exit, retain their maps and accumulated on
+        // every daemon restart. Remove only filters identified by our BPF
+        // program name before establishing the managed link.
+        let stale_count =
+            netcenter_system::firewall_tc::remove_netcenter_firewall_tc_filters(interface)?;
+        if stale_count > 0 {
+            println!(
+                "netcenterd: removed {stale_count} stale firewall TC filter(s) from {interface}"
+            );
         }
+
         let name = SNI_FILTER_PROGRAM;
         let program: &mut SchedClassifier = self
             .bpf
@@ -395,19 +453,18 @@ impl FirewallBpfEnforcer {
                 .load()
                 .map_err(|e| format!("failed to load {name}: {e}"))?;
         }
-        // Prefer the classic netlink attachment deterministically: TCX
-        // ordering interacts badly with coexisting clsact users on some
-        // setups.
-        let link_id =
-            program
-                .attach_with_options(
-                    interface,
-                    TcAttachType::Egress,
-                    aya::programs::tc::TcAttachOptions::Netlink(
-                        aya::programs::tc::NlOptions::default(),
-                    ),
-                )
-                .map_err(|e| format!("failed to attach {name} to {interface}: {e}"))?;
+        // TCX is a real BPF link: closing the unpinned FD on daemon exit
+        // removes the classifier immediately. Requiring TCX (Linux >= 6.6)
+        // is intentional; silently falling back to persistent netlink filters
+        // would violate the firewall's fail-open guarantee. Run before other
+        // TCX consumers so blocked traffic never reaches shaping programs.
+        let link_id = program
+            .attach_with_options(
+                interface,
+                TcAttachType::Egress,
+                TcAttachOptions::TcxOrder(LinkOrder::first()),
+            )
+            .map_err(|e| format!("failed to attach {name} to {interface}: {e}"))?;
         self.tc_attachment = Some(TcAttachment {
             interface: interface.to_string(),
             links: vec![(name, link_id)],
@@ -517,37 +574,63 @@ impl FirewallBpfEnforcer {
 
     /// Replaces the domain trie contents with the given entries (M2).
     pub fn sync_domain_rules(&mut self, entries: &[DomainEntry]) -> Result<(), String> {
+        {
+            let map = self
+                .bpf
+                .map_mut(DOMAIN_RULES_MAP)
+                .ok_or_else(|| format!("{DOMAIN_RULES_MAP} not found in BPF object"))?;
+            let mut trie: LpmTrie<_, [u8; DOMAIN_KEY_DATA_SIZE], [u8; VALUE_SIZE]> =
+                LpmTrie::try_from(map).map_err(|e| format!("{DOMAIN_RULES_MAP}: {e}"))?;
+
+            for (prefix_len, data) in &self.previous_domain_keys {
+                let _ = trie.remove(&aya::maps::lpm_trie::Key::new(*prefix_len, *data));
+            }
+            let mut current = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let Some(data) = domain_key_data(entry) else {
+                    continue;
+                };
+                let mut value = [0u8; VALUE_SIZE];
+                value[0..4].copy_from_slice(&entry.rule_id.to_le_bytes());
+                value[4] = VERDICT_BLOCK;
+                value[5] = u8::from(entry.strict);
+                trie.insert(
+                    &aya::maps::lpm_trie::Key::new(entry.prefix_len_bits, data),
+                    value,
+                    0,
+                )
+                .map_err(|e| format!("failed to insert domain rule: {e}"))?;
+                current.push((entry.prefix_len_bits, data));
+            }
+            self.previous_domain_keys = current;
+        }
+
         let map = self
             .bpf
-            .map_mut(DOMAIN_RULES_MAP)
-            .ok_or_else(|| format!("{DOMAIN_RULES_MAP} not found in BPF object"))?;
-        let mut trie: LpmTrie<_, [u8; DOMAIN_KEY_DATA_SIZE], [u8; VALUE_SIZE]> =
-            LpmTrie::try_from(map).map_err(|e| format!("{DOMAIN_RULES_MAP}: {e}"))?;
-
-        for (prefix_len, data) in &self.previous_domain_keys {
-            let _ = trie.remove(&aya::maps::lpm_trie::Key::new(*prefix_len, *data));
+            .map_mut(DOMAIN_SCOPE_MAP)
+            .ok_or_else(|| format!("{DOMAIN_SCOPE_MAP} not found in BPF object"))?;
+        let mut scopes: AyaHashMap<_, u64, [u8; VALUE_SIZE]> =
+            AyaHashMap::try_from(map).map_err(|e| format!("{DOMAIN_SCOPE_MAP}: {e}"))?;
+        for cgroup_id in &self.previous_domain_scopes {
+            let _ = scopes.remove(cgroup_id);
         }
-        let mut current = Vec::with_capacity(entries.len());
-        for entry in entries {
-            let mut data = [0u8; DOMAIN_KEY_DATA_SIZE];
-            if entry.key.len() > DOMAIN_KEY_DATA_SIZE {
-                continue;
-            }
-            data[..entry.key.len()].copy_from_slice(&entry.key);
+        let current_scopes = build_domain_scopes(entries);
+        for entry in &current_scopes {
             let mut value = [0u8; VALUE_SIZE];
-            value[0..4].copy_from_slice(&entry.rule_id.to_le_bytes());
-            value[4] = VERDICT_BLOCK;
-            value[5] = u8::from(entry.strict);
-            trie.insert(
-                &aya::maps::lpm_trie::Key::new(entry.prefix_len_bits, data),
-                value,
-                0,
-            )
-            .map_err(|e| format!("failed to insert domain rule: {e}"))?;
-            current.push((entry.prefix_len_bits, data));
+            value[0] = 1;
+            value[1] = u8::from(entry.strict);
+            scopes
+                .insert(entry.cgroup_id, value, 0)
+                .map_err(|e| format!("failed to insert domain scope: {e}"))?;
         }
-        self.previous_domain_keys = current;
+        self.previous_domain_scopes = current_scopes.iter().map(|entry| entry.cgroup_id).collect();
         Ok(())
+    }
+}
+
+impl Drop for FirewallBpfEnforcer {
+    fn drop(&mut self) {
+        self.detach_tc();
     }
 }
 
@@ -842,7 +925,13 @@ mod m2_tests {
             host_rule("exact", "nexusstream.de", true),
             host_rule("wild", "*.nexusstream.de", true),
         ];
-        let entries = build_domain_entries(&rules, &HashMap::new(), &HashSet::new());
+        let entries = build_domain_entries(
+            &rules,
+            &[],
+            Path::new("/sys/fs/cgroup"),
+            &HashMap::new(),
+            &HashSet::new(),
+        );
         assert_eq!(entries.len(), 2);
 
         let exact = &entries[0];
@@ -854,8 +943,29 @@ mod m2_tests {
             wild.key[..wild.key.len() - 1],
             exact.key[..exact.key.len() - 1]
         );
-        assert_eq!(exact.prefix_len_bits, exact.key.len() as u32 * 8);
-        assert_eq!(wild.prefix_len_bits, wild.key.len() as u32 * 8);
+        assert_eq!(exact.cgroup_id, GLOBAL_CGROUP_ID);
+        assert_eq!(wild.cgroup_id, GLOBAL_CGROUP_ID);
+        assert_eq!(
+            exact.prefix_len_bits,
+            (DOMAIN_CGROUP_BYTES + exact.key.len()) as u32 * 8
+        );
+        assert_eq!(
+            wild.prefix_len_bits,
+            (DOMAIN_CGROUP_BYTES + wild.key.len()) as u32 * 8
+        );
+        let exact_data = domain_key_data(exact).unwrap();
+        assert_eq!(&exact_data[..DOMAIN_CGROUP_BYTES], &[0; 8]);
+        assert_eq!(
+            &exact_data[DOMAIN_CGROUP_BYTES..DOMAIN_CGROUP_BYTES + exact.key.len()],
+            exact.key.as_slice()
+        );
+        assert_eq!(
+            build_domain_scopes(&entries),
+            vec![DomainScopeEntry {
+                cgroup_id: GLOBAL_CGROUP_ID,
+                strict: false,
+            }]
+        );
         assert_ne!(exact.rule_id, wild.rule_id);
     }
 
@@ -879,11 +989,71 @@ mod m2_tests {
             rule.target = FirewallTarget::Application(AppIdentity::DesktopId("chrome".to_string()));
             rule
         });
-        // App-scoped hostname rules are global in the trie for M2 (the SNI
-        // layer cannot attribute TLS handshakes to cgroups); they are still
-        // inserted so the domain blocks at the SNI layer.
-        let entries = build_domain_entries(&rules, &HashMap::new(), &HashSet::new());
+        // App-scoped rules without a running target must not become global.
+        let entries = build_domain_entries(
+            &rules,
+            &[],
+            Path::new("/sys/fs/cgroup"),
+            &HashMap::new(),
+            &HashSet::new(),
+        );
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn app_domain_rule_is_scoped_to_the_running_cgroup() {
+        let cgroup_root =
+            std::env::temp_dir().join(format!("netcenter-domain-scope-{}", std::process::id()));
+        let relative_cgroup = "user.slice/app-chrome";
+        let app_cgroup = cgroup_root.join(relative_cgroup);
+        std::fs::create_dir_all(&app_cgroup).unwrap();
+
+        let identity = AppIdentity::DesktopId("chrome".to_string());
+        let mut rule = host_rule("app", "*.example.com", true);
+        rule.target = FirewallTarget::Application(identity.clone());
+        let app = ApplicationSnapshot {
+            identity,
+            display_name: "Chrome".to_string(),
+            icon_name: None,
+            primary_exe_path: "/usr/bin/chrome".to_string(),
+            uid: 1000,
+            cgroup_path: relative_cgroup.to_string(),
+            pids: vec![1],
+            upload_bytes_total: 0,
+            download_bytes_total: 0,
+            upload_rate_bps: 0,
+            download_rate_bps: 0,
+            matched_rule_ids: Vec::new(),
+            state: netcenter_core::RuleState::Active,
+            error_message: None,
+            processes: Vec::new(),
+        };
+
+        let entries = build_domain_entries(
+            &[rule],
+            &[app],
+            &cgroup_root,
+            &HashMap::new(),
+            &HashSet::new(),
+        );
+        let expected_cgroup_id = std::fs::metadata(&app_cgroup).unwrap().ino();
         assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].cgroup_id, expected_cgroup_id);
+        let data = domain_key_data(&entries[0]).unwrap();
+        assert_eq!(
+            &data[..DOMAIN_CGROUP_BYTES],
+            &expected_cgroup_id.to_le_bytes()
+        );
+        assert_eq!(
+            build_domain_scopes(&entries),
+            vec![DomainScopeEntry {
+                cgroup_id: expected_cgroup_id,
+                strict: false,
+            }]
+        );
+        assert_ne!(entries[0].cgroup_id, GLOBAL_CGROUP_ID);
+
+        std::fs::remove_dir_all(cgroup_root).ok();
     }
 
     #[test]
@@ -892,7 +1062,13 @@ mod m2_tests {
             host_rule("bad", "a..b", true),
             host_rule("good", "example.com", true),
         ];
-        let entries = build_domain_entries(&rules, &HashMap::new(), &HashSet::new());
+        let entries = build_domain_entries(
+            &rules,
+            &[],
+            Path::new("/sys/fs/cgroup"),
+            &HashMap::new(),
+            &HashSet::new(),
+        );
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].key, b"moc.elpmaxe\0".to_vec());
     }
@@ -958,7 +1134,8 @@ mod m2b_tests {
                 .any(|entry| entry.rule_id != 42 && entry.addr[..4] == [5, 6, 7, 8])
         );
 
-        let domains = build_domain_entries(&rules, &handles, &strict);
+        let domains =
+            build_domain_entries(&rules, &[], Path::new("/sys/fs/cgroup"), &handles, &strict);
         assert_eq!(domains.len(), 1);
         assert_eq!(domains[0].rule_id, 43);
         assert!(domains[0].strict);
@@ -1070,7 +1247,8 @@ pub mod events {
 }
 
 /// Verifies the shipped firewall object parses cleanly with aya — this guards
-/// the BPF section names (`cgroup/connect4|6`, `classifier`) against
+/// the BPF section names (`cgroup/connect4|6`, `cgroup/sendmsg4|6`,
+/// `classifier`) against
 /// regressions like the rejected generic `tc` section (aya-obj only accepts
 /// `classifier` for SCHED_CLS). Skipped when the object was not built.
 #[cfg(test)]
@@ -1091,11 +1269,16 @@ fn object_parses_with_aya_if_present() {
         "firewall_sendmsg4",
         "firewall_sendmsg6",
         "firewall_sni_filter",
-        "firewall_dns_snarf",
     ] {
         assert!(
             object.programs.contains_key(expected),
             "object {path:?} is missing program {expected}"
+        );
+    }
+    for expected in [DOMAIN_RULES_MAP, DOMAIN_SCOPE_MAP] {
+        assert!(
+            object.maps.contains_key(expected),
+            "object {path:?} is missing map {expected}"
         );
     }
 }

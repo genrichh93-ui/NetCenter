@@ -4,9 +4,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use netcenter_core::{
     AppIdentity, ApplicationSnapshot, FirewallAction, FirewallDirection, FirewallEndpoint,
     FirewallPortSpec, FirewallProtocol, FirewallRule, FirewallRuleState, FirewallStatus,
-    FirewallTarget, firewall_rule_id, parse_firewall_endpoint, parse_firewall_port,
-    validate_firewall_rule,
+    FirewallTarget, aggregate_firewall_events, firewall_rule_id, parse_firewall_endpoint,
+    parse_firewall_port, validate_firewall_rule,
 };
+
+const EVENT_AGGREGATION_WINDOW_SECS: u64 = 5;
 
 use crate::client::NetCenterManagerProxy;
 
@@ -21,12 +23,12 @@ pub(crate) async fn run_firewall_command(
         crate::cli::FirewallCommand::Status => {
             print_status(&firewall_status(&proxy).await?);
         }
-        crate::cli::FirewallCommand::Events => {
+        crate::cli::FirewallCommand::Events { raw } => {
             let json = proxy.get_firewall_events().await?;
             let events: Vec<netcenter_core::FirewallEvent> = serde_json::from_str(&json)?;
             let rules_json = proxy.get_firewall_rules().await?;
             let rules: Vec<netcenter_core::FirewallRule> = serde_json::from_str(&rules_json)?;
-            print_events(&events, &rules);
+            print_events(&events, &rules, raw);
         }
         crate::cli::FirewallCommand::Backend { mode } => match mode.as_deref() {
             None => {
@@ -296,13 +298,32 @@ fn print_status(status: &FirewallStatus) {
     }
 }
 
-fn print_events(events: &[netcenter_core::FirewallEvent], rules: &[netcenter_core::FirewallRule]) {
-    if events.is_empty() {
+fn print_events(
+    events: &[netcenter_core::FirewallEvent],
+    rules: &[netcenter_core::FirewallRule],
+    raw: bool,
+) {
+    let display_events = if raw {
+        events.to_vec()
+    } else {
+        let visible: Vec<_> = events
+            .iter()
+            .filter(|event| event.rule_id != "bpf:0")
+            .cloned()
+            .collect();
+        aggregate_firewall_events(&visible, EVENT_AGGREGATION_WINDOW_SECS)
+    };
+
+    if display_events.is_empty() {
         println!("No firewall events recorded yet.");
         return;
     }
 
-    for event in events {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    for event in &display_events {
         let description = rules
             .iter()
             .find(|rule| rule.id == event.rule_id)
@@ -316,10 +337,15 @@ fn print_events(events: &[netcenter_core::FirewallEvent], rules: &[netcenter_cor
                 )
             })
             .unwrap_or_else(|| format!("rule {}", event.rule_id));
+        let timestamp = if raw {
+            event.timestamp.to_string()
+        } else {
+            format_event_age(now, event.timestamp)
+        };
         match &event.reason {
             Some(reason) => println!(
                 "[{}] {}: +{} packets / +{} bytes ({}, {})",
-                event.timestamp,
+                timestamp,
                 description,
                 event.packets_delta,
                 event.bytes_delta,
@@ -328,9 +354,20 @@ fn print_events(events: &[netcenter_core::FirewallEvent], rules: &[netcenter_cor
             ),
             None => println!(
                 "[{}] {}: +{} packets / +{} bytes ({})",
-                event.timestamp, description, event.packets_delta, event.bytes_delta, event.rule_id
+                timestamp, description, event.packets_delta, event.bytes_delta, event.rule_id
             ),
         }
+    }
+}
+
+fn format_event_age(now: u64, timestamp: u64) -> String {
+    let age = now.saturating_sub(timestamp);
+    match age {
+        0..=4 => "just now".to_string(),
+        5..=59 => format!("{age}s ago"),
+        60..=3599 => format!("{}m ago", age / 60),
+        3600..=86_399 => format!("{}h ago", age / 3600),
+        _ => format!("{}d ago", age / 86_400),
     }
 }
 
@@ -477,5 +514,14 @@ mod tests {
         });
 
         assert!(result.unwrap_err().contains("Ports can only be specified"));
+    }
+
+    #[test]
+    fn formats_event_age_for_humans() {
+        assert_eq!(format_event_age(100, 100), "just now");
+        assert_eq!(format_event_age(100, 91), "9s ago");
+        assert_eq!(format_event_age(500, 380), "2m ago");
+        assert_eq!(format_event_age(10_000, 1_000), "2h ago");
+        assert_eq!(format_event_age(100, 200), "just now");
     }
 }

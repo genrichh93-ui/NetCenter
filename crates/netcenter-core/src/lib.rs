@@ -183,6 +183,10 @@ mod tests {
             DiagnosticState::Ok
         );
         assert_eq!(
+            ingress_qdisc_state("qdisc clsact ffff: parent ffff:fff1"),
+            DiagnosticState::Ok
+        );
+        assert_eq!(
             ingress_qdisc_state("qdisc cake 8001: root refcnt 2"),
             DiagnosticState::Missing
         );

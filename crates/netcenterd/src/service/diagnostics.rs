@@ -16,6 +16,7 @@ pub(crate) struct DiagnosticsProbeData {
     pub nft_app_upload_active: bool,
     pub upload_qdisc_output: Option<String>,
     pub upload_filter_output: Option<String>,
+    pub stale_firewall_tc_filters: usize,
 }
 
 fn firewall_uses_nftables(status: &netcenter_core::FirewallStatus) -> bool {
@@ -298,6 +299,22 @@ pub(crate) fn evaluate_findings(probe: &DiagnosticsProbeData) -> Vec<DiagnosticF
                 remediation: Some("Restart netcenterd or disable and re-enable firewall enforcement.".to_string()),
             });
         }
+    }
+
+    if probe.stale_firewall_tc_filters > 0 {
+        findings.push(DiagnosticFinding {
+            id: "firewall.tc_filters.stale".to_string(),
+            severity: DiagnosticSeverity::Error,
+            title: "Stale firewall TC filters remain attached".to_string(),
+            detail: format!(
+                "{} classic NetCenter firewall filter(s) remain attached and can outlive netcenterd.",
+                probe.stale_firewall_tc_filters
+            ),
+            remediation: Some(
+                "Restart the updated daemon or run `sudo netcenterctl doctor emergency-flush`."
+                    .to_string(),
+            ),
+        });
     }
 
     if !probe.enforcement_paused {
@@ -586,6 +603,7 @@ mod tests {
             nft_app_upload_active: true,
             upload_qdisc_output: None,
             upload_filter_output: None,
+            stale_firewall_tc_filters: 0,
         }
     }
 
@@ -777,6 +795,20 @@ mod tests {
 
         let findings = evaluate_findings(&probe);
         assert!(!findings.iter().any(|f| f.id == "firewall.table.missing"));
+    }
+
+    #[test]
+    fn stale_classic_firewall_filters_are_an_error() {
+        let mut probe = make_probe_data();
+        probe.stale_firewall_tc_filters = 3;
+
+        let findings = evaluate_findings(&probe);
+        let finding = findings
+            .iter()
+            .find(|finding| finding.id == "firewall.tc_filters.stale")
+            .expect("stale TC filters should be reported");
+        assert_eq!(finding.severity, DiagnosticSeverity::Error);
+        assert!(finding.detail.contains("3 classic"));
     }
 
     #[test]

@@ -45,9 +45,9 @@ static int fp_load_memcpy(
 /*
  * Parses a TLS record payload and extracts the SNI host name of a
  * ClientHello. `ctx`/`payload_offset` address the first payload byte,
- * `payload_len` is its length. Returns FP_SNI_FOUND (name copied,
- * copied), FP_ECH_PRESENT, FP_NO_SNI, FP_NOT_CLIENTHELLO or
- * FP_TRUNCATED.
+ * `payload_len` is its length. Returns FP_SNI_FOUND (name copied),
+ * FP_ECH_PRESENT (outer SNI copied when present), FP_NO_SNI,
+ * FP_NOT_CLIENTHELLO or FP_TRUNCATED.
  */
 #ifdef NETCENTER_FIREWALL_BPF
 struct fp_tls_extension_loop_ctx {
@@ -238,9 +238,9 @@ static int parse_clienthello_sni(
     }
 #endif
 
-    if (ech_seen)
-        return FP_ECH_PRESENT;
     if (!sni_found || name_block_len < 5u) {
+        if (ech_seen)
+            return FP_ECH_PRESENT;
         if (available_extensions_end < extensions_end)
             return FP_TRUNCATED;
         return FP_NO_SNI;
@@ -259,7 +259,7 @@ static int parse_clienthello_sni(
     if (FP_LOAD(ctx, name_list_offset + 5u, sni_out, name_len))
         return FP_TRUNCATED;
     *sni_len_out = name_len;
-    return FP_SNI_FOUND;
+    return ech_seen ? FP_ECH_PRESENT : FP_SNI_FOUND;
 }
 
 /* ---------------- DNS response parsing (ADR-9) ---------------- */

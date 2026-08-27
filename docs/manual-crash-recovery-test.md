@@ -76,7 +76,7 @@ Repeat the crash while disconnected from the VPN. Connect the VPN before
 restarting the daemon, then verify:
 
 ```bash
-sudo tc filter show dev wlan0 parent ffff:
+sudo tc filter show dev wlan0 ingress
 sudo ./target/debug/netcenterctl doctor --verbose
 ```
 
@@ -96,3 +96,19 @@ sudo ./target/debug/netcenterctl doctor --verbose
 The second cleanup must report already-absent state without destructive
 warnings. Doctor must report the backend as inactive and no NetCenter download
 artifacts.
+
+## Firewall TCX Fail-Open
+
+With eBPF firewall enforcement active, verify that the SNI classifier is a
+TCX link and that no legacy netlink filter exists:
+
+```bash
+sudo bpftool net show dev wlan0
+tc -j filter show dev wlan0 egress
+```
+
+`bpftool` should list `firewall_sni_filter` under TCX egress; the second
+command should return `[]`. Stop or kill `netcenterd`, then repeat both probes.
+The firewall TCX entry must disappear immediately and the classic filter list
+must remain empty. Restarting the daemon repeatedly must never create filters
+with priorities around `49152`.

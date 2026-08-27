@@ -69,8 +69,8 @@ src/
     hostname_refresh.rs         Bounded hostname resolution store and refresh
     bpf_enforcer.rs             eBPF socket-layer enforcement (M1–M4, aya loader,
                                 unpinned links, active when the firewall backend
-                                resolves to `bpf`; connect4/6 hooks, TC SNI filter,
-                                DNS snarf, domain trie + timed LRU)
+                                resolves to `bpf`; connect4/6 + sendmsg4/6 hooks,
+                                TC SNI filter, scoped domain trie + timed LRU)
 bpf/netcenter_firewall.bpf.c   Firewall eBPF object (separate from the limiter's
 bpf/firewall_parser.h          object; parsers are pure C, natively tested via
 bpf/tests/parser_test.c        `just test-bpf-firewall-parser`)
@@ -177,24 +177,25 @@ the owned nftables table in verbose mode.
   global rules.
 - **Pause integration:** Pausing enforcement removes the firewall table;
   resuming refreshes hostname resolutions immediately and reapplies.
-- **eBPF layer (backend `bpf`; `auto` prefers it when the object exists):** connect4/6 hooks at the
-  root cgroup plus TC egress (SNI) and ingress (DNS snarf) filters on the
-  current default interface. All links are unpinned (fail-open on crash). The
+- **eBPF layer (backend `bpf`; `auto` prefers it when the object exists):** connect4/6 and
+  sendmsg4/6 hooks at the root cgroup plus a TCX egress (SNI) filter on the
+  current default interface. All links are unpinned (fail-open on crash); a
+  startup cleanup removes persistent filters left by pre-TCX builds. The
   2 s sync loop follows interface/VPN changes (`ensure_tc_interface`) and
-  updates cgroup-scoped rules on app churn. Kernel events stream into the
-  activity feed with reasons (`sni_block`, `quic_fallback`, …).
+  updates cgroup-scoped L4 and domain rules on app churn. Kernel events stream
+  into the activity feed with reasons (`sni_block`, `quic_fallback`, …).
   `netcenterctl doctor emergency-flush` removes persistent firewall artifacts.
 
 ## Test Count
 
 | Crate | Tests |
 |-------|-------|
-| netcenter-core | 50 |
-| netcenter-system | 10 |
-| netcenter-ui | 58 |
-| netcenterctl | 25 |
-| netcenterd | 206 |
-| **Total** | **349** |
+| netcenter-core | 59 |
+| netcenter-system | 13 |
+| netcenter-ui | 62 |
+| netcenterctl | 30 |
+| netcenterd | 236 |
+| **Total** | **400** |
 
 ## Known Technical Debt
 

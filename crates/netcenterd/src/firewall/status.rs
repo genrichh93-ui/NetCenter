@@ -1,5 +1,8 @@
 use super::enforcement::FirewallEnforcer;
-use netcenter_core::{FirewallEvent, FirewallRuleCounter, FirewallRuleStatus, FirewallStatus};
+use netcenter_core::{
+    FirewallEvent, FirewallRuleCounter, FirewallRuleState, FirewallRuleStatus, FirewallStatus,
+};
+use std::collections::HashSet;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,6 +22,25 @@ pub fn build_firewall_status(
         rule_counters: Vec::new(),
         counters_refreshed_at: None,
         strict_targets: Vec::new(),
+    }
+}
+
+/// Promotes armed eBPF rules after the kernel has reported a concrete match.
+/// The event store is the runtime source of truth for the eBPF backend; an
+/// armed rule without a hit remains ready but unproven.
+pub fn apply_event_activity(status: &mut FirewallStatus, events: &[FirewallEvent]) {
+    let hit_rules = events
+        .iter()
+        .filter(|event| !event.rule_id.starts_with("bpf:"))
+        .map(|event| event.rule_id.as_str())
+        .collect::<HashSet<_>>();
+    for rule_status in &mut status.rule_statuses {
+        if rule_status.state == FirewallRuleState::Armed
+            && hit_rules.contains(rule_status.rule_id.as_str())
+        {
+            rule_status.state = FirewallRuleState::Active;
+            rule_status.message = Some("Kernel match observed".to_string());
+        }
     }
 }
 
@@ -119,6 +141,60 @@ mod tests {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
+
+    #[test]
+    fn event_promotes_matching_armed_rule_to_active() {
+        let mut status = build_firewall_status(
+            true,
+            true,
+            vec![FirewallRuleStatus {
+                rule_id: "fw-hit".to_string(),
+                state: FirewallRuleState::Armed,
+                message: Some("waiting".to_string()),
+            }],
+            None,
+        );
+        let events = vec![FirewallEvent {
+            rule_id: "fw-hit".to_string(),
+            timestamp: 42,
+            packets_delta: 1,
+            bytes_delta: 0,
+            reason: Some("sni_block".to_string()),
+        }];
+
+        apply_event_activity(&mut status, &events);
+
+        assert_eq!(status.rule_statuses[0].state, FirewallRuleState::Active);
+        assert_eq!(
+            status.rule_statuses[0].message.as_deref(),
+            Some("Kernel match observed")
+        );
+    }
+
+    #[test]
+    fn raw_fallback_event_does_not_activate_a_rule() {
+        let mut status = build_firewall_status(
+            true,
+            true,
+            vec![FirewallRuleStatus {
+                rule_id: "fw-waiting".to_string(),
+                state: FirewallRuleState::Armed,
+                message: None,
+            }],
+            None,
+        );
+        let events = vec![FirewallEvent {
+            rule_id: "bpf:0".to_string(),
+            timestamp: 42,
+            packets_delta: 1,
+            bytes_delta: 0,
+            reason: Some("quic_fallback".to_string()),
+        }];
+
+        apply_event_activity(&mut status, &events);
+
+        assert_eq!(status.rule_statuses[0].state, FirewallRuleState::Armed);
+    }
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(

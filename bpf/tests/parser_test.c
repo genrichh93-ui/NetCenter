@@ -162,6 +162,8 @@ int main(void)
     build_clienthello(buffer, &len, "cloudflare-ech.com", 1, 0);
     parsed = parse_clienthello_sni(buffer, 0, len, sni, &sni_len);
     CHECK(parsed == FP_ECH_PRESENT, "ech extension detected");
+    CHECK(sni_len == 18 && memcmp(sni, "cloudflare-ech.com", sni_len) == 0,
+          "ech outer sni copied for policy matching");
 
     /* 6. ClientHello without any SNI extension */
     build_clienthello(buffer, &len, NULL, 0, 0);

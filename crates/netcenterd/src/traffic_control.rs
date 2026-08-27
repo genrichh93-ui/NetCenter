@@ -160,14 +160,11 @@ impl TrafficControl {
             "del",
             "dev",
             &interface,
-            "parent",
-            "ffff:",
+            "ingress",
             "pref",
             DOWNLOAD_FILTER_PREF,
         ])?;
-        if !self.has_ingress_filters(&interface)? {
-            self.run_tc(&["qdisc", "del", "dev", &interface, "ingress"])?;
-        }
+        self.remove_empty_legacy_ingress_qdisc(&interface)?;
         self.run_tc(&["qdisc", "del", "dev", DOWNLOAD_IFB, "root"])?;
         self.run_ip(&["link", "del", DOWNLOAD_IFB])?;
         Ok(Some(interface))
@@ -302,14 +299,11 @@ impl TrafficControl {
             "del",
             "dev",
             &interface,
-            "parent",
-            "ffff:",
+            "ingress",
             "pref",
             DOWNLOAD_FILTER_PREF,
         ])?;
-        if !self.has_ingress_filters(&interface)? {
-            self.run_tc(&["qdisc", "del", "dev", &interface, "ingress"])?;
-        }
+        self.remove_empty_legacy_ingress_qdisc(&interface)?;
         self.run_tc(&["qdisc", "del", "dev", DOWNLOAD_IFB, "root"])?;
         self.run_ip(&["link", "del", DOWNLOAD_IFB])?;
         Ok(Some(interface))
@@ -330,8 +324,7 @@ impl TrafficControl {
             "del",
             "dev",
             interface,
-            "parent",
-            "ffff:",
+            "ingress",
             "pref",
             DOWNLOAD_FILTER_PREF,
         ]) && !is_absent_tc_error(&error)
@@ -339,17 +332,10 @@ impl TrafficControl {
             return Err(error);
         }
 
-        match self.has_ingress_filters(interface) {
-            Ok(false) => {
-                if let Err(error) = self.run_tc(&["qdisc", "del", "dev", interface, "ingress"])
-                    && !is_absent_tc_error(&error)
-                {
-                    return Err(error);
-                }
-            }
-            Ok(true) => {}
-            Err(error) if is_absent_tc_error(&error) => {}
-            Err(error) => return Err(error),
+        if let Err(error) = self.remove_empty_legacy_ingress_qdisc(interface)
+            && !is_absent_tc_error(&error)
+        {
+            return Err(error);
         }
         Ok(true)
     }
@@ -402,7 +388,7 @@ impl TrafficControl {
     }
 
     fn diagnose_netcenter_redirect_filter(&self, interface: &str) -> DiagnosticState {
-        match self.tc_output(&["filter", "show", "dev", interface, "parent", "ffff:"]) {
+        match self.tc_output(&["filter", "show", "dev", interface, "ingress"]) {
             Ok(output) => netcenter_core::netcenter_redirect_filter_state(
                 &output,
                 DOWNLOAD_FILTER_PREF,
@@ -479,6 +465,7 @@ impl TrafficControl {
         let created_ifb = if !self.ifb_exists()? {
             if self.has_ingress_qdisc(interface)?
                 && !self.has_netcenter_redirect_filter(interface)?
+                && self.has_ingress_filters(interface)?
             {
                 return Err(format!(
                     "{interface} already has unmanaged ingress traffic-control configuration; refusing to overwrite it"
@@ -490,12 +477,14 @@ impl TrafficControl {
             false
         };
 
+        let mut created_ingress_qdisc = false;
         let setup_result = (|| {
             self.run_ip(&["link", "set", "dev", DOWNLOAD_IFB, "up"])?;
             if !self.has_ingress_qdisc(interface)? {
                 self.run_tc(&[
                     "qdisc", "add", "dev", interface, "handle", "ffff:", "ingress",
                 ])?;
+                created_ingress_qdisc = true;
             } else if !self.has_netcenter_redirect_filter(interface)?
                 && self.has_ingress_filters(interface)?
             {
@@ -509,8 +498,7 @@ impl TrafficControl {
                 "del",
                 "dev",
                 interface,
-                "parent",
-                "ffff:",
+                "ingress",
                 "pref",
                 DOWNLOAD_FILTER_PREF,
             ]);
@@ -518,9 +506,7 @@ impl TrafficControl {
         })();
 
         if let Err(error) = setup_result {
-            if created_ifb {
-                self.cleanup_partial_download_setup(interface);
-            }
+            self.cleanup_partial_download_setup(interface, created_ingress_qdisc, created_ifb);
             return Err(error);
         }
 
@@ -533,8 +519,7 @@ impl TrafficControl {
             "add".to_string(),
             "dev".to_string(),
             interface.to_string(),
-            "parent".to_string(),
-            "ffff:".to_string(),
+            "ingress".to_string(),
             "protocol".to_string(),
             "all".to_string(),
             "pref".to_string(),
@@ -1132,19 +1117,27 @@ impl TrafficControl {
         self.run_tc(&args)
     }
 
-    fn cleanup_partial_download_setup(&self, interface: &str) {
+    fn cleanup_partial_download_setup(
+        &self,
+        interface: &str,
+        created_ingress_qdisc: bool,
+        created_ifb: bool,
+    ) {
         let _ = self.run_tc(&[
             "filter",
             "del",
             "dev",
             interface,
-            "parent",
-            "ffff:",
+            "ingress",
             "pref",
             DOWNLOAD_FILTER_PREF,
         ]);
-        let _ = self.run_tc(&["qdisc", "del", "dev", interface, "ingress"]);
-        let _ = self.run_ip(&["link", "del", DOWNLOAD_IFB]);
+        if created_ingress_qdisc {
+            let _ = self.run_tc(&["qdisc", "del", "dev", interface, "ingress"]);
+        }
+        if created_ifb {
+            let _ = self.run_ip(&["link", "del", DOWNLOAD_IFB]);
+        }
     }
 
     pub(crate) fn ifb_exists(&self) -> Result<bool, String> {
@@ -1161,15 +1154,27 @@ impl TrafficControl {
         ))
     }
 
+    fn remove_empty_legacy_ingress_qdisc(&self, interface: &str) -> Result<(), String> {
+        if self.has_ingress_filters(interface)? {
+            return Ok(());
+        }
+
+        let output = self.tc_output(&["qdisc", "show", "dev", interface])?;
+        if output.lines().any(|line| line.contains("qdisc ingress ")) {
+            self.run_tc(&["qdisc", "del", "dev", interface, "ingress"])?;
+        }
+        Ok(())
+    }
+
     fn has_ingress_filters(&self, interface: &str) -> Result<bool, String> {
         Ok(!self
-            .tc_output(&["filter", "show", "dev", interface, "parent", "ffff:"])?
+            .tc_output(&["filter", "show", "dev", interface, "ingress"])?
             .trim()
             .is_empty())
     }
 
     fn has_netcenter_redirect_filter(&self, interface: &str) -> Result<bool, String> {
-        let output = self.tc_output(&["filter", "show", "dev", interface, "parent", "ffff:"])?;
+        let output = self.tc_output(&["filter", "show", "dev", interface, "ingress"])?;
         Ok(has_netcenter_redirect_filter_output(&output))
     }
 
@@ -1640,10 +1645,10 @@ mod tests {
         assert!(ip_log.contains(&format!("link set dev {DOWNLOAD_IFB} up")));
         assert!(tc_log.contains(&format!("qdisc add dev {interface} handle ffff: ingress")));
         assert!(tc_log.contains(&format!(
-            "filter del dev {interface} parent ffff: pref {DOWNLOAD_FILTER_PREF}"
+            "filter del dev {interface} ingress pref {DOWNLOAD_FILTER_PREF}"
         )));
         assert!(tc_log.contains(&format!(
-            "filter add dev {interface} parent ffff: protocol all pref {DOWNLOAD_FILTER_PREF} u32 match u32 0 0 action mirred egress redirect dev {DOWNLOAD_IFB}"
+            "filter add dev {interface} ingress protocol all pref {DOWNLOAD_FILTER_PREF} u32 match u32 0 0 action mirred egress redirect dev {DOWNLOAD_IFB}"
         )));
         assert!(tc_log.contains(&format!(
             "qdisc add dev {DOWNLOAD_IFB} root handle {APP_DOWNLOAD_QDISC_HANDLE} htb default {APP_DOWNLOAD_DEFAULT_MINOR}"
@@ -1654,6 +1659,116 @@ mod tests {
         assert!(tc_log.contains(&format!(
             "class add dev {DOWNLOAD_IFB} parent {APP_DOWNLOAD_PARENT_CLASS} classid {APP_DOWNLOAD_DEFAULT_CLASS} htb rate 8192bit ceil 8192bit"
         )));
+
+        fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn reuses_existing_clsact_for_download_redirect() {
+        let temp_dir = temp_dir("reuse-clsact-download-redirect-test");
+        fs::create_dir_all(&temp_dir).unwrap();
+        let tc_script = temp_dir.join("fake-tc");
+        let ip_script = temp_dir.join("fake-ip");
+        let tc_args = temp_dir.join("tc-args");
+        let ip_args = temp_dir.join("ip-args");
+
+        write_executable_script(
+            &tc_script,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{}'\n\
+                 if [ \"$*\" = \"qdisc show dev wlan0\" ]; then\n\
+                   echo 'qdisc noqueue 0: root refcnt 2'\n\
+                   echo 'qdisc clsact ffff: parent ffff:fff1'\n\
+                 fi\n\
+                 exit 0\n",
+                tc_args.display(),
+            ),
+        );
+        write_executable_script(
+            &ip_script,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{}'\n\
+                 [ \"$*\" = \"link show dev {}\" ] && exit 1\n\
+                 exit 0\n",
+                ip_args.display(),
+                DOWNLOAD_IFB,
+            ),
+        );
+
+        let tc = TrafficControl {
+            tc_binary: tc_script.to_string_lossy().into_owned(),
+            ip_binary: ip_script.to_string_lossy().into_owned(),
+            nft_binary: "nft".to_string(),
+            bpf_download_enabled: false,
+            bpf_pin_dir: PathBuf::from(DEFAULT_BPF_PIN_DIR),
+        };
+
+        tc.ensure_download_redirect_available("wlan0").unwrap();
+
+        let tc_log = fs::read_to_string(tc_args).unwrap();
+        let ip_log = fs::read_to_string(ip_args).unwrap();
+        assert!(!tc_log.contains("qdisc add dev wlan0 handle ffff: ingress"));
+        assert!(tc_log.contains(&format!(
+            "filter add dev wlan0 ingress protocol all pref {DOWNLOAD_FILTER_PREF} u32 match u32 0 0 action mirred egress redirect dev {DOWNLOAD_IFB}"
+        )));
+        assert!(ip_log.contains(&format!("link add {DOWNLOAD_IFB} type ifb")));
+        assert!(ip_log.contains(&format!("link set dev {DOWNLOAD_IFB} up")));
+
+        fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn failed_download_redirect_setup_preserves_existing_clsact() {
+        let temp_dir = temp_dir("preserve-clsact-after-download-failure-test");
+        fs::create_dir_all(&temp_dir).unwrap();
+        let tc_script = temp_dir.join("fake-tc");
+        let ip_script = temp_dir.join("fake-ip");
+        let tc_args = temp_dir.join("tc-args");
+        let ip_args = temp_dir.join("ip-args");
+
+        write_executable_script(
+            &tc_script,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{}'\n\
+                 if [ \"$*\" = \"qdisc show dev wlan0\" ]; then\n\
+                   echo 'qdisc clsact ffff: parent ffff:fff1'\n\
+                 fi\n\
+                 case \"$*\" in\n\
+                   \"filter add dev wlan0 ingress\"*) exit 1 ;;\n\
+                 esac\n\
+                 exit 0\n",
+                tc_args.display(),
+            ),
+        );
+        write_executable_script(
+            &ip_script,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{}'\n\
+                 [ \"$*\" = \"link show dev {}\" ] && exit 1\n\
+                 exit 0\n",
+                ip_args.display(),
+                DOWNLOAD_IFB,
+            ),
+        );
+
+        let tc = TrafficControl {
+            tc_binary: tc_script.to_string_lossy().into_owned(),
+            ip_binary: ip_script.to_string_lossy().into_owned(),
+            nft_binary: "nft".to_string(),
+            bpf_download_enabled: false,
+            bpf_pin_dir: PathBuf::from(DEFAULT_BPF_PIN_DIR),
+        };
+
+        assert!(tc.ensure_download_redirect_available("wlan0").is_err());
+
+        let tc_log = fs::read_to_string(tc_args).unwrap();
+        let ip_log = fs::read_to_string(ip_args).unwrap();
+        assert!(!tc_log.contains("qdisc del dev wlan0 ingress"));
+        assert!(ip_log.contains(&format!("link del {DOWNLOAD_IFB}")));
 
         fs::remove_dir_all(temp_dir).unwrap();
     }
@@ -1671,10 +1786,13 @@ mod tests {
             format!(
                 "#!/bin/sh\n\
                  printf '%s\\n' \"$*\" >> '{}'\n\
-                 if [ \"$*\" = \"filter show dev wlan0 parent ffff:\" ] && [ ! -f '{}' ]; then\n\
+                 if [ \"$*\" = \"filter show dev wlan0 ingress\" ] && [ ! -f '{}' ]; then\n\
                    echo 'filter protocol all pref {} u32 action mirred Egress Redirect to device {}'\n\
                  fi\n\
-                 if [ \"$*\" = \"filter del dev wlan0 parent ffff: pref {}\" ]; then touch '{}'; fi\n\
+                 if [ \"$*\" = \"filter del dev wlan0 ingress pref {}\" ]; then touch '{}'; fi\n\
+                 if [ \"$*\" = \"qdisc show dev wlan0\" ]; then\n\
+                   echo 'qdisc ingress ffff: parent ffff:fff1'\n\
+                 fi\n\
                  exit 0\n",
                 tc_args.display(),
                 deleted_marker.display(),
@@ -1696,9 +1814,57 @@ mod tests {
         assert!(tc.remove_download_redirect_from_interface("wlan0").unwrap());
         let tc_log = fs::read_to_string(tc_args).unwrap();
         assert!(tc_log.contains(&format!(
-            "filter del dev wlan0 parent ffff: pref {DOWNLOAD_FILTER_PREF}"
+            "filter del dev wlan0 ingress pref {DOWNLOAD_FILTER_PREF}"
         )));
         assert!(tc_log.contains("qdisc del dev wlan0 ingress"));
+
+        fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn removing_download_redirect_preserves_clsact() {
+        let temp_dir = temp_dir("preserve-clsact-after-redirect-removal-test");
+        fs::create_dir_all(&temp_dir).unwrap();
+        let tc_script = temp_dir.join("fake-tc");
+        let tc_args = temp_dir.join("tc-args");
+        let deleted_marker = temp_dir.join("redirect-deleted");
+
+        write_executable_script(
+            &tc_script,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{}'\n\
+                 if [ \"$*\" = \"filter show dev wlan0 ingress\" ] && [ ! -f '{}' ]; then\n\
+                   echo 'filter protocol all pref {} u32 action mirred Egress Redirect to device {}'\n\
+                 fi\n\
+                 if [ \"$*\" = \"filter del dev wlan0 ingress pref {}\" ]; then touch '{}'; fi\n\
+                 if [ \"$*\" = \"qdisc show dev wlan0\" ]; then\n\
+                   echo 'qdisc clsact ffff: parent ffff:fff1'\n\
+                 fi\n\
+                 exit 0\n",
+                tc_args.display(),
+                deleted_marker.display(),
+                DOWNLOAD_FILTER_PREF,
+                DOWNLOAD_IFB,
+                DOWNLOAD_FILTER_PREF,
+                deleted_marker.display(),
+            ),
+        );
+
+        let tc = TrafficControl {
+            tc_binary: tc_script.to_string_lossy().into_owned(),
+            ip_binary: "ip".to_string(),
+            nft_binary: "nft".to_string(),
+            bpf_download_enabled: false,
+            bpf_pin_dir: PathBuf::from(DEFAULT_BPF_PIN_DIR),
+        };
+
+        assert!(tc.remove_download_redirect_from_interface("wlan0").unwrap());
+        let tc_log = fs::read_to_string(tc_args).unwrap();
+        assert!(tc_log.contains(&format!(
+            "filter del dev wlan0 ingress pref {DOWNLOAD_FILTER_PREF}"
+        )));
+        assert!(!tc_log.contains("qdisc del dev wlan0 ingress"));
 
         fs::remove_dir_all(temp_dir).unwrap();
     }
@@ -1747,7 +1913,7 @@ mod tests {
         let tc_log = fs::read_to_string(tc_args).unwrap();
 
         assert!(tc_log.contains(&format!(
-            "filter add dev {interface} parent ffff: protocol all pref {DOWNLOAD_FILTER_PREF} u32 match u32 0 0 action bpf object-pinned {} action mirred egress redirect dev {DOWNLOAD_IFB}",
+            "filter add dev {interface} ingress protocol all pref {DOWNLOAD_FILTER_PREF} u32 match u32 0 0 action bpf object-pinned {} action mirred egress redirect dev {DOWNLOAD_IFB}",
             bpf_action_pin.display()
         )));
 
@@ -2004,7 +2170,7 @@ mod tests {
         assert!(ip_log.contains(&format!("link set dev {DOWNLOAD_IFB} up")));
         assert!(tc_log.contains(&format!("qdisc add dev {interface} handle ffff: ingress")));
         assert!(tc_log.contains(&format!(
-            "filter add dev {interface} parent ffff: protocol all pref {DOWNLOAD_FILTER_PREF} u32 match u32 0 0 action mirred egress redirect dev {DOWNLOAD_IFB}"
+            "filter add dev {interface} ingress protocol all pref {DOWNLOAD_FILTER_PREF} u32 match u32 0 0 action mirred egress redirect dev {DOWNLOAD_IFB}"
         )));
         assert!(tc_log.contains(&format!(
             "qdisc add dev {DOWNLOAD_IFB} root handle {APP_DOWNLOAD_QDISC_HANDLE} htb default {APP_DOWNLOAD_DEFAULT_MINOR}"

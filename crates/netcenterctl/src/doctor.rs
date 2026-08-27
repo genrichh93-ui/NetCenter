@@ -123,10 +123,7 @@ pub(crate) async fn run_doctor(verbose: bool) {
         }
         Err(error) => println!("WARN could not inspect ingress qdisc: {error}"),
     }
-    match command_output(
-        "tc",
-        &["filter", "show", "dev", &interface, "parent", "ffff:"],
-    ) {
+    match command_output("tc", &["filter", "show", "dev", &interface, "ingress"]) {
         Ok(output) => {
             print_diagnostic_state(
                 "NetCenter IFB redirect filter present",
@@ -329,11 +326,8 @@ fn print_application_download_shaping(
     let status = bpf_pin_status(&pin_dir);
     let pins_complete = matches!(status, BpfPinStatus::Complete);
 
-    let redirect_filters = command_output(
-        "tc",
-        &["filter", "show", "dev", interface, "parent", "ffff:"],
-    )
-    .unwrap_or_default();
+    let redirect_filters =
+        command_output("tc", &["filter", "show", "dev", interface, "ingress"]).unwrap_or_default();
     let redirect_has_bpf =
         redirect_filters.contains("bpf") || redirect_filters.contains("netcenter_ingress_action");
 
@@ -713,23 +707,14 @@ fn print_bpf_map_dump(label: &str, path: &std::path::Path) {
     }
 }
 
-const FIREWALL_BPF_PROGRAM_NAMES: [&str; 4] = [
-    "firewall_connect4",
-    "firewall_connect6",
-    "firewall_sni_filter",
-    "firewall_dns_snarf",
-];
-
 /// Filters `bpftool prog show` output for NetCenter firewall programs
 /// (M4 emergency-flush report).
 fn summarize_firewall_programs(bpftool_prog_show: &str) -> Vec<String> {
     bpftool_prog_show
         .lines()
-        .filter(|line| {
-            FIREWALL_BPF_PROGRAM_NAMES
-                .iter()
-                .any(|name| line.contains(name))
-        })
+        // Kernel program names are truncated to 15 bytes. Every program in
+        // the dedicated firewall object intentionally uses this prefix.
+        .filter(|line| line.contains("firewall_"))
         .map(str::trim)
         .map(str::to_string)
         .collect()
@@ -747,6 +732,22 @@ fn run_emergency_flush_impl(report: &mut dyn FnMut(String)) {
             report("INFO nftables firewall table not present".to_string())
         }
         Err(error) => report(format!("WARN could not remove nftables table: {error}")),
+    }
+
+    match netcenter_system::firewall_tc::remove_all_netcenter_firewall_tc_filters() {
+        Ok(removed) if removed.is_empty() => {
+            report("OK   no stale classic firewall TC filters".to_string())
+        }
+        Ok(removed) => {
+            for (interface, count) in removed {
+                report(format!(
+                    "OK   removed {count} stale firewall TC filter(s) from {interface}"
+                ));
+            }
+        }
+        Err(error) => report(format!(
+            "WARN could not clean classic firewall TC filters: {error}"
+        )),
     }
 
     match command_output("bpftool", &["prog", "show"]) {
@@ -778,7 +779,7 @@ fn run_emergency_flush_impl(report: &mut dyn FnMut(String)) {
     }
 
     report(
-        "NOTE eBPF firewall hooks use unpinned links and die with netcenterd; limiter artifacts were not touched."
+        "NOTE TCX/cgroup firewall hooks use unpinned links and die with netcenterd; limiter artifacts were not touched."
             .to_string(),
     );
 }
@@ -1330,6 +1331,7 @@ mod emergency_flush_tests {
         }
         assert!(lines[0].contains("Emergency flush"));
         assert!(lines.iter().any(|line| line.contains("nftables")));
+        assert!(lines.iter().any(|line| line.contains("TC filter")));
         assert!(lines.iter().any(|line| line.contains("pin directory")));
         assert!(
             lines

@@ -8,12 +8,15 @@ use crate::firewall::model::FirewallLogEvent;
 use netcenter_core::{
     AppIdentity, FirewallAction, FirewallDirection, FirewallEndpoint, FirewallPortSpec,
     FirewallProtocol, FirewallRule, FirewallStatus, FirewallTarget, IpCidr,
-    parse_firewall_endpoint, parse_firewall_port, validate_firewall_rule,
+    aggregate_firewall_events, parse_firewall_endpoint, parse_firewall_port,
+    validate_firewall_rule,
 };
 
 const PORT_FIELD_DEFAULT_LABEL: &str = "Port / Port Range (Optional)";
 /// Maximum number of rule-match events shown in the live feed.
 const FIREWALL_EVENT_FEED_LIMIT: usize = 30;
+/// Merge packet-by-packet kernel events from the same short connection burst.
+const FIREWALL_EVENT_AGGREGATION_WINDOW_SECS: u64 = 5;
 const PORT_FIELD_DISABLED_LABEL: &str = "Ports are only available for TCP and UDP protocols";
 
 #[derive(Clone)]
@@ -915,8 +918,14 @@ impl FirewallView {
 
         let visible_events: Vec<_> = events
             .iter()
-            .rev()
             .filter(|event| firewall_event_is_user_visible(event))
+            .cloned()
+            .collect();
+        let visible_events =
+            aggregate_firewall_events(&visible_events, FIREWALL_EVENT_AGGREGATION_WINDOW_SECS);
+        let visible_events: Vec<_> = visible_events
+            .iter()
+            .rev()
             .take(FIREWALL_EVENT_FEED_LIMIT)
             .collect();
 

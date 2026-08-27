@@ -14,14 +14,17 @@ pub fn root_cake_qdisc_state(output: &str) -> DiagnosticState {
 
 /// Parses `tc qdisc show dev <iface>` output to determine ingress qdisc state.
 pub fn ingress_qdisc_state(output: &str) -> DiagnosticState {
-    if output.lines().any(|line| line.contains(" ingress ")) {
+    if output
+        .lines()
+        .any(|line| line.contains("qdisc ingress ") || line.contains("qdisc clsact "))
+    {
         DiagnosticState::Ok
     } else {
         DiagnosticState::Missing
     }
 }
 
-/// Parses `tc filter show dev <iface> parent ffff:` output to determine
+/// Parses `tc filter show dev <iface> ingress` output to determine
 /// whether the NetCenter IFB redirect filter is present.
 pub fn netcenter_redirect_filter_state(
     output: &str,

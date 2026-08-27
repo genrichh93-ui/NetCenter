@@ -16,7 +16,7 @@ pub fn run_cleanup_netcenter_logic(interface: &str, config: &CleanupConfig) -> C
     let (state, detail) = run_mutation(
         &config.tc,
         &[
-            "filter", "del", "dev", interface, "parent", "ffff:", "pref", "49152",
+            "filter", "del", "dev", interface, "ingress", "pref", "49152",
         ],
     );
     let redirect_step = CleanupStep {
@@ -60,36 +60,34 @@ pub fn run_cleanup_netcenter_logic(interface: &str, config: &CleanupConfig) -> C
         },
     };
 
-    let ingress_step = match command_output(
-        &config.tc,
-        &["filter", "show", "dev", interface, "parent", "ffff:"],
-    ) {
-        Ok(output) if output.trim().is_empty() => {
-            let (state, detail) =
-                run_mutation(&config.tc, &["qdisc", "del", "dev", interface, "ingress"]);
-            CleanupStep {
-                title: "Ingress Qdisc".to_string(),
-                state,
-                detail: if state == CleanupStepState::Removed {
-                    format!("removed empty ingress qdisc on {interface}")
-                } else if state == CleanupStepState::AlreadyAbsent {
-                    "ingress qdisc already absent".to_string()
-                } else {
-                    detail
-                },
+    let ingress_step =
+        match command_output(&config.tc, &["filter", "show", "dev", interface, "ingress"]) {
+            Ok(output) if output.trim().is_empty() => {
+                let (state, detail) =
+                    run_mutation(&config.tc, &["qdisc", "del", "dev", interface, "ingress"]);
+                CleanupStep {
+                    title: "Ingress Qdisc".to_string(),
+                    state,
+                    detail: if state == CleanupStepState::Removed {
+                        format!("removed empty ingress qdisc on {interface}")
+                    } else if state == CleanupStepState::AlreadyAbsent {
+                        "ingress qdisc already absent".to_string()
+                    } else {
+                        detail
+                    },
+                }
             }
-        }
-        Ok(_) => CleanupStep {
-            title: "Ingress Qdisc".to_string(),
-            state: CleanupStepState::AlreadyAbsent,
-            detail: "other ingress filters present; leaving ingress qdisc in place".to_string(),
-        },
-        Err(error) => CleanupStep {
-            title: "Ingress Qdisc".to_string(),
-            state: CleanupStepState::Failed,
-            detail: error,
-        },
-    };
+            Ok(_) => CleanupStep {
+                title: "Ingress Qdisc".to_string(),
+                state: CleanupStepState::AlreadyAbsent,
+                detail: "other ingress filters present; leaving ingress qdisc in place".to_string(),
+            },
+            Err(error) => CleanupStep {
+                title: "Ingress Qdisc".to_string(),
+                state: CleanupStepState::Failed,
+                detail: error,
+            },
+        };
 
     let cgroup_root_str = config.cgroup_root.to_string_lossy();
     let bpf_cgroup_socket_step = if config.preserve_bpf_runtime {
