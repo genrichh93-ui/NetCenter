@@ -1,5 +1,6 @@
 use crate::application_enforcement::{
-    ApplicationDownloadPlanEntry, ApplicationUploadPlanEntry, CgroupApplicationEnforcer,
+    ApplicationDownloadPlan, ApplicationDownloadPlanEntry, ApplicationUploadPlan,
+    ApplicationUploadPlanEntry, CgroupApplicationEnforcer,
 };
 use crate::applications::collect_application_state;
 use crate::bpf_backend::BpfBackend;
@@ -513,6 +514,42 @@ fn has_active_global_rule(rules: &[netcenter_core::Rule], direction: Direction) 
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DiagnosticLimiterActivity {
+    has_download_rules: bool,
+    has_upload_rules: bool,
+    has_global_upload_rule: bool,
+    has_app_upload_rules: bool,
+}
+
+fn diagnostic_limiter_activity(
+    enforcement_paused: bool,
+    rules: &[Rule],
+    upload_plan: &ApplicationUploadPlan,
+    download_plan: &ApplicationDownloadPlan,
+) -> DiagnosticLimiterActivity {
+    if enforcement_paused {
+        return DiagnosticLimiterActivity {
+            has_download_rules: false,
+            has_upload_rules: false,
+            has_global_upload_rule: false,
+            has_app_upload_rules: false,
+        };
+    }
+
+    let has_global_download_rule = active_global_limit(rules, Direction::Download).is_some();
+    let has_global_upload_rule = active_global_limit(rules, Direction::Upload).is_some();
+    let has_app_download_rules = !download_plan.entries.is_empty();
+    let has_app_upload_rules = !upload_plan.entries.is_empty();
+
+    DiagnosticLimiterActivity {
+        has_download_rules: has_global_download_rule || has_app_download_rules,
+        has_upload_rules: has_global_upload_rule || has_app_upload_rules,
+        has_global_upload_rule,
+        has_app_upload_rules,
+    }
+}
+
 pub(crate) fn spawn_application_snapshot_sampler(
     state: Arc<Mutex<DaemonState>>,
     traffic_control: TrafficControl,
@@ -767,12 +804,22 @@ impl NetCenterManager {
         let backend_status = self.build_download_backend_status().await;
         let tc_diag = self.traffic_control.diagnostics();
         let interface = tc_diag.default_interface.clone().unwrap_or_default();
-        let applications = self
-            .application_cache
-            .lock()
-            .ok()
-            .and_then(|cache| cache.applications().ok())
-            .unwrap_or_default();
+        let (applications, download_flows) =
+            match collect_application_state(&rules, &self.application_enforcer) {
+                Ok(collected) => (collected.applications, collected.download_flows),
+                Err(_) => (
+                    self.application_cache
+                        .lock()
+                        .ok()
+                        .and_then(|cache| cache.applications().ok())
+                        .unwrap_or_default(),
+                    Vec::new(),
+                ),
+            };
+        let application_upload_plan = self.application_enforcer.upload_plan(&applications, &rules);
+        let application_download_plan =
+            self.application_enforcer
+                .download_plan(&applications, &download_flows, &rules);
         let firewall_status = {
             let report_opt = self.firewall_apply_report.lock().unwrap().clone();
             let resolutions = self.firewall_hostname_state.snapshot();
@@ -858,23 +905,16 @@ impl NetCenterManager {
             .map(|output| output.status.success())
             .unwrap_or(false);
 
-        let enforcement_expected = !enforcement_paused;
-        let has_download_rules = enforcement_expected
-            && rules
-                .iter()
-                .any(|r| r.enabled && r.direction == netcenter_core::Direction::Download);
-        let has_upload_rules = enforcement_expected
-            && rules
-                .iter()
-                .any(|r| r.enabled && r.direction == netcenter_core::Direction::Upload);
-        let has_global_upload_rule =
-            enforcement_expected && rules.iter().any(|r| r.enabled && r.id == "global-upload");
-        let has_app_upload_rules = enforcement_expected
-            && rules.iter().any(|r| {
-                r.enabled
-                    && r.direction == netcenter_core::Direction::Upload
-                    && r.id != "global-upload"
-            });
+        let limiter_activity = diagnostic_limiter_activity(
+            enforcement_paused,
+            &rules,
+            &application_upload_plan,
+            &application_download_plan,
+        );
+        let has_download_rules = limiter_activity.has_download_rules;
+        let has_upload_rules = limiter_activity.has_upload_rules;
+        let has_global_upload_rule = limiter_activity.has_global_upload_rule;
+        let has_app_upload_rules = limiter_activity.has_app_upload_rules;
 
         let bpf_filter_active = if has_download_rules
             && backend_status.resolved_backend == netcenter_core::ResolvedBackend::Ebpf
@@ -2535,7 +2575,49 @@ mod tests {
             s.rules.clear();
         }
 
-        // 3. Erwartetes IFB fehlt -> Error (when download rule is enabled)
+        // 3. Gespeicherte App-Regeln ohne laufende Ziel-App erwarten keine
+        // Kernel-Artefakte. Der Reconciler hält diese Regeln absichtlich aus
+        // dem aktuellen Enforcement-Plan heraus.
+        {
+            let mut s = state.lock().await;
+            let missing_app = AppIdentity::DesktopId(
+                "io.github.netcenter.DiagnosticsMissingApplication".to_string(),
+            );
+            s.rules.extend([
+                Rule {
+                    id: "test-inactive-app-download".to_string(),
+                    target: RuleTarget::Application(missing_app.clone()),
+                    direction: Direction::Download,
+                    limit: netcenter_core::LimitMode::Rate {
+                        bytes_per_second: 1000,
+                        burst_bytes: None,
+                    },
+                    priority: 100,
+                    enabled: true,
+                },
+                Rule {
+                    id: "test-inactive-app-upload".to_string(),
+                    target: RuleTarget::Application(missing_app),
+                    direction: Direction::Upload,
+                    limit: netcenter_core::LimitMode::Rate {
+                        bytes_per_second: 1000,
+                        burst_bytes: None,
+                    },
+                    priority: 100,
+                    enabled: true,
+                },
+            ]);
+        }
+        let report_str = manager.run_diagnostics().await.unwrap();
+        let report: netcenter_core::DiagnosticsReport = serde_json::from_str(&report_str).unwrap();
+        assert_eq!(report.summary, netcenter_core::DiagnosticSeverity::Ok);
+        assert!(report.findings.is_empty());
+        {
+            let mut s = state.lock().await;
+            s.rules.clear();
+        }
+
+        // 4. Erwartetes IFB fehlt -> Error (when download rule is enabled)
         {
             let mut s = state.lock().await;
             s.rules.push(Rule {
@@ -2561,7 +2643,7 @@ mod tests {
                 .any(|f| f.id == "download.ifb.missing")
         );
 
-        // 4. Auto-Fallback -> Warning
+        // 5. Auto-Fallback -> Warning
         manager.download_backend_status.configured_mode = DownloadBackendMode::Auto;
         manager.download_backend_status.resolved_backend = ResolvedBackend::Legacy;
         manager.download_backend_status.fallback_reason = Some("missing BTF".to_string());
@@ -2581,7 +2663,7 @@ mod tests {
             s.rules.clear();
         }
 
-        // 5. Environment Override -> Info
+        // 6. Environment Override -> Info
         manager.download_backend_status.fallback_reason = None;
         {
             let _env_guard = crate::test_support::env_lock::lock();

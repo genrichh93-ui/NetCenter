@@ -18,6 +18,22 @@ pub(crate) struct DiagnosticsProbeData {
     pub upload_filter_output: Option<String>,
 }
 
+fn firewall_uses_nftables(status: &netcenter_core::FirewallStatus) -> bool {
+    status.backend.eq_ignore_ascii_case("nftables")
+}
+
+fn has_unmanaged_upload_root_qdisc(output: &str) -> bool {
+    output.lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        if fields.next() != Some("qdisc") {
+            return false;
+        }
+
+        let kind = fields.next();
+        fields.any(|field| field == "root") && !matches!(kind, Some("cake" | "htb" | "noqueue"))
+    })
+}
+
 #[allow(clippy::collapsible_if)]
 pub(crate) fn evaluate_findings(probe: &DiagnosticsProbeData) -> Vec<DiagnosticFinding> {
     let mut findings = Vec::new();
@@ -244,9 +260,7 @@ pub(crate) fn evaluate_findings(probe: &DiagnosticsProbeData) -> Vec<DiagnosticF
     // 13. Upload Shaping: Unmanaged Root-qdisc
     if probe.has_upload_rules {
         if let Some(ref qdisc_out) = probe.upload_qdisc_output {
-            let has_cake = qdisc_out.contains("qdisc cake");
-            let has_htb = qdisc_out.contains("qdisc htb");
-            if !has_cake && !has_htb && !qdisc_out.trim().is_empty() {
+            if has_unmanaged_upload_root_qdisc(qdisc_out) {
                 findings.push(DiagnosticFinding {
                     id: "upload.qdisc.unmanaged".to_string(),
                     severity: DiagnosticSeverity::Warning,
@@ -275,7 +289,7 @@ pub(crate) fn evaluate_findings(probe: &DiagnosticsProbeData) -> Vec<DiagnosticF
                     "Run doctor --verbose and inspect nftables setup errors.".to_string(),
                 ),
             });
-        } else if !probe.firewall_table_present {
+        } else if firewall_uses_nftables(&probe.firewall_status) && !probe.firewall_table_present {
             findings.push(DiagnosticFinding {
                 id: "firewall.table.missing".to_string(),
                 severity: DiagnosticSeverity::Error,
@@ -414,11 +428,11 @@ pub(crate) fn build_detailed_report(
     ));
     detail_lines.push(format!("Default interface: {}", interface));
     detail_lines.push(format!(
-        "Configured backend: {}",
+        "Configured download backend: {}",
         backend_status.configured_mode
     ));
     detail_lines.push(format!(
-        "Resolved backend: {}",
+        "Resolved download backend: {}",
         backend_status.resolved_backend
     ));
     detail_lines.push(format!(
@@ -433,10 +447,14 @@ pub(crate) fn build_detailed_report(
         "Firewall active: {}",
         if firewall_status.active { "yes" } else { "no" }
     ));
-    detail_lines.push(format!(
-        "Firewall table present: {}",
-        if firewall_table_present { "yes" } else { "no" }
-    ));
+    if firewall_uses_nftables(firewall_status) {
+        detail_lines.push(format!(
+            "Firewall nftables table present: {}",
+            if firewall_table_present { "yes" } else { "no" }
+        ));
+    } else {
+        detail_lines.push("Firewall nftables table: not applicable (eBPF backend)".to_string());
+    }
     detail_lines.push(format!("Firewall backend: {}", firewall_status.backend));
     detail_lines.push("".to_string());
 
@@ -664,6 +682,20 @@ mod tests {
     }
 
     #[test]
+    fn default_noqueue_and_clsact_are_not_unmanaged_upload_qdiscs() {
+        let mut probe = make_probe_data();
+        probe.has_upload_rules = true;
+        probe.upload_qdisc_output = Some(
+            "qdisc noqueue 0: root refcnt 2\n\
+             qdisc clsact ffff: parent ffff:fff1"
+                .to_string(),
+        );
+
+        let findings = evaluate_findings(&probe);
+        assert!(!findings.iter().any(|f| f.id == "upload.qdisc.unmanaged"));
+    }
+
+    #[test]
     fn compute_summary_max_severity() {
         let findings = vec![
             DiagnosticFinding {
@@ -733,6 +765,18 @@ mod tests {
 
         let findings = evaluate_findings(&probe);
         assert!(findings.iter().any(|f| f.id == "firewall.table.missing"));
+    }
+
+    #[test]
+    fn active_ebpf_firewall_does_not_require_nftables_table() {
+        let mut probe = make_probe_data();
+        probe.firewall_status.enforcement_enabled = true;
+        probe.firewall_status.active = true;
+        probe.firewall_status.backend = "ebpf".to_string();
+        probe.firewall_table_present = false;
+
+        let findings = evaluate_findings(&probe);
+        assert!(!findings.iter().any(|f| f.id == "firewall.table.missing"));
     }
 
     #[test]
