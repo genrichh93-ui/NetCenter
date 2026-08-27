@@ -1113,8 +1113,7 @@ mod tests {
 
     #[test]
     fn default_backend_uses_installed_bpf_object_path_and_allows_env_override() {
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = crate::test_support::env_lock::lock();
         let previous = std::env::var_os("NETCENTER_BPF_OBJECT");
 
         unsafe {

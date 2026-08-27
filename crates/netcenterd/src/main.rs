@@ -10,6 +10,8 @@ mod service;
 mod startup_reconciliation;
 mod state;
 mod telemetry;
+#[cfg(test)]
+mod test_support;
 mod traffic_control;
 
 use crate::application_enforcement::CgroupApplicationEnforcer;
@@ -17,7 +19,6 @@ use crate::applications::collect_application_state;
 use crate::daemon::{
     ApplicationSnapshotCache, NetCenterManager, spawn_application_snapshot_sampler,
 };
-use crate::firewall::planner::plan_firewall;
 use crate::sampling::reconciliation::{
     application_download_signature, application_upload_signature, clear_enforcement,
     sync_application_download_bpf,
@@ -233,15 +234,49 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         initial_application_download_signature,
     ));
     let firewall_apply_report = Arc::new(std::sync::Mutex::new(None));
+    let firewall_counter_cache = Arc::new(firewall::status::FirewallCounterCache::new(
+        daemon::FIREWALL_COUNTER_MIN_INTERVAL,
+    ));
+    let firewall_event_store = Arc::new(firewall::events::FirewallEventStore::default());
+    let firewall_hostname_state = Arc::new(firewall::hostname_refresh::HostnameRefreshState::new());
     {
         let state_guard = state.lock().await;
-        if state_guard.firewall_enforcement_enabled {
-            let (plan, planned_statuses) = plan_firewall(&state_guard.firewall_rules, &[]);
-            let enforcer =
-                firewall::enforcement::FirewallEnforcer::new(&traffic_control.nft_binary);
-            let report = enforcer.apply_plan(&plan, &planned_statuses);
-            *firewall_apply_report.lock().unwrap() = Some(report);
-            println!("netcenterd: restored firewall rules at startup");
+        let uses_nft =
+            daemon::uses_nftables_firewall_backend_mode(state_guard.firewall_backend_mode);
+        if state_guard.firewall_enforcement_enabled && !state_guard.enforcement_paused {
+            // Resolve hostname rules once at startup so they can be enforced
+            // (nftables backend only — the eBPF layer needs no userspace DNS).
+            let hostnames =
+                firewall::hostname_refresh::collect_hostname_rules(&state_guard.firewall_rules);
+            if uses_nft && !hostnames.is_empty() {
+                let hostname_state = firewall_hostname_state.clone();
+                let resolved = tokio::task::spawn_blocking(move || {
+                    firewall::hostname_refresh::refresh_hostname_resolutions(
+                        &hostnames,
+                        &hostname_state,
+                        &firewall::planner::SystemHostnameResolver,
+                    )
+                })
+                .await
+                .unwrap_or_default();
+                println!(
+                    "netcenterd: firewall hostname resolution at startup: {} ok, {} failed",
+                    resolved.resolved, resolved.failed
+                );
+            }
+            if uses_nft {
+                let resolutions = firewall_hostname_state.snapshot();
+                let (plan, planned_statuses) = firewall::planner::plan_firewall_with_resolutions(
+                    &state_guard.firewall_rules,
+                    &[],
+                    &resolutions,
+                );
+                let enforcer =
+                    firewall::enforcement::FirewallEnforcer::new(&traffic_control.nft_binary);
+                let report = enforcer.apply_plan(&plan, &planned_statuses);
+                *firewall_apply_report.lock().unwrap() = Some(report);
+                println!("netcenterd: restored firewall rules at startup");
+            }
         }
     }
 
@@ -255,6 +290,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         telemetry,
     );
 
+    // The DNS-based hostname refresh only belongs to the nftables backend
+    // (ADR-12): the eBPF layer learns domains via DNS snooping / SNI.
+    let _firewall_hostname_refresh_loop = daemon::spawn_firewall_hostname_refresh_loop(
+        state.clone(),
+        application_cache.clone(),
+        traffic_control.clone(),
+        firewall_apply_report.clone(),
+        firewall_hostname_state.clone(),
+    );
+
+    let _firewall_event_sampler = daemon::spawn_firewall_event_sampler(
+        state.clone(),
+        traffic_control.clone(),
+        firewall_counter_cache.clone(),
+        firewall_event_store.clone(),
+    );
+
+    let firewall_bpf_slot: Arc<
+        std::sync::Mutex<Option<firewall::bpf_enforcer::FirewallBpfEnforcer>>,
+    > = Arc::new(std::sync::Mutex::new(None));
+
+    let _firewall_bpf_sync_loop = daemon::spawn_firewall_bpf_sync_loop(
+        state.clone(),
+        application_cache.clone(),
+        firewall_hostname_state.clone(),
+        firewall_bpf_slot.clone(),
+        firewall_event_store.clone(),
+    );
+
     let manager = NetCenterManager {
         state,
         application_enforcer,
@@ -266,7 +330,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         download_backend_status,
         startup_effective_mode,
         firewall_apply_report,
+        firewall_counter_cache: firewall_counter_cache.clone(),
+        firewall_event_store,
+        firewall_hostname_state,
+        firewall_bpf: firewall_bpf_slot,
     };
+    manager.sync_firewall_bpf();
     let _connection = zbus::connection::Builder::system()?
         .name("io.github.netcenter.NetCenter1")?
         .serve_at("/io/github/netcenter/NetCenter1", manager)?

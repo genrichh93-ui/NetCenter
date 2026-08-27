@@ -1,4 +1,5 @@
 use netcenter_core::{Direction, DownloadBackendMode, FirewallRule, LimitMode, Rule, RuleTarget};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::PathBuf;
@@ -17,6 +18,19 @@ pub struct PersistentState {
     pub firewall_rules: Vec<FirewallRule>,
     #[serde(default)]
     pub firewall_enforcement_enabled: bool,
+    /// Persisted numeric BPF handles per firewall rule id (M2b). Restart
+    /// stable so map entries and diagnostics keep referring to the same rule.
+    #[serde(default)]
+    pub firewall_rule_handles: HashMap<String, u32>,
+    #[serde(default)]
+    pub firewall_handle_next: u32,
+    /// Target keys ("global" or an AppIdentity string) with strict-mode
+    /// enabled (ADR-11).
+    #[serde(default)]
+    pub firewall_strict_targets: HashSet<String>,
+    /// Firewall backend selection (ADR-12).
+    #[serde(default)]
+    pub firewall_backend_mode: netcenter_core::FirewallBackendMode,
 }
 
 pub struct DaemonState {
@@ -25,6 +39,10 @@ pub struct DaemonState {
     pub download_backend_mode: DownloadBackendMode,
     pub firewall_rules: Vec<FirewallRule>,
     pub firewall_enforcement_enabled: bool,
+    pub firewall_rule_handles: HashMap<String, u32>,
+    pub firewall_handle_next: u32,
+    pub firewall_strict_targets: HashSet<String>,
+    pub firewall_backend_mode: netcenter_core::FirewallBackendMode,
     pub rules_path: PathBuf,
 }
 
@@ -36,6 +54,10 @@ impl DaemonState {
             download_backend_mode,
             firewall_rules,
             firewall_enforcement_enabled,
+            firewall_rule_handles,
+            mut firewall_handle_next,
+            firewall_strict_targets,
+            firewall_backend_mode,
         ) = if path.exists() {
             let content = fs::read_to_string(&path)
                 .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
@@ -43,7 +65,17 @@ impl DaemonState {
             if trimmed.starts_with('[') {
                 let rules: Vec<Rule> = serde_json::from_str(trimmed)
                     .map_err(|e| format!("failed to parse legacy rules {}: {e}", path.display()))?;
-                (rules, false, DownloadBackendMode::Auto, Vec::new(), false)
+                (
+                    rules,
+                    false,
+                    DownloadBackendMode::Auto,
+                    Vec::new(),
+                    false,
+                    HashMap::new(),
+                    0,
+                    HashSet::new(),
+                    netcenter_core::FirewallBackendMode::Auto,
+                )
             } else {
                 let state: PersistentState = serde_json::from_str(trimmed)
                     .map_err(|e| format!("failed to parse state {}: {e}", path.display()))?;
@@ -53,6 +85,10 @@ impl DaemonState {
                     state.download_backend_mode,
                     state.firewall_rules,
                     state.firewall_enforcement_enabled,
+                    state.firewall_rule_handles,
+                    state.firewall_handle_next,
+                    state.firewall_strict_targets,
+                    state.firewall_backend_mode,
                 )
             }
         } else {
@@ -62,8 +98,17 @@ impl DaemonState {
                 DownloadBackendMode::Auto,
                 Vec::new(),
                 false,
+                HashMap::new(),
+                0,
+                HashSet::new(),
+                netcenter_core::FirewallBackendMode::Auto,
             )
         };
+
+        // Keep the counter ahead of every persisted handle (handles start at 1).
+        for handle in firewall_rule_handles.values() {
+            firewall_handle_next = firewall_handle_next.max(*handle);
+        }
 
         Ok(Self {
             rules,
@@ -71,8 +116,30 @@ impl DaemonState {
             download_backend_mode,
             firewall_rules,
             firewall_enforcement_enabled,
+            firewall_rule_handles,
+            firewall_handle_next,
+            firewall_strict_targets,
+            firewall_backend_mode,
             rules_path: path,
         })
+    }
+
+    /// Returns the persisted handle for a rule, allocating the next one if
+    /// the rule is unknown. Handles start at 1; 0 is reserved.
+    pub fn firewall_handle_for(&mut self, rule_id: &str) -> u32 {
+        if let Some(handle) = self.firewall_rule_handles.get(rule_id) {
+            return *handle;
+        }
+        self.firewall_handle_next += 1;
+        let handle = self.firewall_handle_next;
+        self.firewall_rule_handles
+            .insert(rule_id.to_string(), handle);
+        handle
+    }
+
+    /// Drops the handle of a removed rule (the number is never reused).
+    pub fn firewall_release_handle(&mut self, rule_id: &str) {
+        self.firewall_rule_handles.remove(rule_id);
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -89,6 +156,10 @@ impl DaemonState {
             download_backend_mode: self.download_backend_mode,
             firewall_rules: self.firewall_rules.clone(),
             firewall_enforcement_enabled: self.firewall_enforcement_enabled,
+            firewall_rule_handles: self.firewall_rule_handles.clone(),
+            firewall_handle_next: self.firewall_handle_next,
+            firewall_strict_targets: self.firewall_strict_targets.clone(),
+            firewall_backend_mode: self.firewall_backend_mode,
         };
         let json = serde_json::to_vec_pretty(&state)
             .map_err(|e| format!("failed to serialize state: {e}"))?;
@@ -336,6 +407,10 @@ mod tests {
             download_backend_mode: DownloadBackendMode::Auto,
             firewall_rules: Vec::new(),
             firewall_enforcement_enabled: false,
+            firewall_rule_handles: HashMap::new(),
+            firewall_handle_next: 0,
+            firewall_strict_targets: HashSet::new(),
+            firewall_backend_mode: netcenter_core::FirewallBackendMode::Auto,
             rules_path: path.clone(),
         };
         state.save().unwrap();
@@ -412,6 +487,10 @@ mod tests {
             download_backend_mode: DownloadBackendMode::Legacy,
             firewall_rules: Vec::new(),
             firewall_enforcement_enabled: false,
+            firewall_rule_handles: HashMap::new(),
+            firewall_handle_next: 0,
+            firewall_strict_targets: HashSet::new(),
+            firewall_backend_mode: netcenter_core::FirewallBackendMode::Auto,
             rules_path: path.clone(),
         };
         state.save().unwrap();
@@ -463,6 +542,10 @@ mod tests {
             download_backend_mode: DownloadBackendMode::Auto,
             firewall_rules: Vec::new(),
             firewall_enforcement_enabled: false,
+            firewall_rule_handles: HashMap::new(),
+            firewall_handle_next: 0,
+            firewall_strict_targets: HashSet::new(),
+            firewall_backend_mode: netcenter_core::FirewallBackendMode::Auto,
             rules_path: path.clone(),
         };
         state.save().unwrap();
@@ -531,6 +614,10 @@ mod tests {
             download_backend_mode: DownloadBackendMode::Ebpf,
             firewall_rules: vec![f_rule.clone()],
             firewall_enforcement_enabled: true,
+            firewall_rule_handles: HashMap::new(),
+            firewall_handle_next: 0,
+            firewall_strict_targets: HashSet::new(),
+            firewall_backend_mode: netcenter_core::FirewallBackendMode::Auto,
             rules_path: path.clone(),
         };
         state_to_save.save().unwrap();
@@ -660,5 +747,84 @@ mod tests {
         assert!(!existed_missing);
 
         let _ = std::fs::remove_dir_all(temp_dir);
+    }
+}
+
+#[cfg(test)]
+mod m2b_tests {
+    use super::*;
+
+    fn temp_state() -> (DaemonState, PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "netcenter-m2b-state-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = DaemonState::load(path.clone()).unwrap();
+        (state, path)
+    }
+
+    #[test]
+    fn handles_are_allocated_monotonically_and_restart_stable() {
+        let (mut state, path) = temp_state();
+        assert_eq!(state.firewall_handle_for("rule-a"), 1);
+        assert_eq!(state.firewall_handle_for("rule-b"), 2);
+        // Known rules keep their handle.
+        assert_eq!(state.firewall_handle_for("rule-a"), 1);
+        state.save().unwrap();
+
+        let mut reloaded = DaemonState::load(path.clone()).unwrap();
+        assert_eq!(reloaded.firewall_handle_for("rule-a"), 1);
+        assert_eq!(reloaded.firewall_handle_for("rule-b"), 2);
+        // The counter stays ahead after reload; new handles never collide.
+        assert_eq!(reloaded.firewall_handle_for("rule-c"), 3);
+
+        // Released handles are never reused.
+        reloaded.firewall_release_handle("rule-b");
+        assert_eq!(reloaded.firewall_handle_for("rule-d"), 4);
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn legacy_state_without_handles_loads_with_defaults() {
+        let path = std::env::temp_dir().join(format!(
+            "netcenter-m2b-legacy-{}.json",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(
+            &path,
+            r#"{"rules":[],"firewall_rules":[],"firewall_enforcement_enabled":false}"#,
+        )
+        .unwrap();
+        let state = DaemonState::load(path.clone()).unwrap();
+        assert!(state.firewall_rule_handles.is_empty());
+        assert_eq!(state.firewall_handle_next, 0);
+        assert!(state.firewall_strict_targets.is_empty());
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn strict_targets_persist() {
+        let (mut state, path) = temp_state();
+        state.firewall_strict_targets.insert("global".to_string());
+        state
+            .firewall_strict_targets
+            .insert("desktop://chrome".to_string());
+        state.save().unwrap();
+
+        let reloaded = DaemonState::load(path.clone()).unwrap();
+        assert!(reloaded.firewall_strict_targets.contains("global"));
+        assert!(
+            reloaded
+                .firewall_strict_targets
+                .contains("desktop://chrome")
+        );
+        std::fs::remove_file(path).ok();
     }
 }

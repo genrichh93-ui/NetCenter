@@ -19,6 +19,7 @@ pub use diagnostics::{
 mod cleanup;
 pub use cleanup::*;
 
+pub mod domain_trie;
 pub mod firewall;
 pub use firewall::*;
 

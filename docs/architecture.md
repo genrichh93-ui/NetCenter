@@ -33,6 +33,7 @@ src/
   applications.rs AppIdentity, ProcessGroupId, ApplicationSnapshot, ProcessSnapshot
   bandwidth.rs    parse_bandwidth, format_bandwidth
   backend.rs      DownloadBackendMode, ResolvedBackend, DownloadBackendStatus
+  firewall.rs     Firewall domain model, parsers, validators, status types
   diagnostics/
     mod.rs        DiagnosticState, ServiceDiagnostics, DiagnosticSeverity, etc.
     tc_output.rs  Pure tc/nft output parsers
@@ -58,6 +59,21 @@ src/
   applications.rs               /proc scanning, application discovery
   startup_reconciliation.rs     Cleanup of stale artifacts
   telemetry.rs                  Rate calculation from traffic deltas
+  firewall/
+    mod.rs                      Firewall submodule setup
+    planner.rs                  Pure rule → nftables argv planning (outbound/
+                                inbound/both, hostname expansion, counters)
+    enforcement.rs              Firewall rules kernel application backend
+    counters.rs                 Pure nft output parser for rule hit counters
+    status.rs                   Status builder + rate-limited counter cache
+    hostname_refresh.rs         Bounded hostname resolution store and refresh
+    bpf_enforcer.rs             eBPF socket-layer enforcement (M1–M4, aya loader,
+                                unpinned links, active when the firewall backend
+                                resolves to `bpf`; connect4/6 hooks, TC SNI filter,
+                                DNS snarf, domain trie + timed LRU)
+bpf/netcenter_firewall.bpf.c   Firewall eBPF object (separate from the limiter's
+bpf/firewall_parser.h          object; parsers are pure C, natively tested via
+bpf/tests/parser_test.c        `just test-bpf-firewall-parser`)
   dbus/
     mod.rs
     authorization.rs            Polkit action IDs, pkcheck wrappers
@@ -104,18 +120,81 @@ src/
   applications_view.rs          Per-app rules
   global_rules_view.rs          Global rules popover
   network_drawer.rs             Throughput graphs
+  firewall_view.rs              Firewall UI controller, dropdowns, warnings
 ```
+
+## Firewall Architecture & Semantics
+
+Outbound firewall rules are planned in the daemon and applied as privileged `nftables` commands in the `inet netcenter_firewall` table.
+The CLI and UI both use the daemon's D-Bus API; neither writes firewall state
+files directly. `netcenterctl doctor` reports compact firewall status and dumps
+the owned nftables table in verbose mode.
+
+### Protocol Semantics:
+- **Tcp:** Matches TCP only.
+- **Udp:** Matches UDP only.
+- **Both:** Matches strictly TCP and UDP (remains two separate rules for compatibility).
+- **Icmp:** Matches ICMPv4 only.
+- **Icmpv6:** Matches ICMPv6 only.
+- **Any:** Matches any protocol (TCP, UDP, ICMP, ICMPv6, etc.).
+
+### Port Rules:
+- Ports are only allowed and configured for **TCP**, **UDP**, and **Both** (TCP/UDP).
+- For **ICMP**, **ICMPv6**, and **Any**, port specifications must be empty (`FirewallPortSpec::Any`). Rules specifying ports for these protocols are rejected during validation.
+
+### Direction Semantics:
+- **Outbound:** Global rules are enforced in `global_output` using destination
+  matches (`daddr`/`dport`). Application rules use `app_output` with cgroup
+  socket matching.
+- **Inbound:** Global rules are enforced in `global_input` using source
+  matches (`saddr`/`sport`). Per-application inbound rules remain
+  `Unsupported` because input hooks cannot reliably attribute accepted
+  connections to a cgroup.
+- **Both:** Expands into one outbound rule plus one inbound rule.
+
+### Runtime Behavior:
+- **Hostname refresh:** Hostname rules are resolved when applied and
+  re-resolved by a daemon background task every ~5 minutes (with jitter).
+  Failed lookups without prior addresses stay `Pending`; a failure after
+  prior success keeps enforcing the last known addresses and marks the rule
+  `Stale` (visible in status, doctor, and diagnostics). Address changes trigger
+  an automatic replan/reapply.
+- **Rule hit counters:** Every planned rule carries an nftables `counter`.
+  Counters are parsed from the owned table, mapped to rule IDs via their
+  `netcenter:firewall:<id>` comment, exposed through `GetFirewallStatus`, and
+  shown live in the firewall monitor. Reads are rate-limited (2 s) and skipped
+  while enforcement is inactive.
+- **Rule-match activity feed:** A daemon sampler (5 s) diffs consecutive
+  counter snapshots and records bounded, real "rule matched" events (rule id,
+  timestamp, packet/byte deltas) in a 200-entry ring store. Events survive UI
+  restarts, are cleared on pause/cleanup, and are exposed via
+  `GetFirewallEvents` (D-Bus), `netcenterctl firewall events`, and the UI
+  monitor feed (newest first).
+- **Application inbound rules:** Planned into `app_input` using `socket
+  cgroupv2` matches with source selectors (`saddr`/`sport`). Semantics: while
+  a socket owned by the application's cgroup exists, matching inbound traffic
+  is filtered; early packets without an associated socket fall through to
+  global rules.
+- **Pause integration:** Pausing enforcement removes the firewall table;
+  resuming refreshes hostname resolutions immediately and reapplies.
+- **eBPF layer (backend `bpf`; `auto` prefers it when the object exists):** connect4/6 hooks at the
+  root cgroup plus TC egress (SNI) and ingress (DNS snarf) filters on the
+  current default interface. All links are unpinned (fail-open on crash). The
+  2 s sync loop follows interface/VPN changes (`ensure_tc_interface`) and
+  updates cgroup-scoped rules on app churn. Kernel events stream into the
+  activity feed with reasons (`sni_block`, `quic_fallback`, …).
+  `netcenterctl doctor emergency-flush` removes persistent firewall artifacts.
 
 ## Test Count
 
 | Crate | Tests |
 |-------|-------|
-| netcenter-core | 27 |
-| netcenter-system | 7 |
-| netcenter-ui | 37 |
-| netcenterctl | 16 |
-| netcenterd | 139 |
-| **Total** | **226** |
+| netcenter-core | 50 |
+| netcenter-system | 10 |
+| netcenter-ui | 58 |
+| netcenterctl | 25 |
+| netcenterd | 206 |
+| **Total** | **349** |
 
 ## Known Technical Debt
 
@@ -125,5 +204,4 @@ src/
 - `daemon.rs` (1651 lines): `set_rule`/`remove_rule`, diagnostics probe collection, backend restart, and cleanup orchestration still live in the D-Bus adapter
 - `window.rs` / `network_drawer.rs`: UI controller/graph not split
 - `sampling/` module: snapshot sampling loop still in daemon.rs, not in dedicated sampler
-- Firewall feature: intentionally deferred
 - D-Bus values: still JSON strings, typed D-Bus deferred

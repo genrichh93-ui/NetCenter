@@ -78,6 +78,36 @@ pub(crate) async fn set_firewall_rule_enabled(
     }
 }
 
+pub(crate) async fn set_firewall_enforcement(enabled: bool) -> Result<String, String> {
+    let proxy = manager_proxy().await?;
+    if proxy
+        .set_firewall_enforcement_enabled(enabled)
+        .await
+        .map_err(user_facing_error)?
+    {
+        Ok(if enabled {
+            "Firewall enforcement enabled.".to_string()
+        } else {
+            "Firewall enforcement disabled.".to_string()
+        })
+    } else {
+        Err("Failed to change firewall enforcement state.".to_string())
+    }
+}
+
+pub(crate) async fn clear_firewall_events() -> Result<String, String> {
+    let proxy = manager_proxy().await?;
+    if proxy
+        .clear_firewall_events()
+        .await
+        .map_err(user_facing_error)?
+    {
+        Ok("Cleared firewall activity logs.".to_string())
+    } else {
+        Err("Failed to clear firewall activity logs.".to_string())
+    }
+}
+
 pub(crate) async fn set_global_limits(
     download_limit: Option<String>,
     upload_limit: Option<String>,

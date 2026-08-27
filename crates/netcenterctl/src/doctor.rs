@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
 use netcenter_core::{
-    DiagnosticState, DownloadBackendMode, DownloadBackendStatus, ResolvedBackend,
+    DiagnosticState, DownloadBackendMode, DownloadBackendStatus, FirewallRuleState,
+    FirewallRuleStatus, FirewallStatus, ResolvedBackend,
 };
 
 use crate::cleanup::{
@@ -10,7 +11,10 @@ use crate::cleanup::{
     bpf_cgroup_root_from_environment, bpf_ingress_program_pin, bpf_pin_dir_from_environment,
     bpf_pin_status, bpf_socket_program_pin, is_missing_probe_error,
 };
-use crate::client::{daemon_download_backend_status, print_daemon_status};
+use crate::client::{
+    daemon_download_backend_status, daemon_firewall_rules, daemon_firewall_status,
+    print_daemon_status,
+};
 use crate::output::{
     format_bytes, get_backend_status, print_diagnostic_state, print_optional_output_block,
     print_output_block, print_probe,
@@ -164,6 +168,8 @@ pub(crate) async fn run_doctor(verbose: bool) {
 
     print_application_download_shaping(&interface, verbose, download_backend_status.as_ref());
     print_bpf_download_backend(&interface, verbose);
+    println!();
+    print_firewall_status(verbose).await;
 }
 
 fn print_application_upload_shaping(interface: &str, verbose: bool) {
@@ -707,6 +713,304 @@ fn print_bpf_map_dump(label: &str, path: &std::path::Path) {
     }
 }
 
+const FIREWALL_BPF_PROGRAM_NAMES: [&str; 4] = [
+    "firewall_connect4",
+    "firewall_connect6",
+    "firewall_sni_filter",
+    "firewall_dns_snarf",
+];
+
+/// Filters `bpftool prog show` output for NetCenter firewall programs
+/// (M4 emergency-flush report).
+fn summarize_firewall_programs(bpftool_prog_show: &str) -> Vec<String> {
+    bpftool_prog_show
+        .lines()
+        .filter(|line| {
+            FIREWALL_BPF_PROGRAM_NAMES
+                .iter()
+                .any(|name| line.contains(name))
+        })
+        .map(str::trim)
+        .map(str::to_string)
+        .collect()
+}
+
+/// M4 (ADR-8): removes every persistent NetCenter firewall artifact. The eBPF
+/// hooks use unpinned links and die with the daemon, so after a crash only
+/// the nftables table can remain; running daemons are reported, never killed.
+fn run_emergency_flush_impl(report: &mut dyn FnMut(String)) {
+    report("Emergency flush: NetCenter firewall artifacts".to_string());
+
+    match command_output("nft", &["delete", "table", "inet", "netcenter_firewall"]) {
+        Ok(_) => report("OK   removed nftables table inet netcenter_firewall".to_string()),
+        Err(error) if is_missing_probe_error(&error) => {
+            report("INFO nftables firewall table not present".to_string())
+        }
+        Err(error) => report(format!("WARN could not remove nftables table: {error}")),
+    }
+
+    match command_output("bpftool", &["prog", "show"]) {
+        Ok(output) => {
+            let programs = summarize_firewall_programs(&output);
+            if programs.is_empty() {
+                report("OK   no firewall eBPF programs loaded".to_string());
+            } else {
+                report(
+                    "WARN firewall eBPF programs still loaded (a netcenterd may be running):"
+                        .to_string(),
+                );
+                for program in programs {
+                    report(format!("     {program}"));
+                }
+            }
+        }
+        Err(error) => report(format!("WARN could not query bpftool prog show: {error}")),
+    }
+
+    let pin_dir = std::path::PathBuf::from("/sys/fs/bpf/netcenter_firewall");
+    if pin_dir.exists() {
+        match std::fs::remove_dir_all(&pin_dir) {
+            Ok(()) => report("OK   removed stale firewall pin directory".to_string()),
+            Err(error) => report(format!("WARN could not remove {pin_dir:?}: {error}")),
+        }
+    } else {
+        report("INFO no firewall pin directory".to_string());
+    }
+
+    report(
+        "NOTE eBPF firewall hooks use unpinned links and die with netcenterd; limiter artifacts were not touched."
+            .to_string(),
+    );
+}
+
+pub(crate) fn run_emergency_flush() {
+    let mut print_report = |line: String| println!("{line}");
+    run_emergency_flush_impl(&mut print_report);
+}
+
+async fn print_firewall_status(verbose: bool) {
+    println!("Firewall");
+
+    let status = daemon_firewall_status().await;
+    let rules = daemon_firewall_rules().await;
+    let table_output = command_output("nft", &["list", "table", "inet", "netcenter_firewall"]);
+
+    match status.as_ref() {
+        Some(status) => {
+            if status.enforcement_supported {
+                println!("OK   Backend: {}", status.backend);
+            } else {
+                println!("WARN Backend unsupported: {}", status.backend);
+            }
+
+            if status.backend == "ebpf" {
+                let installed =
+                    std::path::PathBuf::from("/usr/lib/netcenter/netcenter_firewall.bpf.o");
+                let dev = std::path::PathBuf::from("target/bpf/netcenter_firewall.bpf.o");
+                if installed.is_file() {
+                    println!("OK   Firewall eBPF object: {}", installed.display());
+                } else if dev.is_file() {
+                    println!(
+                        "WARN Firewall eBPF object only in dev path ({}) — run `just install-runtime-files`",
+                        dev.display()
+                    );
+                } else {
+                    println!(
+                        "WARN Firewall eBPF object missing — build with `just build-bpf-firewall` and install"
+                    );
+                }
+            }
+
+            print_firewall_enforcement_summary(status);
+
+            if let Some(message) = &status.message {
+                println!("WARN Status message: {message}");
+            }
+
+            let counts = firewall_rule_status_counts(&status.rule_statuses);
+            let total_rules = rules
+                .as_ref()
+                .map_or(status.rule_statuses.len(), std::vec::Vec::len);
+            let rule_summary = format_firewall_rule_counts(total_rules, &counts);
+            if counts.failed > 0 || counts.degraded > 0 {
+                println!("WARN Rules: {rule_summary}");
+            } else {
+                println!("OK   Rules: {rule_summary}");
+            }
+
+            if status.backend == "ebpf" {
+                // ADR-12: the eBPF backend does not use nftables — an absent
+                // table is the expected state, never a warning.
+                println!("INFO nftables table unused (backend ebpf)");
+            } else {
+                print_firewall_table_summary(status, &table_output);
+            }
+
+            for rule in status
+                .rule_statuses
+                .iter()
+                .filter(|rule| matches!(rule.state, FirewallRuleState::Pending))
+            {
+                let message = rule.message.as_deref().unwrap_or("pending");
+                println!("INFO {}: {message}", rule.rule_id);
+            }
+
+            for rule in status
+                .rule_statuses
+                .iter()
+                .filter(|rule| matches!(rule.state, FirewallRuleState::Stale))
+            {
+                let message = rule
+                    .message
+                    .as_deref()
+                    .unwrap_or("hostname refresh failed; enforcing last known addresses");
+                println!("WARN {}: {message}", rule.rule_id);
+            }
+
+            if !status.rule_counters.is_empty() {
+                match status.counters_refreshed_at {
+                    Some(timestamp) => println!(
+                        "INFO Counters: {} rules with hit data (refreshed at unix ts {timestamp})",
+                        status.rule_counters.len()
+                    ),
+                    None => println!(
+                        "INFO Counters: {} rules with hit data",
+                        status.rule_counters.len()
+                    ),
+                }
+            }
+        }
+        None => {
+            println!("WARN daemon firewall status unavailable");
+            match &table_output {
+                Ok(_) => println!("WARN nftables firewall table present without daemon status"),
+                Err(error) if is_missing_probe_error(error) => {
+                    println!("INFO nftables firewall table not present")
+                }
+                Err(error) => println!("WARN could not inspect firewall nftables table: {error}"),
+            }
+        }
+    }
+
+    if verbose {
+        if let Some(status) = &status
+            && !status.rule_statuses.is_empty()
+        {
+            println!("firewall rule statuses");
+            for rule in &status.rule_statuses {
+                let state = firewall_rule_state_label(rule.state);
+                let message = rule.message.as_deref().unwrap_or("none");
+                println!("     {}: {state} ({message})", rule.rule_id);
+            }
+        }
+        print_optional_output_block("firewall nft table", &table_output);
+    }
+}
+
+fn print_firewall_enforcement_summary(status: &FirewallStatus) {
+    if !status.enforcement_enabled {
+        println!("INFO Enforcement: disabled");
+    } else if status.active {
+        println!("OK   Enforcement: active");
+    } else {
+        println!("WARN Enforcement: enabled but inactive");
+    }
+}
+
+fn print_firewall_table_summary(status: &FirewallStatus, table_output: &Result<String, String>) {
+    match table_output {
+        Ok(_) if status.active => println!("OK   nftables table present"),
+        Ok(_) if status.enforcement_enabled => {
+            println!("WARN nftables table present, but firewall status is inactive")
+        }
+        Ok(_) => {
+            println!("WARN stale nftables firewall table present while enforcement is disabled")
+        }
+        Err(error) if is_missing_probe_error(error) && status.active => {
+            println!("WARN nftables firewall table missing while enforcement is active: {error}")
+        }
+        Err(error) if is_missing_probe_error(error) => {
+            println!("INFO nftables firewall table not present")
+        }
+        Err(error) => println!("WARN could not inspect firewall nftables table: {error}"),
+    }
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(crate) struct FirewallRuleStatusCounts {
+    pub(crate) inactive: usize,
+    pub(crate) active: usize,
+    pub(crate) pending: usize,
+    pub(crate) failed: usize,
+    pub(crate) degraded: usize,
+    pub(crate) unsupported: usize,
+    pub(crate) stale: usize,
+    pub(crate) armed: usize,
+}
+
+pub(crate) fn firewall_rule_status_counts(
+    statuses: &[FirewallRuleStatus],
+) -> FirewallRuleStatusCounts {
+    let mut counts = FirewallRuleStatusCounts::default();
+    for status in statuses {
+        match status.state {
+            FirewallRuleState::Inactive => counts.inactive += 1,
+            FirewallRuleState::Active => counts.active += 1,
+            FirewallRuleState::Pending => counts.pending += 1,
+            FirewallRuleState::Failed => counts.failed += 1,
+            FirewallRuleState::Degraded => counts.degraded += 1,
+            FirewallRuleState::Unsupported => counts.unsupported += 1,
+            FirewallRuleState::Stale => counts.stale += 1,
+            FirewallRuleState::Armed => counts.armed += 1,
+        }
+    }
+    counts
+}
+
+pub(crate) fn format_firewall_rule_counts(
+    total_rules: usize,
+    counts: &FirewallRuleStatusCounts,
+) -> String {
+    if total_rules == 0 {
+        return "0 configured".to_string();
+    }
+
+    let mut parts = Vec::new();
+    push_count(&mut parts, counts.active, "active");
+    push_count(&mut parts, counts.pending, "pending");
+    push_count(&mut parts, counts.failed, "failed");
+    push_count(&mut parts, counts.degraded, "degraded");
+    push_count(&mut parts, counts.unsupported, "unsupported");
+    push_count(&mut parts, counts.stale, "stale");
+    push_count(&mut parts, counts.armed, "armed");
+    push_count(&mut parts, counts.inactive, "inactive");
+
+    if parts.is_empty() {
+        format!("{total_rules} configured")
+    } else {
+        format!("{total_rules} configured ({})", parts.join(", "))
+    }
+}
+
+fn push_count(parts: &mut Vec<String>, count: usize, label: &str) {
+    if count > 0 {
+        parts.push(format!("{count} {label}"));
+    }
+}
+
+fn firewall_rule_state_label(state: FirewallRuleState) -> &'static str {
+    match state {
+        FirewallRuleState::Inactive => "inactive",
+        FirewallRuleState::Active => "active",
+        FirewallRuleState::Pending => "pending",
+        FirewallRuleState::Failed => "failed",
+        FirewallRuleState::Degraded => "degraded",
+        FirewallRuleState::Unsupported => "unsupported",
+        FirewallRuleState::Stale => "stale",
+        FirewallRuleState::Armed => "armed",
+    }
+}
+
 fn print_application_upload_summary(
     nft_output: Option<&str>,
     class_output: Option<&str>,
@@ -921,6 +1225,58 @@ mod tests {
         );
     }
 
+    #[test]
+    fn counts_firewall_rule_statuses() {
+        let statuses = vec![
+            firewall_status("a", FirewallRuleState::Active),
+            firewall_status("b", FirewallRuleState::Pending),
+            firewall_status("c", FirewallRuleState::Pending),
+            firewall_status("d", FirewallRuleState::Failed),
+            firewall_status("e", FirewallRuleState::Degraded),
+            firewall_status("f", FirewallRuleState::Unsupported),
+            firewall_status("g", FirewallRuleState::Stale),
+            firewall_status("h", FirewallRuleState::Inactive),
+        ];
+
+        assert_eq!(
+            firewall_rule_status_counts(&statuses),
+            FirewallRuleStatusCounts {
+                active: 1,
+                pending: 2,
+                failed: 1,
+                degraded: 1,
+                unsupported: 1,
+                stale: 1,
+                armed: 0,
+                inactive: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn formats_firewall_rule_counts_without_rules() {
+        assert_eq!(
+            format_firewall_rule_counts(0, &FirewallRuleStatusCounts::default()),
+            "0 configured"
+        );
+    }
+
+    #[test]
+    fn formats_firewall_rule_counts_with_non_zero_states() {
+        let counts = FirewallRuleStatusCounts {
+            active: 2,
+            pending: 1,
+            failed: 1,
+            inactive: 3,
+            ..FirewallRuleStatusCounts::default()
+        };
+
+        assert_eq!(
+            format_firewall_rule_counts(7, &counts),
+            "7 configured (2 active, 1 pending, 1 failed, 3 inactive)"
+        );
+    }
+
     fn class_stat(classid: &str, bytes: u64, packets: u64) -> netcenter_core::AppUploadClassStat {
         netcenter_core::AppUploadClassStat {
             classid: classid.to_string(),
@@ -929,5 +1285,57 @@ mod tests {
             bytes,
             overlimits: 0,
         }
+    }
+
+    fn firewall_status(rule_id: &str, state: FirewallRuleState) -> FirewallRuleStatus {
+        FirewallRuleStatus {
+            rule_id: rule_id.to_string(),
+            state,
+            message: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod emergency_flush_tests {
+    use super::*;
+
+    #[test]
+    fn summarizes_only_netcenter_firewall_programs() {
+        let output = r#"56: firewall_connect4  cgroup_sock_addr  12
+57: tcx_ingress         tcx               8
+58: firewall_sni_filter sched_cls         4
+59: netcenter_ingress_action sched_cls    2"#;
+        let programs = summarize_firewall_programs(output);
+        assert_eq!(programs.len(), 2);
+        assert!(programs[0].contains("firewall_connect4"));
+        assert!(programs[1].contains("firewall_sni_filter"));
+    }
+
+    #[test]
+    fn empty_output_reports_nothing() {
+        assert!(summarize_firewall_programs("").is_empty());
+        assert!(summarize_firewall_programs("net atched nothing").is_empty());
+    }
+
+    #[test]
+    fn flush_report_covers_nft_programs_and_note() {
+        // The report function is driven through the injected reporter; with
+        // nft/bpftool missing in the test environment the report still
+        // contains the structural lines.
+        let mut lines: Vec<String> = Vec::new();
+        {
+            let mut report = |line: String| lines.push(line);
+            run_emergency_flush_impl(&mut report);
+        }
+        assert!(lines[0].contains("Emergency flush"));
+        assert!(lines.iter().any(|line| line.contains("nftables")));
+        assert!(lines.iter().any(|line| line.contains("pin directory")));
+        assert!(
+            lines
+                .last()
+                .unwrap()
+                .contains("unpinned links and die with netcenterd")
+        );
     }
 }

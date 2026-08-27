@@ -45,9 +45,11 @@ run-daemon-dev:
 install-runtime-files:
     [ "$(id -u)" -ne 0 ] || { echo "ERROR: run 'just install-runtime-files' without sudo; the recipe elevates only install steps." >&2; exit 1; }
     just build-bpf-mark
+    just build-bpf-firewall
     cargo build --release -p netcenterd -p netcenterctl -p netcenter-ui
     sudo mkdir -p /usr/lib/netcenter
     sudo install -Dm644 target/bpf/netcenter_mark.bpf.o /usr/lib/netcenter/netcenter_mark.bpf.o
+    sudo install -Dm644 target/bpf/netcenter_firewall.bpf.o /usr/lib/netcenter/netcenter_firewall.bpf.o
     sudo install -Dm644 packaging/netcenterd.service /usr/lib/systemd/system/netcenterd.service
     sudo install -Dm755 target/release/netcenterd /usr/bin/netcenterd
     sudo install -Dm755 target/release/netcenterctl /usr/bin/netcenterctl
@@ -66,3 +68,15 @@ install-runtime-files:
 run-ctl *args:
     cargo build -p netcenterctl
     sudo ./target/debug/netcenterctl {{args}}
+
+# Build the eBPF firewall socket-layer object
+build-bpf-firewall:
+    mkdir -p target/bpf
+    rm -f target/bpf/netcenter_firewall.bpf.o
+    clang -O2 -g -target bpf -c bpf/netcenter_firewall.bpf.c -o target/bpf/netcenter_firewall.bpf.o
+    llvm-objdump -h target/bpf/netcenter_firewall.bpf.o
+
+# Native fixture tests for the firewall parsers (same source as the BPF programs)
+test-bpf-firewall-parser:
+    cc -Wall -Wextra -O2 -I bpf bpf/tests/parser_test.c -o target/bpf/parser_test
+    ./target/bpf/parser_test

@@ -6,6 +6,7 @@ pub struct ReconciliationReport {
     pub removed_download_redirects: Vec<String>,
     pub stale_ifb_link_removed: bool,
     pub stale_nft_table_removed: bool,
+    pub stale_firewall_table_removed: bool,
     pub errors: Vec<String>,
 }
 
@@ -24,6 +25,9 @@ impl ReconciliationReport {
         }
         if self.stale_nft_table_removed {
             println!("netcenterd: removed stale nft table from previous run");
+        }
+        if self.stale_firewall_table_removed {
+            println!("netcenterd: removed stale firewall nft table from previous run");
         }
         for error in &self.errors {
             eprintln!("netcenterd: startup reconciliation error: {error}");
@@ -69,6 +73,7 @@ pub fn clean_stale_runtime_artifacts(
         clean_stale_ifb(traffic_control, &mut report);
     }
     clean_stale_nft_table(traffic_control, &mut report);
+    clean_stale_firewall_table(traffic_control, &mut report);
     report
 }
 
@@ -93,6 +98,23 @@ fn clean_stale_nft_table(traffic_control: &TrafficControl, report: &mut Reconcil
         },
         Err(error) if is_absent_nft_error(&error) => {}
         Err(error) => report.add_error(format!("could not inspect stale nft table: {error}")),
+    }
+}
+
+fn clean_stale_firewall_table(traffic_control: &TrafficControl, report: &mut ReconciliationReport) {
+    match traffic_control.nft_output(&["list", "table", "inet", "netcenter_firewall"]) {
+        Ok(_) => {
+            match traffic_control.run_nft(&["delete", "table", "inet", "netcenter_firewall"]) {
+                Ok(()) => report.stale_firewall_table_removed = true,
+                Err(error) => report.add_error(format!(
+                    "could not remove stale firewall nft table: {error}"
+                )),
+            }
+        }
+        Err(error) if is_absent_nft_error(&error) => {}
+        Err(error) => report.add_error(format!(
+            "could not inspect stale firewall nft table: {error}"
+        )),
     }
 }
 
@@ -252,6 +274,40 @@ mod tests {
 
         assert!(report.removed_download_redirects.is_empty());
         assert!(!fs::read_to_string(tc_log).unwrap().contains("filter del"));
+        fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn removes_stale_firewall_table() {
+        let temp_dir = temp_dir("firewall-table");
+        let nft_log = temp_dir.join("nft-log");
+        let firewall_removed = temp_dir.join("firewall-removed");
+        let tc = traffic_control(
+            &temp_dir,
+            "#!/bin/sh\nexit 0\n".to_string(),
+            "#!/bin/sh\n\
+             if [ \"$*\" = \"-o link show\" ]; then echo '2: eth0: <UP>'; exit 0; fi\n\
+             if [ \"$*\" = \"link show dev ifb-netcenter\" ]; then exit 1; fi\n\
+             exit 0\n"
+                .to_string(),
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
+                 if [ \"$*\" = \"list table inet netcenter_firewall\" ] && [ ! -f '{}' ]; then exit 0; fi\n\
+                 if [ \"$*\" = \"delete table inet netcenter_firewall\" ]; then touch '{}'; exit 0; fi\n\
+                 echo 'No such file or directory' >&2; exit 1\n",
+                nft_log.display(),
+                firewall_removed.display(),
+                firewall_removed.display(),
+            ),
+        );
+
+        let report = clean_stale_runtime_artifacts(&tc, "eth0");
+
+        assert!(report.stale_firewall_table_removed);
+        assert!(!report.stale_nft_table_removed);
+        assert!(!report.has_errors(), "{:?}", report.errors);
+        let nft_log = fs::read_to_string(nft_log).unwrap();
+        assert!(nft_log.contains("delete table inet netcenter_firewall"));
         fs::remove_dir_all(temp_dir).unwrap();
     }
 

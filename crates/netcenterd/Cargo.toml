@@ -7,6 +7,8 @@ edition = "2024"
 netcenter-core = { path = "../netcenter-core" }
 netcenter-system = { path = "../netcenter-system" }
 app-rummage = "1.2"
+aya = "0.14"
+aya-obj = "0.3"
 libc = "0.2"
 tokio = { version = "1.35", features = ["full"] }
 zbus = { version = "4.0" }

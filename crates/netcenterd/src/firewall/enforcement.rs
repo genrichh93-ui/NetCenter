@@ -1,5 +1,5 @@
 use super::nft::FirewallNftPlan;
-use netcenter_core::{FirewallRuleState, FirewallRuleStatus};
+use netcenter_core::{FirewallRuleCounter, FirewallRuleState, FirewallRuleStatus};
 use std::process::Command;
 
 const FIREWALL_TABLE_FAMILY: &str = "inet";
@@ -177,6 +177,32 @@ impl FirewallEnforcer {
             Err(e) => Err(e.to_string()),
         }
     }
+
+    /// Reads live per-rule hit counters from the owned firewall table.
+    /// Returns an empty vector when the table does not exist yet.
+    pub fn read_rule_counters(&self) -> Result<Vec<FirewallRuleCounter>, String> {
+        let output = match Command::new(&self.nft_binary)
+            .args(["list", "table", FIREWALL_TABLE_FAMILY, FIREWALL_TABLE_NAME])
+            .output()
+        {
+            Ok(output) => output,
+            Err(e) => return Err(e.to_string()),
+        };
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("No such file or directory")
+                || stderr.contains("does not exist")
+                || stderr.contains("not found")
+            {
+                return Ok(Vec::new());
+            }
+            return Err(stderr.trim().to_string());
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Ok(super::counters::parse_firewall_counters(&stdout))
+    }
 }
 
 fn validate_owned_rule_plan(rule_plan: &super::nft::FirewallNftRulePlan) -> Result<(), String> {
@@ -237,6 +263,10 @@ mod tests {
 
     static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
+    fn enforcement_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        crate::test_support::env_lock::lock()
+    }
+
     fn temp_dir(name: &str) -> std::path::PathBuf {
         let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
@@ -283,6 +313,7 @@ mod tests {
 
     #[test]
     fn apply_creates_table_and_owned_chains() {
+        let _guard = enforcement_test_lock();
         let temp_dir = temp_dir("apply-creates");
         let nft_args = temp_dir.join("nft-args");
         let fake_nft_path = write_fake_nft(&temp_dir, &nft_args, 0, "", "");
@@ -309,6 +340,7 @@ mod tests {
 
     #[test]
     fn apply_flushes_only_owned_chains() {
+        let _guard = enforcement_test_lock();
         let temp_dir = temp_dir("flush-owned");
         let nft_args = temp_dir.join("nft-args");
         let fake_nft_path = write_fake_nft(&temp_dir, &nft_args, 0, "", "");
@@ -336,6 +368,7 @@ mod tests {
 
     #[test]
     fn apply_adds_planned_rules_as_argv() {
+        let _guard = enforcement_test_lock();
         let temp_dir = temp_dir("apply-rules");
         let nft_args = temp_dir.join("nft-args");
         let fake_nft_path = write_fake_nft(&temp_dir, &nft_args, 0, "", "");
@@ -390,6 +423,7 @@ mod tests {
 
     #[test]
     fn existing_table_or_chain_is_not_fatal() {
+        let _guard = enforcement_test_lock();
         let temp_dir = temp_dir("existing-table-chain");
         let nft_args = temp_dir.join("nft-args");
         let script_path = temp_dir.join("fake-nft");
@@ -427,6 +461,7 @@ mod tests {
 
     #[test]
     fn single_rule_failure_marks_only_that_rule_failed() {
+        let _guard = enforcement_test_lock();
         let temp_dir = temp_dir("single-rule-failure");
         let nft_args = temp_dir.join("nft-args");
 
@@ -524,6 +559,7 @@ mod tests {
 
     #[test]
     fn refuses_to_apply_rule_plan_for_foreign_table_or_chain() {
+        let _guard = enforcement_test_lock();
         let temp_dir = temp_dir("foreign-plan");
         let nft_args = temp_dir.join("nft-args");
         let fake_nft_path = write_fake_nft(&temp_dir, &nft_args, 0, "", "");
@@ -580,6 +616,7 @@ mod tests {
 
     #[test]
     fn setup_failure_marks_report_inactive() {
+        let _guard = enforcement_test_lock();
         let temp_dir = temp_dir("setup-failure");
         let nft_args = temp_dir.join("nft-args");
         let fake_nft_path = write_fake_nft(&temp_dir, &nft_args, 1, "", "Error: Permission denied");
@@ -600,6 +637,7 @@ mod tests {
 
     #[test]
     fn clear_deletes_only_netcenter_firewall_table() {
+        let _guard = enforcement_test_lock();
         let temp_dir = temp_dir("clear");
         let nft_args = temp_dir.join("nft-args");
         let fake_nft_path = write_fake_nft(&temp_dir, &nft_args, 0, "", "");
@@ -615,6 +653,7 @@ mod tests {
 
     #[test]
     fn missing_table_clear_is_ok() {
+        let _guard = enforcement_test_lock();
         let temp_dir = temp_dir("missing-clear");
         let nft_args = temp_dir.join("nft-args");
         let fake_nft_path = write_fake_nft(
@@ -627,6 +666,48 @@ mod tests {
 
         let enforcer = FirewallEnforcer::new(fake_nft_path);
         assert!(enforcer.clear().is_ok());
+
+        fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn read_rule_counters_parses_fake_table_output() {
+        let _guard = enforcement_test_lock();
+        let temp_dir = temp_dir("read-counters");
+        let nft_args = temp_dir.join("nft-args");
+        let stdout = "table inet netcenter_firewall {\n\
+                      \tchain global_output {\n\
+                      \t\tip daddr 1.2.3.4 counter packets 5 bytes 640 drop comment \"netcenter:firewall:fw-1\"\n\
+                      \t}\n\
+                      }\n";
+        let fake_nft_path = write_fake_nft(&temp_dir, &nft_args, 0, stdout, "");
+
+        let enforcer = FirewallEnforcer::new(fake_nft_path);
+        let counters = enforcer.read_rule_counters().unwrap();
+        assert_eq!(counters.len(), 1);
+        assert_eq!(counters[0].rule_id, "fw-1");
+        assert_eq!(counters[0].packets, 5);
+        assert_eq!(counters[0].bytes, 640);
+
+        fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn read_rule_counters_missing_table_returns_empty() {
+        let _guard = enforcement_test_lock();
+        let temp_dir = temp_dir("read-counters-missing");
+        let nft_args = temp_dir.join("nft-args");
+        let fake_nft_path = write_fake_nft(
+            &temp_dir,
+            &nft_args,
+            1,
+            "",
+            "Error: No such file or directory",
+        );
+
+        let enforcer = FirewallEnforcer::new(fake_nft_path);
+        let counters = enforcer.read_rule_counters().unwrap();
+        assert!(counters.is_empty());
 
         fs::remove_dir_all(temp_dir).unwrap();
     }

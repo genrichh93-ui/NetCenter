@@ -59,6 +59,18 @@ Do not implement these in the first production milestone:
 These can be revisited later, but they must not be mixed into the first
 implementation.
 
+Three previously deferred areas are now explicitly part of the planned scope
+and must each be implemented as a separate milestone:
+
+- inbound and both-direction firewall enforcement (Milestone 10)
+- hostname background DNS refresh and stale-resolution detection (Milestone 11)
+- live rule counters and firewall event logging (Milestone 12)
+
+All three milestones are implemented: inbound/both rules are enforced for
+global and application targets, hostname rules refresh in the background with
+visible stale status, and the UI shows live rule counters plus a real
+rule-match activity feed.
+
 ## Architectural Principles
 
 Follow the dependency direction already established after the refactor:
@@ -618,8 +630,11 @@ Milestone 4 should support planning these statuses:
 - `Stale`: hostname was previously resolved but needs refresh
 - `Failed`: hostname could not be resolved
 
-Do not implement background DNS refresh in Milestone 4 unless needed for tests.
-It is acceptable to mark hostname rules as `Pending` in the dry-run planner.
+Hostname rules are resolved by the daemon when firewall rules are applied. The
+planner expands resolved addresses into concrete `ip daddr` / `ip6 daddr`
+nftables matches. Failed or empty lookups remain `Pending`. Background DNS
+refresh and stale-resolution detection are not implemented yet and are now
+planned as Milestone 11.
 
 Acceptance criteria:
 
@@ -779,9 +794,11 @@ Suggested commit:
 Implement nftables firewall enforcement backend
 ```
 
-### Milestone 6: Diagnostics, Doctor, Cleanup, And Recovery
+### Milestone 7: Diagnostics, Doctor, Cleanup, And Recovery
 
 Objective: make firewall behavior inspectable and recoverable before broad use.
+
+Status: implemented.
 
 #### Diagnostics
 
@@ -839,6 +856,8 @@ Acceptance criteria:
 - `netcenterctl doctor cleanup-netcenter` removes firewall artifacts
 - paused diagnostics do not report missing firewall artifacts as errors
 - cleanup is idempotent
+- `SetEnforcementPaused(true)` clears firewall runtime artifacts and suppresses
+  firewall missing-artifact errors while paused
 
 Tests:
 
@@ -855,9 +874,14 @@ Suggested commit:
 Add firewall diagnostics and cleanup integration
 ```
 
-### Milestone 7: Replace Mock Logs With Real Firewall Events Or Remove Them
+### Milestone 8: Replace Mock Logs With Real Firewall Events Or Remove Them
 
 Objective: avoid misleading users with fake logs once enforcement is real.
+
+Status: implemented for the first enforcement release by removing productive
+mock log generation and replacing it with an explicit status note that live
+connection logging is not implemented yet. Mock data is now compiled only in
+tests.
 
 Options:
 
@@ -874,6 +898,9 @@ section with:
 - rule counters
 - last refreshed time
 - "live connection logging is not implemented yet"
+
+Live rule counters and an explicit event stream are now in scope and scheduled
+as Milestone 12; this interim state remains valid until that milestone lands.
 
 Why:
 
@@ -893,9 +920,11 @@ Suggested commit:
 Replace firewall mock logs with rule status counters
 ```
 
-### Milestone 8: CLI Firewall Commands
+### Milestone 9: CLI Firewall Commands
 
 Objective: make firewall manageable without the UI.
+
+Status: implemented for persisted rule management and status/preview output.
 
 Add CLI commands only after daemon persistence/enforcement exists.
 
@@ -905,6 +934,19 @@ Suggested command shape:
 netcenterctl firewall list
 netcenterctl firewall status
 netcenterctl firewall add --target global --action block --protocol tcp --host example.com --port 443
+netcenterctl firewall add --app "Google Chrome" --action block --protocol udp --host 1.1.1.1 --port 53
+netcenterctl firewall remove <rule-id>
+netcenterctl firewall enable <rule-id>
+netcenterctl firewall disable <rule-id>
+netcenterctl firewall preview
+```
+
+Implemented command shape:
+
+```text
+netcenterctl firewall list
+netcenterctl firewall status
+netcenterctl firewall add --target global --action block --direction outbound --protocol udp --host 8.8.8.8 --port 53
 netcenterctl firewall add --app "Google Chrome" --action block --protocol udp --host 1.1.1.1 --port 53
 netcenterctl firewall remove <rule-id>
 netcenterctl firewall enable <rule-id>
@@ -970,6 +1012,10 @@ Recommended first version:
 - model inbound direction
 - show it as `Unsupported` or hide it in UI
 - implement outbound first
+
+Update: full inbound and both-direction enforcement is now implemented for
+global AND per-application targets (app inbound uses `socket cgroupv2`
+matching on the input hook; see Milestone 10).
 
 Reason:
 
@@ -1349,6 +1395,9 @@ needed.
 8. Replace mock logs with real counters/status or remove them.
 9. Add CLI firewall commands.
 10. Update docs and manual smoke-test matrix.
+11. Enforce inbound and both-direction firewall rules.
+12. Add hostname background DNS refresh and stale detection.
+13. Replace status notes with live rule counters and event logging.
 
 ## Stop Conditions
 
@@ -1390,5 +1439,169 @@ cargo clippy --workspace --all-targets -- -D warnings
 Expected result:
 
 - firewall prototype still works
-- no behavior change
 - shared firewall model is ready for daemon persistence
+
+## Milestone 6: ICMP, ICMPv6, and Any Protocol Support (Completed)
+
+Objective: Extend firewall rules to support protocol-independent rules, ICMPv4, and ICMPv6.
+
+### Implemented Semantics:
+- `Tcp`, `Udp`, and `Both` (strictly TCP + UDP) allow specifying ports.
+- `Icmp` (ICMPv4), `Icmpv6` (ICMPv6), and `Any` (all protocols) require `FirewallPortSpec::Any`. Attempting to set ports with these protocols results in validation failure.
+- Family validation: `Icmp` rules cannot target IPv6 endpoints, and `Icmpv6` rules cannot target IPv4 endpoints.
+- Dangerous block confirmation: If a user attempts to configure a `Global` target, `Block` action, `Any` protocol, and `Any` endpoint rule, a confirmation message dialog warns them that all outgoing traffic on their machine will be blocked, prompting for consent.
+- Ports field and warning label are dynamically enabled/disabled and configured based on protocol selection.
+- Productive UI no longer shows simulated connection log events. The old mock matching logic is retained only in tests.
+
+### Planned nftables syntax:
+- ICMP: `meta l4proto icmp` (prepended with `ip daddr <ip>` if set)
+- ICMPv6: `meta l4proto ipv6-icmp` (prepended with `ip6 daddr <ip>` if set)
+- Any: omit protocol checks (prepended with `ip daddr <ip>` or `ip6 daddr <ip>` if endpoint is specified)
+
+## Milestone 10: Inbound And Both-Direction Enforcement
+
+Status: implemented for global and per-application targets.
+
+Objective: enforce inbound (`Inbound`) and both-direction (`Both`) firewall
+rules in the owned `inet netcenter_firewall` table instead of reporting them
+as `Unsupported`.
+
+Application-target semantics (implemented):
+
+- app outbound rules use `app_output` with destination selectors
+- app inbound rules use `app_input` with source selectors and a
+  `socket cgroupv2 level <n> "<path>"` match, reusing the existing cgroup
+  candidate helpers
+- `Both` expands into an output rule plus an input rule per cgroup candidate
+- packets arriving before a socket exists cannot be attributed to the app;
+  they fall through to global rules instead of being silently dropped by the
+  app rule
+
+Current behavior:
+
+- the planner marks `Inbound` and `Both` rules `Unsupported`
+- such rules remain saved but inactive
+
+Semantics:
+
+1. `Inbound` maps to one rule in `global_input` using source matches
+   (`ip saddr` / `ip6 saddr`, `sport`).
+2. `Both` expands into one outbound rule plus one inbound rule.
+3. Family validation: IPv4 endpoints use `ip saddr`, IPv6 endpoints use
+   `ip6 saddr`; ICMP rules cannot target IPv6 endpoints and ICMPv6 rules
+   cannot target IPv4 endpoints (unchanged from outbound).
+4. Application targets: implemented via `socket cgroupv2` matches on the
+   input hook with source selectors. Packets that arrive before a socket
+   exists cannot be attributed to the app and fall through to global rules;
+   this is documented behavior rather than a silent approximation.
+5. Enforcement must create and flush `global_input` like other owned chains.
+
+Acceptance criteria:
+
+- global `Block --direction both` produces output and input rules
+- global `Inbound` blocks only matching inbound traffic
+- app inbound/both rules are planned into `app_input`/`app_output` with
+  socket cgroupv2 matches when a precise cgroup exists
+- existing outbound behavior unchanged
+
+Tests:
+
+- planner expands `Inbound`/`Both` for TCP, UDP, ICMP, ICMPv6, Any
+- family mismatch validation for inbound endpoints
+- disabled rules produce no nft commands
+
+Suggested commit:
+
+```text
+Enforce inbound and both-direction firewall rules
+```
+
+## Milestone 11: Hostname Background Refresh And Stale Detection
+
+Status: implemented.
+
+Objective: keep hostname rules current instead of resolving them only at
+apply time.
+
+Implemented behavior:
+
+- the daemon stores resolution metadata (addresses, stale flag) per hostname
+- a background task re-resolves every 300 seconds plus deterministic jitter
+- failed refreshes after prior success mark rules `Stale` while continuing to
+  enforce the last known addresses; never-resolved rules stay `Pending`
+- address changes trigger an automatic replan and nftables reapply
+- resume from pause triggers an immediate refresh
+- doctor reports pending/stale hostname rules; diagnostics emit findings
+
+Tasks:
+
+1. Store resolution metadata per hostname rule: resolved addresses and a
+   resolve timestamp.
+2. Periodically re-resolve hostname rules with a bounded interval and jitter.
+3. Mark rules `Stale` when refresh fails after previously succeeding or when
+   resolution returns no addresses; keep `Pending` for never-resolved rules.
+4. Replan and reapply nftables rules when resolved addresses change:
+   flush owned chains, then apply the updated plan.
+5. Surface stale/pending states in `GetFirewallStatus`, doctor output, and UI.
+6. Respect pause state: no refresh while enforcement is paused; resume
+   triggers an immediate refresh.
+
+Acceptance criteria:
+
+- DNS answer changes update nft rules without user action
+- failing refresh transitions `Active` -> `Stale` with message
+- doctor reports stale/pending hostname rules
+- pause suppresses refresh; resume refreshes immediately
+- cleanup does not touch foreign tables
+
+Suggested commit:
+
+```text
+Add hostname background refresh and stale detection
+```
+
+## Milestone 12: Live Rule Counters And Firewall Event Logging
+
+Status: implemented for rule hit counters.
+
+Objective: replace the static "live connection logging is not implemented
+yet" note with real rule hit counters from nftables.
+
+Implemented behavior:
+
+- every planned firewall rule carries a `counter` statement
+- `GetFirewallStatus` returns per-rule packet/byte counts mapped through the
+  `netcenter:firewall:<id>` comments, with a refresh timestamp
+- counter reads are rate-limited to one `nft` call every 2 seconds and are
+  skipped entirely while enforcement is inactive
+- the UI monitor section shows live per-rule hit counts
+
+Follow-up (implemented): a daemon sampler diffs consecutive counter snapshots
+every 5 seconds and records real rule-match events in a bounded 200-entry
+ring store. Events are exposed via `GetFirewallEvents` (D-Bus),
+`netcenterctl firewall events`, and a live activity feed in the UI monitor.
+This replaces the static "not implemented" note with genuine data; full
+per-connection logging with payloads remains future work.
+
+Tasks:
+
+1. Add a `counter` statement to every planned firewall rule.
+2. Read counters periodically by parsing
+   `nft list table inet netcenter_firewall` output with a pure parser that
+   maps rules to IDs via their `netcenter:firewall:<id>` comment.
+3. Expose per-rule hit counts through `FirewallStatus`/D-Bus and show them in
+   the UI monitor section together with a last-refreshed timestamp.
+4. Rate-limit counter reads; skip reads while enforcement is inactive.
+
+Acceptance criteria:
+
+- every installed rule carries a counter
+- parser maps comments to byte/packet counts
+- UI shows live per-rule hit counts instead of the static note
+- no reads while firewall is inactive; reads are rate-limited
+
+Suggested commit:
+
+```text
+Add live firewall rule hit counters
+```

@@ -52,6 +52,18 @@ pub(crate) fn set_firewall_rule_enabled(
     });
 }
 
+pub(crate) fn set_firewall_enforcement(sender: mpsc::Sender<UiMessage>, enabled: bool) {
+    run_async_firewall(sender, move |runtime| {
+        UiMessage::FirewallMutation(runtime.block_on(operations::set_firewall_enforcement(enabled)))
+    });
+}
+
+pub(crate) fn clear_firewall_events(sender: mpsc::Sender<UiMessage>) {
+    run_async_firewall(sender, |runtime| {
+        UiMessage::FirewallMutation(runtime.block_on(operations::clear_firewall_events()))
+    });
+}
+
 fn run_async_firewall(
     sender: mpsc::Sender<UiMessage>,
     operation: impl FnOnce(&tokio::runtime::Runtime) -> UiMessage + Send + 'static,

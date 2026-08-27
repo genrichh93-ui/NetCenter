@@ -4,8 +4,8 @@ NetCenter is a Linux desktop network-control project. It combines a privileged
 system daemon, a GTK4/Libadwaita UI, and a CLI to manage bandwidth limits for the
 active network connection.
 
-The current focus is reliable traffic limiting. A firewall screen exists as a
-UI prototype, but firewall enforcement is not implemented yet.
+The current focus is reliable traffic limiting plus a first outbound firewall
+MVP backed by nftables.
 
 ## Status
 
@@ -29,14 +29,19 @@ Implemented and manually verified:
 - backend selection: `auto`, `ebpf`, or `legacy`
 - pause/resume of all enforcement, including optional pause when closing the UI
 - installed systemd service, D-Bus policy, polkit policy, desktop file, and icon
-- firewall UI prototype with mock data and validated rule inputs
+- firewall UI with protocol selection (TCP, UDP, Both, ICMP, ICMPv6, Any), safety confirmations, and persisted rules
+- global and per-application firewall rules for outbound, inbound, or both directions enforced via nftables
+- background DNS refresh for hostname firewall rules with visible stale status
+- live per-rule hit counters (packets/bytes) in the firewall monitor
+- live rule-match activity feed (`netcenterctl firewall events` and UI monitor)
+- eBPF socket-layer firewall backend (`netcenterctl firewall backend bpf`;
+  `auto` prefers it when `netcenter_firewall.bpf.o` is installed — built with
+  `just build-bpf-firewall`)
+- firewall diagnostics in `netcenterctl doctor` and firewall management via `netcenterctl firewall`
 
 Not implemented yet:
 
-- real firewall enforcement
-- persisted firewall rules
-- firewall D-Bus/CLI API
-- live firewall event logging
+- persistent firewall connection event history across daemon restarts
 - stable packaged release workflow
 
 ## How It Works
@@ -240,10 +245,14 @@ The UI currently provides:
 - settings for exit behavior, backend selection, restart/apply, diagnostics,
   and cleanup
 - pause/resume banner when enforcement is paused
-- firewall tab prototype
+- firewall tab supporting outbound, inbound, and both-direction rules for
+  TCP, UDP, ICMP, ICMPv6, and Any (global and per-application targets)
+- live rule hit counters, rule-match activity feed, and hostname refresh
+  status in the firewall monitor
 
-The firewall tab is preview-only. It has validated inputs and mock logs, but no
-real rules are persisted or enforced.
+The firewall tab does not show simulated live events. Use the built-in rule
+counters, `netcenterctl firewall status`, `netcenterctl doctor --verbose`, and
+`nft list table inet netcenter_firewall` to inspect enforcement.
 
 ## Verification
 
@@ -277,10 +286,24 @@ The intended direction is:
 3. connect the UI to persisted daemon rules
 4. add an nftables dry-run planner
 5. add enforcement using a NetCenter-owned `inet netcenter_firewall` table
-6. add diagnostics, cleanup, doctor output, and CLI commands
+6. add ICMP/ICMPv6/Any support
+7. add diagnostics, cleanup, doctor output, and CLI commands
 
-No firewall backend should be implemented before the shared model and rule
-semantics are fixed.
+Implemented CLI examples:
+
+```bash
+netcenterctl firewall list
+netcenterctl firewall status
+netcenterctl firewall add --target global --action block --protocol udp --host 8.8.8.8 --port 53
+netcenterctl firewall add --app "Google Chrome" --action block --protocol icmp --host 8.8.8.8
+netcenterctl firewall enable-enforcement
+netcenterctl firewall disable-enforcement
+netcenterctl firewall events
+netcenterctl firewall remove <rule-id>
+netcenterctl firewall enable <rule-id>
+netcenterctl firewall disable <rule-id>
+netcenterctl firewall preview
+```
 
 ## Documentation
 
@@ -300,7 +323,13 @@ The older broad product plan remains in [PLAN_REVIEWED_V3.md](PLAN_REVIEWED_V3.m
 - Global upload and per-application upload cannot be active at the same time.
 - The eBPF backend needs kernel/BPF support; use `doctor capabilities` to
   inspect host support.
-- Firewall UI is not an active firewall.
+- Firewall rules for global targets enforce outbound, inbound, and both
+  directions. Per-application firewall rules are outbound-only because inbound
+  traffic cannot be attributed to an application reliably.
+- Hostname firewall rules are resolved when applied and refreshed in the
+  background every ~5 minutes. If a refresh fails, the rule stays enforced on
+  the last known addresses and is reported as stale in the UI, `doctor`, and
+  diagnostics.
 
 ## License
 

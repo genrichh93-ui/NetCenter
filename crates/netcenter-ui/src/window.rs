@@ -587,6 +587,7 @@ pub(crate) fn build_ui(app: &adw::Application) {
                             snapshot.firewall_status.as_ref(),
                             snapshot.firewall_error.as_deref(),
                             &latest_applications.borrow(),
+                            &snapshot.firewall_events,
                         );
                     }
                     Err(error) => {
@@ -617,7 +618,7 @@ pub(crate) fn build_ui(app: &adw::Application) {
                         latest_applications.borrow_mut().clear();
                         latest_rules.borrow_mut().clear();
                         update_application_filter_counts(&apps_button, &services_button, &[]);
-                        firewall_view_snapshot.update_firewall(&[], None, Some(&error), &[]);
+                        firewall_view_snapshot.update_firewall(&[], None, Some(&error), &[], &[]);
                     }
                 },
                 crate::dbus::UiMessage::Mutation(Ok(message)) => {

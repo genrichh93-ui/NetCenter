@@ -8,6 +8,7 @@ mod cleanup;
 mod cli;
 mod client;
 mod doctor;
+mod firewall;
 mod output;
 
 pub(crate) const GLOBAL_UPLOAD_RULE_ID: &str = "global-upload";
@@ -176,10 +177,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some(cli::DoctorCommand::CleanupNetcenter) => {
                 cleanup::run_cleanup_netcenter().await;
             }
+            Some(cli::DoctorCommand::EmergencyFlush) => {
+                doctor::run_emergency_flush();
+            }
             None => {
                 doctor::run_doctor(verbose).await;
             }
         },
+        cli::Commands::Firewall { action } => {
+            firewall::run_firewall_command(action).await?;
+        }
     }
     Ok(())
 }

@@ -2,8 +2,8 @@ use super::operations::GLOBAL_DOWNLOAD_RULE_ID;
 use super::operations::GLOBAL_UPLOAD_RULE_ID;
 use super::proxy::manager_proxy;
 use netcenter_core::{
-    ApplicationSnapshot, DownloadBackendStatus, FirewallRule, FirewallStatus, LimitMode, Rule,
-    ServiceDiagnostics,
+    ApplicationSnapshot, DownloadBackendStatus, FirewallEvent, FirewallRule, FirewallStatus,
+    LimitMode, Rule, ServiceDiagnostics,
 };
 
 pub(crate) struct ServiceSnapshot {
@@ -18,6 +18,7 @@ pub(crate) struct ServiceSnapshot {
     pub enforcement_paused: bool,
     pub firewall_rules: Vec<FirewallRule>,
     pub firewall_status: Option<FirewallStatus>,
+    pub firewall_events: Vec<FirewallEvent>,
     pub firewall_error: Option<String>,
 }
 
@@ -96,6 +97,17 @@ pub(crate) async fn fetch_snapshot() -> Result<ServiceSnapshot, String> {
         }
     }
 
+    let mut firewall_events = Vec::new();
+    if firewall_error.is_none() {
+        match proxy.get_firewall_events().await {
+            Ok(events_json) => match serde_json::from_str::<Vec<FirewallEvent>>(&events_json) {
+                Ok(e) => firewall_events = e,
+                Err(_) => firewall_events = Vec::new(),
+            },
+            Err(_) => firewall_events = Vec::new(),
+        }
+    }
+
     Ok(ServiceSnapshot {
         version,
         interface,
@@ -108,6 +120,7 @@ pub(crate) async fn fetch_snapshot() -> Result<ServiceSnapshot, String> {
         enforcement_paused,
         firewall_rules,
         firewall_status,
+        firewall_events,
         firewall_error,
     })
 }

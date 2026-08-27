@@ -45,6 +45,9 @@ pub enum FirewallProtocol {
     Tcp,
     Udp,
     Both,
+    Icmp,
+    Icmpv6,
+    Any,
 }
 
 impl FirewallProtocol {
@@ -53,7 +56,14 @@ impl FirewallProtocol {
             Self::Tcp => "TCP",
             Self::Udp => "UDP",
             Self::Both => "TCP/UDP",
+            Self::Icmp => "ICMP",
+            Self::Icmpv6 => "ICMPv6",
+            Self::Any => "Any protocol",
         }
+    }
+
+    pub fn supports_ports(self) -> bool {
+        matches!(self, Self::Tcp | Self::Udp | Self::Both)
     }
 }
 
@@ -137,6 +147,41 @@ pub enum FirewallRuleState {
     Degraded,
     Unsupported,
     Stale,
+    /// eBPF backend: the rule is synced into kernel maps and waits for the
+    /// first connection (DNS snooping / SNI inspection) — no userspace DNS.
+    Armed,
+}
+
+/// Firewall enforcement backend selection (ADR-12). `Auto` uses the eBPF
+/// socket layer when the compiled object is available and falls back to the
+/// nftables path otherwise.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FirewallBackendMode {
+    #[default]
+    Auto,
+    Bpf,
+    Nftables,
+}
+
+impl fmt::Display for FirewallBackendMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => write!(f, "auto"),
+            Self::Bpf => write!(f, "bpf"),
+            Self::Nftables => write!(f, "nftables"),
+        }
+    }
+}
+
+impl FirewallBackendMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "bpf" | "ebpf" => Some(Self::Bpf),
+            "nftables" | "nft" | "legacy" => Some(Self::Nftables),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -147,6 +192,27 @@ pub struct FirewallRuleStatus {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct FirewallRuleCounter {
+    pub rule_id: String,
+    pub packets: u64,
+    pub bytes: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct FirewallEvent {
+    pub rule_id: String,
+    /// Unix timestamp (seconds) when the delta was observed.
+    pub timestamp: u64,
+    pub packets_delta: u64,
+    pub bytes_delta: u64,
+    /// Kernel event reason (eBPF ringbuf events): e.g. "sni_block",
+    /// "quic_fallback", "learned_block", "ech_drop", "l4_rule",
+    /// "no_sni_strict". Counter-delta events leave this unset.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct FirewallStatus {
     pub enforcement_supported: bool,
     pub enforcement_enabled: bool,
@@ -154,6 +220,15 @@ pub struct FirewallStatus {
     pub backend: String,
     pub rule_statuses: Vec<FirewallRuleStatus>,
     pub message: Option<String>,
+    #[serde(default)]
+    pub rule_counters: Vec<FirewallRuleCounter>,
+    /// Unix timestamp (seconds) of the last counter refresh, if any.
+    #[serde(default)]
+    pub counters_refreshed_at: Option<u64>,
+    /// Target keys ("global" or an AppIdentity string) with strict-mode
+    /// enabled (ADR-11).
+    #[serde(default)]
+    pub strict_targets: Vec<String>,
 }
 
 fn validate_hostname(host: &str) -> Result<(), String> {
@@ -166,7 +241,23 @@ fn validate_hostname(host: &str) -> Result<(), String> {
     if host.chars().any(|c| c.is_whitespace()) {
         return Err("Hostname cannot contain whitespace".to_string());
     }
-    let parts: Vec<&str> = host.split('.').collect();
+    let hostname = if let Some(hostname) = host.strip_prefix("*.") {
+        hostname
+    } else {
+        if host.contains('*') {
+            return Err(
+                "Hostname wildcard is only allowed as a leading '*.': e.g. *.example.com"
+                    .to_string(),
+            );
+        }
+        host
+    };
+    if hostname.contains('*') {
+        return Err(
+            "Hostname wildcard is only allowed as a leading '*.': e.g. *.example.com".to_string(),
+        );
+    }
+    let parts: Vec<&str> = hostname.split('.').collect();
     if parts.len() < 2 {
         return Err("Hostname must contain at least one dot (e.g. google.de)".to_string());
     }
@@ -194,6 +285,14 @@ pub fn parse_firewall_endpoint(input: &str) -> Result<FirewallEndpoint, String> 
     let input = input.trim();
     if input.is_empty() {
         return Ok(FirewallEndpoint::Any);
+    }
+
+    // Wildcard domain: "*.example.com" is stored as Hostname("*.example.com");
+    // the eBPF domain trie encoder turns it into a suffix rule (M2).
+    if input.starts_with("*.") {
+        let normalized = input.to_lowercase();
+        validate_hostname(&normalized)?;
+        return Ok(FirewallEndpoint::Hostname(normalized));
     }
 
     // Check CIDR block
@@ -316,6 +415,28 @@ pub fn validate_firewall_rule(rule: &FirewallRule) -> Result<(), String> {
         }
     }
 
+    // Validate protocol and port combination
+    if !rule.protocol.supports_ports() && !matches!(rule.port, FirewallPortSpec::Any) {
+        return Err("Ports can only be specified for TCP, UDP, or TCP/UDP rules".to_string());
+    }
+
+    // Validate protocol and IP family combination
+    match rule.protocol {
+        FirewallProtocol::Icmp => match &rule.endpoint {
+            FirewallEndpoint::Ip(IpAddr::V6(_)) | FirewallEndpoint::Cidr(IpCidr::V6 { .. }) => {
+                return Err("ICMP rules cannot be used with IPv6 addresses".to_string());
+            }
+            _ => {}
+        },
+        FirewallProtocol::Icmpv6 => match &rule.endpoint {
+            FirewallEndpoint::Ip(IpAddr::V4(_)) | FirewallEndpoint::Cidr(IpCidr::V4 { .. }) => {
+                return Err("ICMPv6 rules cannot be used with IPv4 addresses".to_string());
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+
     Ok(())
 }
 
@@ -394,6 +515,35 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_leading_hostname_wildcard() {
+        let endpoint = parse_firewall_endpoint("*.NEXUSSTREAM.DE").unwrap();
+        assert_eq!(
+            endpoint,
+            FirewallEndpoint::Hostname("*.nexusstream.de".to_string())
+        );
+
+        let mut rule = FirewallRule {
+            id: "wildcard".to_string(),
+            target: FirewallTarget::Global,
+            direction: FirewallDirection::Outbound,
+            action: FirewallAction::Block,
+            protocol: FirewallProtocol::Any,
+            endpoint,
+            port: FirewallPortSpec::Any,
+            priority: 0,
+            enabled: true,
+            description: None,
+        };
+        assert!(validate_firewall_rule(&rule).is_ok());
+
+        for invalid in ["foo.*.example.com", "*.*.example.com", "example.*"] {
+            assert!(parse_firewall_endpoint(invalid).is_err());
+            rule.endpoint = FirewallEndpoint::Hostname(invalid.to_string());
+            assert!(validate_firewall_rule(&rule).is_err());
+        }
+    }
+
+    #[test]
     fn test_reject_invalid_hostnames() {
         assert!(parse_firewall_endpoint("google").is_err()); // Needs at least one dot
         assert!(parse_firewall_endpoint("google.com/path").is_err());
@@ -431,10 +581,201 @@ mod tests {
     }
 
     #[test]
+    fn test_new_protocols_as_str() {
+        assert_eq!(FirewallProtocol::Tcp.as_str(), "TCP");
+        assert_eq!(FirewallProtocol::Udp.as_str(), "UDP");
+        assert_eq!(FirewallProtocol::Both.as_str(), "TCP/UDP");
+        assert_eq!(FirewallProtocol::Icmp.as_str(), "ICMP");
+        assert_eq!(FirewallProtocol::Icmpv6.as_str(), "ICMPv6");
+        assert_eq!(FirewallProtocol::Any.as_str(), "Any protocol");
+    }
+
+    #[test]
+    fn test_supports_ports() {
+        assert!(FirewallProtocol::Tcp.supports_ports());
+        assert!(FirewallProtocol::Udp.supports_ports());
+        assert!(FirewallProtocol::Both.supports_ports());
+        assert!(!FirewallProtocol::Icmp.supports_ports());
+        assert!(!FirewallProtocol::Icmpv6.supports_ports());
+        assert!(!FirewallProtocol::Any.supports_ports());
+    }
+
+    #[test]
+    fn test_new_protocols_validation() {
+        let base_rule = FirewallRule {
+            id: "test-rule".to_string(),
+            target: FirewallTarget::Global,
+            direction: FirewallDirection::Outbound,
+            action: FirewallAction::Block,
+            protocol: FirewallProtocol::Icmp,
+            endpoint: FirewallEndpoint::Any,
+            port: FirewallPortSpec::Any,
+            priority: 10,
+            enabled: true,
+            description: None,
+        };
+
+        // ICMP, ICMPv6, Any without port is valid
+        let mut r = base_rule.clone();
+        assert!(validate_firewall_rule(&r).is_ok());
+
+        r.protocol = FirewallProtocol::Icmpv6;
+        assert!(validate_firewall_rule(&r).is_ok());
+
+        r.protocol = FirewallProtocol::Any;
+        assert!(validate_firewall_rule(&r).is_ok());
+
+        // ICMP, ICMPv6, Any with port is rejected
+        r.protocol = FirewallProtocol::Icmp;
+        r.port = FirewallPortSpec::Single(80);
+        let res = validate_firewall_rule(&r);
+        assert!(res.is_err());
+        assert_eq!(
+            res.unwrap_err(),
+            "Ports can only be specified for TCP, UDP, or TCP/UDP rules"
+        );
+
+        r.protocol = FirewallProtocol::Icmpv6;
+        let res = validate_firewall_rule(&r);
+        assert!(res.is_err());
+        assert_eq!(
+            res.unwrap_err(),
+            "Ports can only be specified for TCP, UDP, or TCP/UDP rules"
+        );
+
+        r.protocol = FirewallProtocol::Any;
+        let res = validate_firewall_rule(&r);
+        assert!(res.is_err());
+        assert_eq!(
+            res.unwrap_err(),
+            "Ports can only be specified for TCP, UDP, or TCP/UDP rules"
+        );
+
+        // ICMP with IPv6 is rejected
+        r.port = FirewallPortSpec::Any;
+        r.protocol = FirewallProtocol::Icmp;
+        r.endpoint = FirewallEndpoint::Ip("2606:4700:4700::1111".parse().unwrap());
+        let res = validate_firewall_rule(&r);
+        assert!(res.is_err());
+        assert_eq!(
+            res.unwrap_err(),
+            "ICMP rules cannot be used with IPv6 addresses"
+        );
+
+        r.endpoint = FirewallEndpoint::Cidr(IpCidr::V6 {
+            addr: "2606:4700:4700::".parse().unwrap(),
+            prefix: 64,
+        });
+        let res = validate_firewall_rule(&r);
+        assert!(res.is_err());
+        assert_eq!(
+            res.unwrap_err(),
+            "ICMP rules cannot be used with IPv6 addresses"
+        );
+
+        // ICMPv6 with IPv4 is rejected
+        r.protocol = FirewallProtocol::Icmpv6;
+        r.endpoint = FirewallEndpoint::Ip("8.8.8.8".parse().unwrap());
+        let res = validate_firewall_rule(&r);
+        assert!(res.is_err());
+        assert_eq!(
+            res.unwrap_err(),
+            "ICMPv6 rules cannot be used with IPv4 addresses"
+        );
+
+        r.endpoint = FirewallEndpoint::Cidr(IpCidr::V4 {
+            addr: "192.168.0.0".parse().unwrap(),
+            prefix: 24,
+        });
+        let res = validate_firewall_rule(&r);
+        assert!(res.is_err());
+        assert_eq!(
+            res.unwrap_err(),
+            "ICMPv6 rules cannot be used with IPv4 addresses"
+        );
+
+        // Hostname rules are allowed for ICMP/ICMPv6
+        r.endpoint = FirewallEndpoint::Hostname("example.com".to_string());
+        assert!(validate_firewall_rule(&r).is_ok());
+
+        r.protocol = FirewallProtocol::Icmp;
+        assert!(validate_firewall_rule(&r).is_ok());
+
+        // Any protocol rules with various endpoints are allowed
+        r.protocol = FirewallProtocol::Any;
+        r.endpoint = FirewallEndpoint::Ip("8.8.8.8".parse().unwrap());
+        assert!(validate_firewall_rule(&r).is_ok());
+        r.endpoint = FirewallEndpoint::Ip("2606:4700:4700::1111".parse().unwrap());
+        assert!(validate_firewall_rule(&r).is_ok());
+        r.endpoint = FirewallEndpoint::Any;
+        assert!(validate_firewall_rule(&r).is_ok());
+    }
+
+    #[test]
+    fn test_new_protocols_serde() {
+        let rule = FirewallRule {
+            id: "test-rule-1".to_string(),
+            target: FirewallTarget::Global,
+            direction: FirewallDirection::Outbound,
+            action: FirewallAction::Block,
+            protocol: FirewallProtocol::Icmp,
+            endpoint: FirewallEndpoint::Any,
+            port: FirewallPortSpec::Any,
+            priority: 10,
+            enabled: true,
+            description: None,
+        };
+
+        let serialized = serde_json::to_string(&rule).unwrap();
+        let deserialized: FirewallRule = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(rule, deserialized);
+    }
+
+    #[test]
     fn test_reject_port_0() {
         assert!(parse_firewall_port("0").is_err());
         assert!(parse_firewall_port("0-80").is_err());
         assert!(parse_firewall_port("80-0").is_err());
+    }
+
+    #[test]
+    fn test_status_serde_round_trip_and_legacy_compatibility() {
+        let status = FirewallStatus {
+            enforcement_supported: true,
+            enforcement_enabled: true,
+            active: true,
+            backend: "nftables".to_string(),
+            rule_statuses: vec![FirewallRuleStatus {
+                rule_id: "fw-1".to_string(),
+                state: FirewallRuleState::Active,
+                message: None,
+            }],
+            message: None,
+            rule_counters: vec![FirewallRuleCounter {
+                rule_id: "fw-1".to_string(),
+                packets: 12,
+                bytes: 3456,
+            }],
+            counters_refreshed_at: Some(1_700_000_000),
+            strict_targets: Vec::new(),
+        };
+
+        let serialized = serde_json::to_string(&status).unwrap();
+        let deserialized: FirewallStatus = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(status, deserialized);
+
+        // Status JSON from older daemons without counter fields must load.
+        let legacy = r#"{
+            "enforcement_supported": true,
+            "enforcement_enabled": true,
+            "active": true,
+            "backend": "nftables",
+            "rule_statuses": [],
+            "message": null
+        }"#;
+        let legacy_status: FirewallStatus = serde_json::from_str(legacy).unwrap();
+        assert!(legacy_status.rule_counters.is_empty());
+        assert_eq!(legacy_status.counters_refreshed_at, None);
     }
 
     #[test]

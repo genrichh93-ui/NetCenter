@@ -50,6 +50,20 @@ pub(crate) const MOCK_CONNECTIONS: &[MockConnection] = &[
         app_identity: "systemd://systemd",
         dest_ip: "1.1.1.1",
         dest_port: 53,
-        protocol: FirewallProtocol::Both,
+        protocol: FirewallProtocol::Udp,
+    },
+    MockConnection {
+        app_name: "Ping (V4)",
+        app_identity: "systemd://ping",
+        dest_ip: "8.8.8.8",
+        dest_port: 0,
+        protocol: FirewallProtocol::Icmp,
+    },
+    MockConnection {
+        app_name: "Ping (V6)",
+        app_identity: "systemd://ping",
+        dest_ip: "2606:4700:4700::1111",
+        dest_port: 0,
+        protocol: FirewallProtocol::Icmpv6,
     },
 ];

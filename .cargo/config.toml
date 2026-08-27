@@ -1,0 +1,6 @@
+# NetCenter test suite: several tests mutate process environment variables
+# (std::env::set_var) while others spawn fake tc/ip/nft scripts. Concurrent
+# env mutation and exec is undefined behavior in Rust, which made parallel
+# runs flaky. The suite is fast (<2s serial), so run tests single-threaded.
+[env]
+RUST_TEST_THREADS = "1"

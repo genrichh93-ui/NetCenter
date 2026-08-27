@@ -6,6 +6,8 @@ pub(crate) struct DiagnosticsProbeData {
     pub has_upload_rules: bool,
     pub has_global_upload_rule: bool,
     pub has_app_upload_rules: bool,
+    pub firewall_status: netcenter_core::FirewallStatus,
+    pub firewall_table_present: bool,
     pub interface: String,
     pub tc_diag: netcenter_core::ServiceDiagnostics,
     pub backend_status: netcenter_core::DownloadBackendStatus,
@@ -256,6 +258,131 @@ pub(crate) fn evaluate_findings(probe: &DiagnosticsProbeData) -> Vec<DiagnosticF
         }
     }
 
+    // 14. Firewall: enabled but kernel table/status not active
+    if !probe.enforcement_paused && probe.firewall_status.enforcement_enabled {
+        if !probe.firewall_status.active {
+            let detail = probe
+                .firewall_status
+                .message
+                .as_deref()
+                .unwrap_or("Firewall enforcement is enabled, but the active status is false.");
+            findings.push(DiagnosticFinding {
+                id: "firewall.enforcement.inactive".to_string(),
+                severity: DiagnosticSeverity::Error,
+                title: "Firewall enforcement enabled but inactive".to_string(),
+                detail: detail.to_string(),
+                remediation: Some(
+                    "Run doctor --verbose and inspect nftables setup errors.".to_string(),
+                ),
+            });
+        } else if !probe.firewall_table_present {
+            findings.push(DiagnosticFinding {
+                id: "firewall.table.missing".to_string(),
+                severity: DiagnosticSeverity::Error,
+                title: "Firewall nftables table is missing".to_string(),
+                detail: "Firewall enforcement is active in daemon state, but the owned nftables table is not present.".to_string(),
+                remediation: Some("Restart netcenterd or disable and re-enable firewall enforcement.".to_string()),
+            });
+        }
+    }
+
+    if !probe.enforcement_paused {
+        for status in &probe.firewall_status.rule_statuses {
+            match status.state {
+                netcenter_core::FirewallRuleState::Failed => findings.push(DiagnosticFinding {
+                    id: format!("firewall.rule.failed.{}", status.rule_id),
+                    severity: DiagnosticSeverity::Error,
+                    title: "Firewall rule failed to apply".to_string(),
+                    detail: status
+                        .message
+                        .clone()
+                        .unwrap_or_else(|| "The rule failed without a detailed error.".to_string()),
+                    remediation: Some(
+                        "Review the rule and nftables syntax details in doctor --verbose."
+                            .to_string(),
+                    ),
+                }),
+                netcenter_core::FirewallRuleState::Degraded => findings.push(DiagnosticFinding {
+                    id: format!("firewall.rule.degraded.{}", status.rule_id),
+                    severity: DiagnosticSeverity::Warning,
+                    title: "Firewall rule is degraded".to_string(),
+                    detail: status.message.clone().unwrap_or_else(|| {
+                        "The rule could only be applied with reduced precision.".to_string()
+                    }),
+                    remediation: Some(
+                        "Prefer precise application cgroups and avoid broad application matches."
+                            .to_string(),
+                    ),
+                }),
+                netcenter_core::FirewallRuleState::Unsupported => {
+                    findings.push(DiagnosticFinding {
+                        id: format!("firewall.rule.unsupported.{}", status.rule_id),
+                        severity: DiagnosticSeverity::Warning,
+                        title: "Firewall rule is unsupported".to_string(),
+                        detail: status.message.clone().unwrap_or_else(|| {
+                            "This firewall rule is not supported by the current backend."
+                                .to_string()
+                        }),
+                        remediation: Some(
+                            "Limit the first firewall MVP to supported outbound rules.".to_string(),
+                        ),
+                    })
+                }
+                netcenter_core::FirewallRuleState::Stale => findings.push(DiagnosticFinding {
+                    id: format!("firewall.rule.stale.{}", status.rule_id),
+                    severity: DiagnosticSeverity::Warning,
+                    title: "Firewall rule status is stale".to_string(),
+                    detail: status.message.clone().unwrap_or_else(|| {
+                        "The installed firewall state may not match the saved rule.".to_string()
+                    }),
+                    remediation: Some(
+                        "Reapply firewall enforcement or restart netcenterd.".to_string(),
+                    ),
+                }),
+                netcenter_core::FirewallRuleState::Armed => findings.push(DiagnosticFinding {
+                    id: format!("firewall.rule.armed.{}", status.rule_id),
+                    severity: DiagnosticSeverity::Info,
+                    title: "Firewall rule is armed".to_string(),
+                    detail: status.message.clone().unwrap_or_else(|| {
+                        "The rule is synced into the kernel and waits for the first connection."
+                            .to_string()
+                    }),
+                    remediation: None,
+                }),
+                netcenter_core::FirewallRuleState::Pending => findings.push(DiagnosticFinding {
+                    id: format!("firewall.rule.pending.{}", status.rule_id),
+                    severity: DiagnosticSeverity::Info,
+                    title: "Firewall rule is pending".to_string(),
+                    detail: status.message.clone().unwrap_or_else(|| {
+                        "The firewall rule is waiting for additional runtime information."
+                            .to_string()
+                    }),
+                    remediation: None,
+                }),
+                netcenter_core::FirewallRuleState::Inactive
+                | netcenter_core::FirewallRuleState::Active => {}
+            }
+        }
+    }
+
+    if probe.enforcement_paused && probe.firewall_table_present {
+        findings.push(DiagnosticFinding {
+            id: "firewall.paused.table_present".to_string(),
+            severity: DiagnosticSeverity::Info,
+            title: "Firewall table present while enforcement is paused".to_string(),
+            detail: "The owned firewall table is still present although NetCenter enforcement is paused.".to_string(),
+            remediation: Some("Run cleanup or resume and disable firewall enforcement if this state persists.".to_string()),
+        });
+    } else if !probe.firewall_status.enforcement_enabled && probe.firewall_table_present {
+        findings.push(DiagnosticFinding {
+            id: "firewall.table.stale".to_string(),
+            severity: DiagnosticSeverity::Warning,
+            title: "Stale firewall nftables table present".to_string(),
+            detail: "Firewall enforcement is disabled, but the owned nftables firewall table is still present.".to_string(),
+            remediation: Some("Run NetCenter cleanup to remove stale firewall artifacts.".to_string()),
+        });
+    }
+
     findings
 }
 
@@ -264,6 +391,8 @@ pub(crate) fn build_detailed_report(
     enforcement_paused: bool,
     interface: &str,
     backend_status: &netcenter_core::DownloadBackendStatus,
+    firewall_status: &netcenter_core::FirewallStatus,
+    firewall_table_present: bool,
     traffic_control: &crate::traffic_control::TrafficControl,
 ) -> String {
     let generated_at_unix_ms = std::time::SystemTime::now()
@@ -292,6 +421,23 @@ pub(crate) fn build_detailed_report(
         "Resolved backend: {}",
         backend_status.resolved_backend
     ));
+    detail_lines.push(format!(
+        "Firewall enforcement: {}",
+        if firewall_status.enforcement_enabled {
+            "enabled"
+        } else {
+            "disabled"
+        }
+    ));
+    detail_lines.push(format!(
+        "Firewall active: {}",
+        if firewall_status.active { "yes" } else { "no" }
+    ));
+    detail_lines.push(format!(
+        "Firewall table present: {}",
+        if firewall_table_present { "yes" } else { "no" }
+    ));
+    detail_lines.push(format!("Firewall backend: {}", firewall_status.backend));
     detail_lines.push("".to_string());
 
     detail_lines.push("Findings".to_string());
@@ -363,6 +509,8 @@ pub(crate) fn build_report(
         probe.enforcement_paused,
         &probe.interface,
         &probe.backend_status,
+        &probe.firewall_status,
+        probe.firewall_table_present,
         traffic_control,
     );
     DiagnosticsReport {
@@ -384,6 +532,18 @@ mod tests {
             has_upload_rules: false,
             has_global_upload_rule: false,
             has_app_upload_rules: false,
+            firewall_status: netcenter_core::FirewallStatus {
+                enforcement_supported: true,
+                enforcement_enabled: false,
+                active: false,
+                backend: "nftables".to_string(),
+                rule_statuses: Vec::new(),
+                message: None,
+                rule_counters: Vec::new(),
+                counters_refreshed_at: None,
+                strict_targets: Vec::new(),
+            },
+            firewall_table_present: false,
             interface: "eth0".to_string(),
             tc_diag: netcenter_core::ServiceDiagnostics {
                 default_interface: Some("eth0".to_string()),
@@ -562,5 +722,83 @@ mod tests {
 
         let findings = evaluate_findings(&probe);
         assert!(findings.iter().any(|f| f.id == "daemon.backend.override"));
+    }
+
+    #[test]
+    fn active_firewall_missing_table_reports_error() {
+        let mut probe = make_probe_data();
+        probe.firewall_status.enforcement_enabled = true;
+        probe.firewall_status.active = true;
+        probe.firewall_table_present = false;
+
+        let findings = evaluate_findings(&probe);
+        assert!(findings.iter().any(|f| f.id == "firewall.table.missing"));
+    }
+
+    #[test]
+    fn firewall_enabled_but_inactive_reports_error() {
+        let mut probe = make_probe_data();
+        probe.firewall_status.enforcement_enabled = true;
+        probe.firewall_status.active = false;
+        probe.firewall_status.message = Some("setup failed".to_string());
+
+        let findings = evaluate_findings(&probe);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.id == "firewall.enforcement.inactive")
+        );
+    }
+
+    #[test]
+    fn firewall_rule_failures_are_reported() {
+        let mut probe = make_probe_data();
+        probe.firewall_status.rule_statuses = vec![netcenter_core::FirewallRuleStatus {
+            rule_id: "fw-1".to_string(),
+            state: netcenter_core::FirewallRuleState::Failed,
+            message: Some("nft syntax error".to_string()),
+        }];
+
+        let findings = evaluate_findings(&probe);
+        assert!(findings.iter().any(|f| f.id == "firewall.rule.failed.fw-1"));
+    }
+
+    #[test]
+    fn firewall_pending_rules_are_info() {
+        let mut probe = make_probe_data();
+        probe.firewall_status.rule_statuses = vec![netcenter_core::FirewallRuleStatus {
+            rule_id: "fw-host".to_string(),
+            state: netcenter_core::FirewallRuleState::Pending,
+            message: Some("Hostname resolution is pending".to_string()),
+        }];
+
+        let findings = evaluate_findings(&probe);
+        let finding = findings
+            .iter()
+            .find(|f| f.id == "firewall.rule.pending.fw-host")
+            .unwrap();
+        assert_eq!(finding.severity, DiagnosticSeverity::Info);
+    }
+
+    #[test]
+    fn paused_firewall_missing_table_is_not_error() {
+        let mut probe = make_probe_data();
+        probe.enforcement_paused = true;
+        probe.firewall_status.enforcement_enabled = true;
+        probe.firewall_status.active = true;
+        probe.firewall_table_present = false;
+
+        let findings = evaluate_findings(&probe);
+        assert!(!findings.iter().any(|f| f.id == "firewall.table.missing"));
+    }
+
+    #[test]
+    fn disabled_firewall_with_table_reports_stale_warning() {
+        let mut probe = make_probe_data();
+        probe.firewall_status.enforcement_enabled = false;
+        probe.firewall_table_present = true;
+
+        let findings = evaluate_findings(&probe);
+        assert!(findings.iter().any(|f| f.id == "firewall.table.stale"));
     }
 }
